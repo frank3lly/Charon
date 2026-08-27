@@ -133,6 +133,7 @@ pub const ParserStatus = enum {
 };
 
 pub const HttpError = error{
+    InvalidMethod,
     InvalidRequestLine,
     InvalidStatusLine,
     InvalidHeader,
@@ -142,4 +143,6 @@ pub const HttpError = error{
     InvalidChunkSize,
     InvalidChunkFormat,
     UnsupportedVersion,
+    UnsupportedTransferEncoding,
+    BodyTooLarge,
 };

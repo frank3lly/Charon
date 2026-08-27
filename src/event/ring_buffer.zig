@@ -21,8 +21,13 @@ pub fn RingBuffer(comptime Capacity: usize) type {
 
         // Cache-line aligned fields to prevent false sharing
         head: std.atomic.Value(u64) align(64),
+        _pad1: [64 - @sizeOf(std.atomic.Value(u64))]u8 = undefined,
+
         tail: u64 align(64), // Only accessed by single consumer
+        _pad2: [64 - @sizeOf(u64)]u8 = undefined,
+
         dropped_count: std.atomic.Value(u64) align(64),
+        _pad3: [64 - @sizeOf(std.atomic.Value(u64))]u8 = undefined,
 
         slots: []Slot,
         allocator: std.mem.Allocator,

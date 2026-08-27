@@ -272,3 +272,22 @@ test "Response chunked parsing" {
     try std.testing.expectEqualStrings("5\r\nhello\r\n0\r\n\r\n", res.body);
 }
 
+test "Reject header with whitespace before colon" {
+    var parser = RequestParser.init();
+    const raw = "GET /index.html HTTP/1.1\r\nHost : example.com\r\n\r\n";
+    try std.testing.expectError(error.InvalidHeader, parser.parse(raw));
+}
+
+test "Reject oversized chunk size" {
+    var parser = RequestParser.init();
+    const raw = "POST /data HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFF000\r\n";
+    try std.testing.expectError(error.BodyTooLarge, parser.parse(raw));
+}
+
+test "Reject method longer than 16 chars" {
+    var parser = RequestParser.init();
+    const raw = "VERYLONGCUSTOMMETHODNAME / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    try std.testing.expectError(error.InvalidRequestLine, parser.parse(raw));
+}
+
+

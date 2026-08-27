@@ -111,7 +111,7 @@ pub fn startConnectUpstream(target_addr: std.net.Address) !i32 {
     errdefer std.posix.close(sock);
 
     const connect_res = std.posix.connect(sock, &target_addr.any, target_addr.getOsSockLen());
-    if (connect_res) {
+    if (connect_res) |_| {
         return sock;
     } else |err| switch (err) {
         error.WouldBlock => {

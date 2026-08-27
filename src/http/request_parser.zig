@@ -100,6 +100,11 @@ pub const RequestParser = struct {
             const version = HttpVersion.fromSlice(raw_version);
             if (version == .unsupported) return error.UnsupportedVersion;
 
+            if (raw_method.len > 16) return error.InvalidRequestLine;
+            for (raw_method) |c| {
+                if (c <= 32 or c >= 127) return error.InvalidRequestLine;
+            }
+
             self.method = Method.fromSlice(raw_method);
             self.version = version;
             self.method_start = @intFromPtr(raw_method.ptr) - @intFromPtr(buffer.ptr);
@@ -159,10 +164,14 @@ pub const RequestParser = struct {
                 } else {
                     // Parse header line "Name: Value"
                     const colon_idx = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidHeader;
-                    const name = std.mem.trim(u8, line[0..colon_idx], " \t");
+                    const raw_name = line[0..colon_idx];
                     const value = std.mem.trim(u8, line[colon_idx + 1 ..], " \t");
 
-                    if (name.len == 0) return error.InvalidHeader;
+                    // Reject OWS before colon: raw name must not have trailing whitespace
+                    if (raw_name.len == 0) return error.InvalidHeader;
+                    if (raw_name[raw_name.len - 1] == ' ' or raw_name[raw_name.len - 1] == '\t') return error.InvalidHeader;
+
+                    const name = raw_name;
                     if (self.header_count >= MAX_HEADERS) return error.TooManyHeaders;
 
                     const name_start = @intFromPtr(name.ptr) - @intFromPtr(buffer.ptr);
@@ -194,7 +203,7 @@ pub const RequestParser = struct {
             while (self.state == .parsing_body_chunked) {
                 switch (self.chunk_state) {
                     .reading_size => {
-                        const line_res = (try findLine(buffer, self.parsed_offset, std.math.maxInt(usize))) orelse return null;
+                        const line_res = (try findLine(buffer, self.parsed_offset, 128)) orelse return null;
                         const line = line_res.line;
 
                         var size_part = line;
@@ -205,6 +214,7 @@ pub const RequestParser = struct {
                         if (size_part.len == 0) return error.InvalidChunkSize;
 
                         const size = std.fmt.parseInt(usize, size_part, 16) catch return error.InvalidChunkSize;
+                        if (size > 10 * 1024 * 1024) return error.BodyTooLarge;
                         self.parsed_offset = line_res.next_offset;
 
                         if (size == 0) {
@@ -237,7 +247,7 @@ pub const RequestParser = struct {
                         self.chunk_state = .reading_size;
                     },
                     .reading_trailers => {
-                        const line_res = (try findLine(buffer, self.parsed_offset, std.math.maxInt(usize))) orelse return null;
+                        const line_res = (try findLine(buffer, self.parsed_offset, 1024)) orelse return null;
                         self.parsed_offset = line_res.next_offset;
                         if (line_res.line.len == 0) {
                             self.state = .complete;
@@ -282,9 +292,11 @@ fn findLine(buffer: []const u8, from: usize, max_header_bytes: usize) HttpError!
     if (from >= buffer.len) return null;
     const slice = buffer[from..];
     const lf_idx = std.mem.indexOfScalar(u8, slice, '\n') orelse {
-        if (buffer.len > max_header_bytes) return error.HeadersTooLarge;
+        if (buffer.len - from > max_header_bytes) return error.HeadersTooLarge;
         return null;
     };
+
+    if (lf_idx > max_header_bytes) return error.HeadersTooLarge;
 
     var line_end = from + lf_idx;
     if (line_end > from and buffer[line_end - 1] == '\r') {

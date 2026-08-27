@@ -139,10 +139,10 @@ pub const TcpListener = struct {
 
     pub fn getListenAddress(self: *const TcpListener) !std.net.Address {
         if (self.listen_fd < 0) return error.NotListening;
-        var storage: std.posix.sockaddr.storage = undefined;
-        var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
-        try std.posix.getsockname(self.listen_fd, @ptrCast(&storage), &len);
-        return std.net.Address.initPosix(@ptrCast(&storage));
+        var addr: std.net.Address = undefined;
+        var len: std.posix.socklen_t = @sizeOf(std.net.Address);
+        try std.posix.getsockname(self.listen_fd, &addr.any, &len);
+        return addr;
     }
 
     pub fn getPort(self: *const TcpListener) !u16 {
@@ -163,7 +163,7 @@ pub const TcpListener = struct {
     fn acceptNewConnections(self: *TcpListener) !void {
         while (true) {
             var client_addr: std.net.Address = undefined;
-            var client_addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
+            var client_addr_len: std.posix.socklen_t = @sizeOf(std.net.Address);
 
             const client_fd = std.posix.accept(
                 self.listen_fd,
@@ -228,11 +228,8 @@ pub const TcpListener = struct {
     fn handleFdEvent(self: *TcpListener, fd: i32, events: u32) void {
         const conn = self.findConnectionByFd(fd) orelse return;
 
-        if (events & (std.os.linux.EPOLL.ERR | std.os.linux.EPOLL.HUP | std.os.linux.EPOLL.RDHUP) != 0) {
-            self.closeConnection(conn);
-            return;
-        }
-
+        // Process readable data BEFORE checking hangup/error flags.
+        // When a peer sends final bytes and closes, both IN and RDHUP are set.
         if (events & std.os.linux.EPOLL.IN != 0) {
             if (fd == conn.client_fd) {
                 if (conn.buf_len >= Connection.BUFFER_SIZE) {
@@ -250,7 +247,7 @@ pub const TcpListener = struct {
                     },
                 };
                 if (read_bytes == 0) {
-                    // Peer closed connection cleanly
+                    conn.state = .closing;
                     self.closeConnection(conn);
                     return;
                 }
@@ -266,6 +263,7 @@ pub const TcpListener = struct {
                         },
                     };
                     if (read_bytes == 0) {
+                        conn.state = .closing;
                         self.closeConnection(conn);
                         return;
                     }
@@ -277,6 +275,12 @@ pub const TcpListener = struct {
 
         if (events & std.os.linux.EPOLL.OUT != 0) {
             // Upstream write or client write readiness (extended in later stages)
+        }
+
+        if (events & (std.os.linux.EPOLL.ERR | std.os.linux.EPOLL.HUP | std.os.linux.EPOLL.RDHUP) != 0) {
+            conn.state = .closing;
+            self.closeConnection(conn);
+            return;
         }
     }
 
