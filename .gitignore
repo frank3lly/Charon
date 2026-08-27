@@ -1,0 +1,114 @@
+zig-out/
+zig-cache/
+.zig-cache/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.bin
+*.pdb
+*.wasm
+
+*.key
+*.pem
+*.crt
+*.der
+*.p12
+*.pfx
+*.csr
+*.srl
+
+certs/
+ca/
+local_ca/
+ssl/
+!certs/.gitkeep
+!ca/.gitkeep
+
+*.har
+*.har.gz
+
+# Packet captures & raw stream dumps
+*.pcap
+*.pcapng
+*.dump
+*.raw
+
+# Proxy session logs and history databases
+*.log
+*.jsonl
+*.sqlite
+*.sqlite3
+*.db
+sessions/
+captures/
+history/
+dumps/
+logs/
+
+# Fuzzer / Intruder attack results & sensitive wordlists
+fuzz_results/
+results/
+wordlists/custom_*
+wordlists/private_*
+
+# ------------------------------------------------------------------------------
+# 4. Environment Variables, Local Configs & Auth Tokens
+# ------------------------------------------------------------------------------
+.env
+.env.*
+*.env
+*.local.toml
+config.local.toml
+charon.local.toml
+auth/
+tokens/
+secrets/
+
+# ------------------------------------------------------------------------------
+# 5. OS & Editor Artifacts
+# ------------------------------------------------------------------------------
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Linux / Vim / Emacs
+*~
+*.swp
+*.swo
+Session.vim
+.fuse_hidden*
+.directory
+
+# IDEs
+.vscode/
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+.idea/
+.zed/
+*.sublime-project
+*.sublime-workspace
+
+tmp/
+temp/
+scratch/
+*.tmp
+*.bak
+
+
+specs
+docs
+doc.zig
