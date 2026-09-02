@@ -74,12 +74,16 @@ pub fn main() !void {
         }
     }
 
-    // 2. Initialize Event Bus Ring Buffer
+    // 2. Initialize Root CA (auto-generate on first run, load on subsequent runs)
+    var root_ca = try Charon.crypto.RootCa.init(allocator);
+    defer root_ca.deinit(allocator);
+
+    // 3. Initialize Event Bus Ring Buffer
     const RB = Charon.event.RingBuffer(1024);
     const event_ring = try RB.init(allocator);
     defer event_ring.deinit();
 
-    // 3. Initialize TCP Listener
+    // 4. Initialize TCP Listener
     var listener = try Charon.net.TcpListener.init(allocator, .{
         .bind_address = cli_config.bind_address,
         .port = cli_config.port,
