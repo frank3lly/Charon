@@ -5,6 +5,12 @@ pub const ConnectionState = enum {
     idle,
     /// Connected to client; reading client's HTTP request.
     reading_request,
+    /// HTTP CONNECT method received; preparing TLS MITM tunnel.
+    connect_received,
+    /// Performing TLS handshake with the downstream client.
+    tls_handshake_client,
+    /// Performing TLS handshake with the upstream server.
+    tls_handshake_upstream,
     /// Client request complete; opening upstream connection.
     connecting_upstream,
     /// Forwarding client request bytes to upstream server.
@@ -27,6 +33,13 @@ pub const Connection = struct {
     upstream_fd: i32,
     upstream_addr: ?std.net.Address,
 
+    /// Whether this connection is upgraded to TLS.
+    is_tls: bool,
+    /// Opaque pointer to downstream client TLS session (SslHandle).
+    tls_client_ctx: ?*anyopaque,
+    /// Opaque pointer to upstream server TLS session (SslHandle).
+    tls_upstream_ctx: ?*anyopaque,
+
     /// Receive buffer for incoming client/upstream bytes.
     buf: [BUFFER_SIZE]u8,
     buf_len: usize,
@@ -48,6 +61,9 @@ pub const Connection = struct {
             .client_addr = undefined,
             .upstream_fd = -1,
             .upstream_addr = null,
+            .is_tls = false,
+            .tls_client_ctx = null,
+            .tls_upstream_ctx = null,
             .buf = undefined,
             .buf_len = 0,
             .buf_consumed = 0,
@@ -57,6 +73,16 @@ pub const Connection = struct {
     }
 
     pub fn reset(self: *Connection) void {
+        if (self.tls_client_ctx) |ctx| {
+            @import("../tls/engine.zig").TlsEngine.freeContext(ctx);
+            self.tls_client_ctx = null;
+        }
+        if (self.tls_upstream_ctx) |ctx| {
+            @import("../tls/engine.zig").TlsEngine.freeContext(ctx);
+            self.tls_upstream_ctx = null;
+        }
+        self.is_tls = false;
+
         if (self.client_fd >= 0) {
             std.posix.close(self.client_fd);
             self.client_fd = -1;

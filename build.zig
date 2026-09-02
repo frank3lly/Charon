@@ -9,7 +9,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
+    mod.linkSystemLibrary("ssl", .{});
+    mod.linkSystemLibrary("crypto", .{});
 
     // Charon Executable
     const exe = b.addExecutable(.{
@@ -18,11 +21,15 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
             .imports = &.{
                 .{ .name = "Charon", .module = mod },
             },
         }),
     });
+    exe.linkLibC();
+    exe.linkSystemLibrary("ssl");
+    exe.linkSystemLibrary("crypto");
 
     b.installArtifact(exe);
 
