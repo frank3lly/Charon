@@ -40,6 +40,11 @@ pub const Connection = struct {
     /// Opaque pointer to upstream server TLS session (SslHandle).
     tls_upstream_ctx: ?*anyopaque,
 
+    /// Target host and port for HTTP CONNECT tunnels.
+    target_host: [128]u8,
+    target_host_len: usize,
+    target_port: u16,
+
     /// Receive buffer for incoming client/upstream bytes.
     buf: [BUFFER_SIZE]u8,
     buf_len: usize,
@@ -64,12 +69,26 @@ pub const Connection = struct {
             .is_tls = false,
             .tls_client_ctx = null,
             .tls_upstream_ctx = null,
+            .target_host = undefined,
+            .target_host_len = 0,
+            .target_port = 443,
             .buf = undefined,
             .buf_len = 0,
             .buf_consumed = 0,
             .arena = std.heap.ArenaAllocator.init(child_allocator),
             .last_activity_ns = 0,
         };
+    }
+
+    pub fn setTargetHost(self: *Connection, host: []const u8, port: u16) void {
+        const len = @min(host.len, self.target_host.len);
+        @memcpy(self.target_host[0..len], host[0..len]);
+        self.target_host_len = len;
+        self.target_port = port;
+    }
+
+    pub fn getTargetHost(self: *const Connection) []const u8 {
+        return self.target_host[0..self.target_host_len];
     }
 
     pub fn reset(self: *Connection) void {
@@ -82,6 +101,8 @@ pub const Connection = struct {
             self.tls_upstream_ctx = null;
         }
         self.is_tls = false;
+        self.target_host_len = 0;
+        self.target_port = 443;
 
         if (self.client_fd >= 0) {
             std.posix.close(self.client_fd);

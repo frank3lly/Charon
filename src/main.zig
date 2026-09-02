@@ -74,9 +74,17 @@ pub fn main() !void {
         }
     }
 
-    // 2. Initialize Root CA (auto-generate on first run, load on subsequent runs)
+    // 2. Initialize Root CA and Certificate Forge
     var root_ca = try Charon.crypto.RootCa.init(allocator);
     defer root_ca.deinit(allocator);
+
+    var cert_forge = Charon.crypto.CertificateForge.init(allocator, &root_ca);
+    defer cert_forge.deinit();
+
+    try Charon.tls.TlsEngine.initGlobal();
+    defer Charon.tls.TlsEngine.deinitGlobal();
+
+    Charon.proxy.ConnectHandler.init(&cert_forge);
 
     // 3. Initialize Event Bus Ring Buffer
     const RB = Charon.event.RingBuffer(1024);
