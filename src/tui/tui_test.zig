@@ -36,6 +36,7 @@ test "TUI App navigation updates selection and scroll" {
     app.handleKey(.{ .key = .char, .ch = 'G' });
     try std.testing.expectEqual(@as(usize, 29), app.selected_index);
     app.handleKey(.{ .key = .char, .ch = 'g' });
+    app.handleKey(.{ .key = .char, .ch = 'g' });
     try std.testing.expectEqual(@as(usize, 0), app.selected_index);
 }
 
@@ -54,7 +55,7 @@ test "Quit handling on 'q' and Ctrl-C" {
 }
 
 test "View renderFrame writes valid ANSI without panic" {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [16384]u8 = undefined;
     var fbs = std.io.fixedBufferStream(&buffer);
     const writer = fbs.writer();
 

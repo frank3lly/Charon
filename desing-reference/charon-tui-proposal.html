@@ -1,0 +1,924 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Charon TUI — HTML design reference</title>
+
+  <!--
+    CHARON TUI DESIGN REFERENCE
+    ===========================
+
+    Purpose
+    -------
+    This file is a behavioral and visual reference for the native Zig TUI. It is
+    intentionally dependency-free and uses a strict, terminal-like grid rather
+    than browser-native cards, shadows, or floating overlays.
+
+    Translation notes for the Zig implementation
+    --------------------------------------------
+    1. Each visible horizontal region maps to a fixed-height Rect:
+       module tabs (1 row), contextual actions (1 row), workspace (remaining
+       rows), telemetry (1 row), and command dock (1 row; suggestions expand up).
+    2. CSS custom properties under :root are semantic color tokens. They should
+       become fields in the future ~/.config/charon/config.toml colorscheme.
+    3. Borders represent actual terminal cell borders. Do not reproduce browser
+       focus glow; use a brighter border plus the FOCUS label in the native TUI.
+    4. data-workspace and data-command values are stable conceptual identifiers,
+       useful when naming Zig enums/actions.
+    5. Browser animation is deliberately minimal and disabled by reduced-motion.
+
+    Recommended terminal minimum: 80x24. Preferred: 120x40 or larger.
+  -->
+
+  <style>
+    :root {
+      /*
+        FUTURE CONFIG MAPPING: [ui.colors]
+        All interface colors are semantic. A theme should override these tokens,
+        never individual components. The mockup uses true color, but the native
+        renderer may quantize them to the terminal's 256/16-color palette.
+      */
+      --bg: #0b0d10;
+      --surface: #11151a;
+      --surface-raised: #171c22;
+      --surface-active: #202833;
+      --border: #343d48;
+      --border-strong: #5d6a79;
+      --text: #d8dee7;
+      --text-strong: #f3f6fa;
+      --muted: #7f8a99;
+      --accent: #d7a84b;
+      --accent-strong: #f0c66d;
+      --success: #69c38f;
+      --warning: #e3aa59;
+      --danger: #ef746f;
+      --info: #73a9df;
+      --selection: #243c50;
+      --method-get: #78b6e5;
+      --method-post: #75c596;
+      --syntax-key: #9bb9dd;
+      --syntax-string: #a9cf9b;
+      --syntax-number: #e0b879;
+
+      /* Geometry mirrors terminal cells: square corners, no shadows. */
+      --cell-x: 0.72rem;
+      --cell-y: 0.42rem;
+      --line: 1px;
+      --terminal-width: 1440px;
+    }
+
+    * { box-sizing: border-box; }
+
+    html { color-scheme: dark; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background:
+        radial-gradient(circle at 50% -20%, #212833 0, transparent 40%),
+        var(--bg);
+      color: var(--text);
+      font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+        "Liberation Mono", "Courier New", monospace;
+      padding: clamp(0px, 2vw, 24px);
+    }
+
+    button, input, select, textarea { font: inherit; }
+
+    button { color: inherit; }
+
+    button:focus-visible,
+    input:focus-visible,
+    textarea:focus-visible,
+    select:focus-visible {
+      outline: 2px solid var(--accent-strong);
+      outline-offset: -2px;
+    }
+
+    .terminal {
+      width: min(100%, var(--terminal-width));
+      min-height: min(900px, calc(100vh - clamp(0px, 4vw, 48px)));
+      margin: 0 auto;
+      display: grid;
+      grid-template-rows: auto auto minmax(420px, 1fr) auto auto;
+      overflow: hidden;
+      background: var(--surface);
+      border: var(--line) solid var(--border-strong);
+    }
+
+    /* Row 1: primary modules. Tabs are consecutive rectangles like Burp Suite. */
+    .module-bar {
+      min-width: 0;
+      display: flex;
+      align-items: stretch;
+      overflow-x: auto;
+      scrollbar-width: thin;
+      background: var(--surface-raised);
+      border-bottom: var(--line) solid var(--border-strong);
+    }
+
+    .brand {
+      flex: 0 0 auto;
+      display: grid;
+      place-items: center;
+      padding: 0 calc(var(--cell-x) * 1.3);
+      color: var(--accent-strong);
+      font-weight: 800;
+      letter-spacing: .14em;
+      border-right: var(--line) solid var(--border-strong);
+    }
+
+    .module-tabs {
+      display: flex;
+      align-items: stretch;
+      min-width: max-content;
+    }
+
+    .module-tab {
+      position: relative;
+      border: 0;
+      border-right: var(--line) solid var(--border);
+      background: transparent;
+      padding: calc(var(--cell-y) * 1.6) calc(var(--cell-x) * 1.5);
+      cursor: pointer;
+    }
+
+    .module-tab:hover { background: var(--surface-active); }
+
+    .module-tab[aria-selected="true"] {
+      color: var(--text-strong);
+      background: var(--surface-active);
+    }
+
+    .module-tab[aria-selected="true"]::after {
+      content: "";
+      position: absolute;
+      inset: auto 0 0;
+      height: 2px;
+      background: var(--accent);
+    }
+
+    .module-tab .key,
+    .action-key,
+    kbd {
+      color: var(--muted);
+      font-size: .78em;
+    }
+
+    .listener-state {
+      margin-left: auto;
+      min-width: max-content;
+      display: flex;
+      align-items: center;
+      gap: .65rem;
+      padding: 0 calc(var(--cell-x) * 1.4);
+      border-left: var(--line) solid var(--border);
+      color: var(--muted);
+    }
+
+    .state-dot {
+      width: .55rem;
+      height: .55rem;
+      background: var(--success);
+      border-radius: 50%;
+    }
+
+    /* Row 2: commands change when the active workspace changes. */
+    .action-bar {
+      min-width: 0;
+      display: flex;
+      align-items: stretch;
+      overflow-x: auto;
+      background: var(--surface);
+      border-bottom: var(--line) solid var(--border-strong);
+    }
+
+    .context-label {
+      display: flex;
+      align-items: center;
+      min-width: max-content;
+      padding: 0 calc(var(--cell-x) * 1.2);
+      color: var(--accent-strong);
+      font-weight: 700;
+      border-right: var(--line) solid var(--border);
+    }
+
+    .context-actions { display: flex; min-width: max-content; }
+
+    .action-button {
+      border: 0;
+      border-right: var(--line) solid var(--border);
+      background: transparent;
+      padding: calc(var(--cell-y) * 1.1) calc(var(--cell-x) * 1.2);
+      cursor: pointer;
+    }
+
+    .action-button:hover { background: var(--surface-active); }
+    .action-button.primary { color: var(--accent-strong); font-weight: 700; }
+    .action-button.danger { color: var(--danger); }
+
+    /* Main workspace. Views not selected remain in the DOM to document layouts. */
+    .workspace { min-height: 0; overflow: hidden; }
+    .workspace-view { display: none; height: 100%; min-height: 0; }
+    .workspace-view.active { display: grid; }
+
+    .pane {
+      min-width: 0;
+      min-height: 0;
+      display: grid;
+      grid-template-rows: auto 1fr;
+      background: var(--surface);
+      border-color: var(--border-strong);
+      cursor: text;
+    }
+
+    .pane[data-focused="true"] {
+      box-shadow: inset 0 0 0 1px var(--accent);
+    }
+
+    .pane-header {
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: .8rem;
+      padding: calc(var(--cell-y) * .9) var(--cell-x);
+      background: var(--surface-raised);
+      border-bottom: var(--line) solid var(--border);
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: .08em;
+      font-size: .78rem;
+      font-weight: 700;
+    }
+
+    .pane-title { color: var(--text-strong); }
+    .pane-focus { margin-left: auto; color: var(--accent-strong); }
+    .pane[data-focused="false"] .pane-focus { display: none; }
+
+    .code-editor {
+      margin: 0;
+      min-width: 0;
+      min-height: 0;
+      overflow: auto;
+      padding: calc(var(--cell-y) * 1.4) calc(var(--cell-x) * 1.2);
+      white-space: pre;
+      tab-size: 2;
+      color: var(--text);
+      background: transparent;
+    }
+
+    .line-no {
+      display: inline-block;
+      width: 2.4rem;
+      color: #56616e;
+      user-select: none;
+    }
+
+    .request-line, .response-line { color: var(--text-strong); }
+    .method-post { color: var(--method-post); font-weight: 700; }
+    .method-get { color: var(--method-get); font-weight: 700; }
+    .header-name, .json-key { color: var(--syntax-key); }
+    .json-string { color: var(--syntax-string); }
+    .json-number { color: var(--syntax-number); }
+    .status-error { color: var(--danger); font-weight: 700; }
+    .status-ok { color: var(--success); font-weight: 700; }
+    .caret { color: var(--bg); background: var(--accent-strong); }
+
+    /* Repeater: exact left-request/right-response composition requested. */
+    .repeater-layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .repeater-layout .request-pane { border-right: var(--line) solid var(--border-strong); }
+
+    /* Proxy: event history plus a vertically stacked request/response inspector. */
+    .proxy-layout { grid-template-columns: minmax(250px, 36%) minmax(0, 64%); }
+    .history-pane { border-right: var(--line) solid var(--border-strong); }
+    .detail-stack { min-width: 0; min-height: 0; display: grid; grid-template-rows: 1fr 1fr; }
+    .detail-stack > .pane:first-child { border-bottom: var(--line) solid var(--border-strong); }
+
+    .event-table, .metric-table {
+      width: 100%;
+      border-collapse: collapse;
+      white-space: nowrap;
+      font-size: .9rem;
+    }
+
+    .event-table th, .event-table td,
+    .metric-table th, .metric-table td {
+      padding: .55rem .65rem;
+      border-bottom: var(--line) solid var(--border);
+      text-align: left;
+    }
+
+    .event-table th, .metric-table th { color: var(--muted); font-weight: 500; }
+    .event-table tbody tr { cursor: pointer; }
+    .event-table tbody tr:hover { background: var(--surface-raised); }
+    .event-table tbody tr.selected { background: var(--selection); }
+
+    .dashboard-layout {
+      grid-template-columns: repeat(4, 1fr);
+      grid-template-rows: auto 1fr;
+      gap: var(--line);
+      background: var(--border-strong);
+    }
+
+    .metric {
+      background: var(--surface);
+      padding: 1.1rem;
+    }
+
+    .metric-label { color: var(--muted); text-transform: uppercase; letter-spacing: .08em; }
+    .metric-value { margin-top: .35rem; color: var(--text-strong); font-size: 1.8rem; }
+    .dashboard-table { grid-column: 1 / -1; overflow: auto; background: var(--surface); }
+
+    .fuzzer-layout {
+      grid-template-columns: 1.2fr .8fr;
+      grid-template-rows: 1fr 1fr;
+    }
+
+    .fuzzer-layout > :nth-child(1) { border-right: var(--line) solid var(--border-strong); border-bottom: var(--line) solid var(--border-strong); }
+    .fuzzer-layout > :nth-child(2) { border-bottom: var(--line) solid var(--border-strong); }
+    .fuzzer-results { grid-column: 1 / -1; }
+
+    .payload-config, .settings-grid {
+      padding: 1rem;
+      overflow: auto;
+    }
+
+    .field { display: grid; grid-template-columns: 12rem 1fr; align-items: center; gap: 1rem; margin-bottom: .8rem; }
+    .field label { color: var(--muted); }
+    .field input, .field select {
+      width: 100%;
+      min-width: 0;
+      border: var(--line) solid var(--border);
+      border-radius: 0;
+      padding: .4rem .55rem;
+      color: var(--text);
+      background: var(--bg);
+    }
+
+    .settings-layout { grid-template-columns: 230px 1fr; }
+    .settings-nav { border-right: var(--line) solid var(--border-strong); padding: .5rem 0; }
+    .settings-nav button {
+      display: block;
+      width: 100%;
+      padding: .55rem .8rem;
+      border: 0;
+      background: transparent;
+      text-align: left;
+    }
+    .settings-nav button[aria-current="page"] { color: var(--accent-strong); background: var(--surface-active); }
+
+    /* Penultimate row: persistent runtime telemetry, never used for commands. */
+    .telemetry-bar {
+      min-width: 0;
+      display: flex;
+      overflow-x: auto;
+      background: var(--surface-active);
+      border-top: var(--line) solid var(--border-strong);
+      border-bottom: var(--line) solid var(--border-strong);
+      white-space: nowrap;
+    }
+
+    .telemetry-item { padding: calc(var(--cell-y) * .72) var(--cell-x); border-right: var(--line) solid var(--border); }
+    .mode { min-width: 8ch; color: var(--bg); background: var(--accent); font-weight: 800; text-align: center; }
+    .telemetry-label { color: var(--muted); }
+    .telemetry-value { color: var(--text-strong); }
+    .telemetry-spacer { flex: 1; }
+
+    /* Final row: unified contextual slash and global Ex command dock. */
+    .command-area { position: relative; min-width: 0; background: var(--bg); }
+
+    .command-suggestions {
+      position: absolute;
+      z-index: 4;
+      inset: auto 0 100%;
+      display: none;
+      max-height: 11rem;
+      overflow: auto;
+      background: var(--surface-raised);
+      border-top: var(--line) solid var(--border-strong);
+    }
+
+    .command-suggestions.open { display: block; }
+
+    .suggestion {
+      width: 100%;
+      display: grid;
+      grid-template-columns: minmax(14ch, auto) 1fr auto;
+      gap: 1rem;
+      padding: .48rem .75rem;
+      border: 0;
+      border-bottom: var(--line) solid var(--border);
+      background: transparent;
+      text-align: left;
+      cursor: pointer;
+    }
+
+    .suggestion:hover, .suggestion.active { background: var(--selection); }
+    .suggestion-command { color: var(--accent-strong); }
+    .suggestion-description { color: var(--text); }
+    .suggestion-scope { color: var(--muted); font-size: .8rem; text-transform: uppercase; }
+
+    .command-row { display: grid; grid-template-columns: auto 1fr auto; align-items: center; }
+    .prompt-symbol { padding-left: .75rem; color: var(--accent-strong); font-weight: 800; }
+    .command-input {
+      width: 100%;
+      min-width: 0;
+      border: 0;
+      padding: calc(var(--cell-y) * 1.15) .55rem;
+      color: var(--text-strong);
+      background: transparent;
+      outline: 0;
+    }
+    .command-hint { padding-right: .75rem; color: var(--muted); white-space: nowrap; }
+
+    .toast {
+      position: fixed;
+      right: 1.25rem;
+      bottom: 1.25rem;
+      display: none;
+      padding: .7rem .9rem;
+      color: var(--text-strong);
+      background: var(--surface-raised);
+      border: var(--line) solid var(--success);
+    }
+    .toast.show { display: block; }
+
+    /*
+      COMPACT TUI CONTRACT (~80x24)
+      Native behavior: only one Repeater pane occupies the workspace. The user
+      switches with Ctrl-w h/l or the pane tabs. This avoids unreadably narrow
+      HTTP lines and keeps the command dock permanently available.
+    */
+    @media (max-width: 900px), (max-height: 620px) {
+      body { padding: 0; }
+      .terminal { min-height: 100vh; border: 0; }
+      .brand { display: none; }
+      .listener-state .listener-label { display: none; }
+      .dashboard-layout { grid-template-columns: repeat(2, 1fr); }
+      .repeater-layout { grid-template-columns: 1fr; }
+      .repeater-layout .pane { grid-column: 1; grid-row: 1; border-right: 0; }
+      .repeater-layout .pane[data-focused="false"] { display: none; }
+      .proxy-layout { grid-template-columns: 1fr; }
+      .proxy-layout .history-pane { display: none; }
+      .settings-layout { grid-template-columns: 1fr; }
+      .settings-nav { display: none; }
+      .command-hint { display: none; }
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .module-tab::after { transition: opacity 120ms ease; }
+      .toast.show { animation: toast-in 140ms ease-out; }
+      @keyframes toast-in { from { opacity: 0; transform: translateY(4px); } }
+    }
+  </style>
+</head>
+
+<body>
+  <main class="terminal" aria-label="Charon terminal UI design reference">
+    <header class="module-bar">
+      <div class="brand" aria-label="Charon">CHARON</div>
+      <nav class="module-tabs" role="tablist" aria-label="Workspaces">
+        <button class="module-tab" role="tab" aria-selected="false" data-workspace="dashboard"><span class="key">1</span> Dashboard</button>
+        <button class="module-tab" role="tab" aria-selected="false" data-workspace="proxy"><span class="key">2</span> Proxy</button>
+        <button class="module-tab" role="tab" aria-selected="true" data-workspace="repeater"><span class="key">3</span> Repeater 1</button>
+        <button class="module-tab" role="tab" aria-selected="false" data-workspace="fuzzer"><span class="key">4</span> Fuzzer</button>
+        <button class="module-tab" role="tab" aria-selected="false" data-workspace="settings"><span class="key">5</span> Settings</button>
+      </nav>
+      <div class="listener-state" title="Proxy listener is accepting connections">
+        <span class="state-dot" aria-hidden="true"></span>
+        <span class="listener-label">LISTENING</span>
+        <strong>:8080</strong>
+      </div>
+    </header>
+
+    <section class="action-bar" aria-label="Contextual actions">
+      <div class="context-label" id="context-label">REPEATER 1</div>
+      <div class="context-actions" id="context-actions"></div>
+    </section>
+
+    <section class="workspace">
+      <section class="workspace-view dashboard-layout" data-view="dashboard" aria-label="Dashboard workspace">
+        <article class="metric"><div class="metric-label">Session requests</div><div class="metric-value">247</div></article>
+        <article class="metric"><div class="metric-label">In scope</div><div class="metric-value">163</div></article>
+        <article class="metric"><div class="metric-label">Intercepted</div><div class="metric-value">3</div></article>
+        <article class="metric"><div class="metric-label">Data transferred</div><div class="metric-value">4.8 MB</div></article>
+        <div class="dashboard-table">
+          <div class="pane-header"><span class="pane-title">Activity</span><span>Current session by host</span></div>
+          <table class="metric-table">
+            <thead><tr><th>Host</th><th>Requests</th><th>2xx</th><th>4xx</th><th>5xx</th><th>Avg</th></tr></thead>
+            <tbody>
+              <tr><td>api.target.local</td><td>126</td><td>91</td><td>34</td><td>1</td><td>84 ms</td></tr>
+              <tr><td>auth.target.local</td><td>72</td><td>48</td><td>24</td><td>0</td><td>112 ms</td></tr>
+              <tr><td>cdn.target.local</td><td>49</td><td>49</td><td>0</td><td>0</td><td>31 ms</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="workspace-view proxy-layout" data-view="proxy" aria-label="Proxy workspace">
+        <article class="pane history-pane" data-pane="history" data-focused="false">
+          <header class="pane-header"><span class="pane-title">1 History</span><span>247 events</span><span class="pane-focus">FOCUS</span></header>
+          <div style="overflow:auto">
+            <table class="event-table">
+              <thead><tr><th>#</th><th>Method</th><th>Host</th><th>Status</th></tr></thead>
+              <tbody>
+                <tr><td>245</td><td class="method-get">GET</td><td>cdn.target.local</td><td class="status-ok">200</td></tr>
+                <tr class="selected"><td>246</td><td class="method-post">POST</td><td>api.target.local</td><td class="status-error">401</td></tr>
+                <tr><td>247</td><td class="method-get">GET</td><td>api.target.local</td><td class="status-ok">200</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+        <div class="detail-stack">
+          <article class="pane" data-pane="request" data-focused="true">
+            <header class="pane-header"><span class="pane-title">2 Request</span><span>Raw</span><span class="pane-focus">FOCUS</span></header>
+            <pre class="code-editor"><span class="request-line"><span class="method-post">POST</span> /api/v1/session HTTP/1.1</span>
+<span class="header-name">Host:</span> api.target.local
+<span class="header-name">Content-Type:</span> application/json
+<span class="header-name">Content-Length:</span> 43
+
+{<span class="json-key">"email"</span>:<span class="json-string">"kai@target.local"</span>,<span class="json-key">"password"</span>:<span class="json-string">"test"</span>}</pre>
+          </article>
+          <article class="pane" data-pane="response" data-focused="false">
+            <header class="pane-header"><span class="pane-title">3 Response</span><span>Pretty</span><span class="pane-focus">FOCUS</span></header>
+            <pre class="code-editor"><span class="response-line">HTTP/1.1 <span class="status-error">401 Unauthorized</span></span>
+<span class="header-name">Content-Type:</span> application/json
+<span class="header-name">Content-Length:</span> 56
+
+{
+  <span class="json-key">"error"</span>: <span class="json-string">"invalid_credentials"</span>,
+  <span class="json-key">"attempts_remaining"</span>: <span class="json-number">2</span>
+}</pre>
+          </article>
+        </div>
+      </section>
+
+      <section class="workspace-view repeater-layout active" data-view="repeater" aria-label="Repeater workspace">
+        <article class="pane request-pane" data-pane="request" data-focused="true" tabindex="0">
+          <header class="pane-header"><span class="pane-title">1 Request</span><span>Editable · Raw</span><span>1/3 history</span><span class="pane-focus">FOCUS</span></header>
+          <pre class="code-editor" contenteditable="true" spellcheck="false" aria-label="Editable HTTP request"><span class="line-no"> 1</span><span class="request-line"><span class="method-post">POST</span> /api/v1/session HTTP/1.1</span>
+<span class="line-no"> 2</span><span class="header-name">Host:</span> api.target.local
+<span class="line-no"> 3</span><span class="header-name">User-Agent:</span> charon/0.1.0
+<span class="line-no"> 4</span><span class="header-name">Accept:</span> application/json
+<span class="line-no"> 5</span><span class="header-name">Content-Type:</span> application/json
+<span class="line-no"> 6</span><span class="header-name">Content-Length:</span> 57
+<span class="line-no"> 7</span>
+<span class="line-no"> 8</span>{
+<span class="line-no"> 9</span>  <span class="json-key">"email"</span>: <span class="json-string">"kai@target.local"</span>,
+<span class="line-no">10</span>  <span class="json-key">"password"</span>: <span class="json-string">"<span class="caret">t</span>est"</span>
+<span class="line-no">11</span>}</pre>
+        </article>
+
+        <article class="pane response-pane" data-pane="response" data-focused="false" tabindex="0">
+          <header class="pane-header"><span class="pane-title">2 Response</span><span>Pretty · JSON</span><span id="response-time">83 ms</span><span class="pane-focus">FOCUS</span></header>
+          <pre class="code-editor"><span class="line-no"> 1</span><span class="response-line">HTTP/1.1 <span class="status-error">401 Unauthorized</span></span>
+<span class="line-no"> 2</span><span class="header-name">Date:</span> Tue, 02 Sep 2026 15:42:08 GMT
+<span class="line-no"> 3</span><span class="header-name">Content-Type:</span> application/json; charset=utf-8
+<span class="line-no"> 4</span><span class="header-name">Content-Length:</span> 56
+<span class="line-no"> 5</span><span class="header-name">X-Request-Id:</span> 7a91be42
+<span class="line-no"> 6</span>
+<span class="line-no"> 7</span>{
+<span class="line-no"> 8</span>  <span class="json-key">"error"</span>: <span class="json-string">"invalid_credentials"</span>,
+<span class="line-no"> 9</span>  <span class="json-key">"attempts_remaining"</span>: <span class="json-number">2</span>
+<span class="line-no">10</span>}</pre>
+        </article>
+      </section>
+
+      <section class="workspace-view fuzzer-layout" data-view="fuzzer" aria-label="Fuzzer workspace">
+        <article class="pane" data-pane="template" data-focused="true">
+          <header class="pane-header"><span class="pane-title">1 Request template</span><span>2 payload positions</span><span class="pane-focus">FOCUS</span></header>
+          <pre class="code-editor"><span class="method-post">POST</span> /api/v1/session HTTP/1.1
+<span class="header-name">Host:</span> api.target.local
+<span class="header-name">Content-Type:</span> application/json
+
+{<span class="json-key">"email"</span>:<span class="json-string">"§admin§"</span>,<span class="json-key">"password"</span>:<span class="json-string">"§password§"</span>}</pre>
+        </article>
+        <article class="pane" data-pane="payloads" data-focused="false">
+          <header class="pane-header"><span class="pane-title">2 Payload configuration</span><span class="pane-focus">FOCUS</span></header>
+          <div class="payload-config">
+            <div class="field"><label for="attack-type">Attack type</label><select id="attack-type"><option>Sniper</option><option>Battering ram</option></select></div>
+            <div class="field"><label for="payload-source">Payload source</label><input id="payload-source" value="./wordlists/top-1000.txt"></div>
+            <div class="field"><label for="concurrency">Concurrency</label><input id="concurrency" type="number" value="8"></div>
+            <div class="field"><label for="delay">Delay</label><input id="delay" value="0 ms"></div>
+          </div>
+        </article>
+        <article class="pane fuzzer-results" data-pane="results" data-focused="false">
+          <header class="pane-header"><span class="pane-title">3 Results</span><span>82/1000</span><span>8 workers</span><span class="pane-focus">FOCUS</span></header>
+          <div style="overflow:auto"><table class="metric-table"><thead><tr><th>#</th><th>Payload</th><th>Status</th><th>Length</th><th>Time</th></tr></thead><tbody><tr><td>80</td><td>welcome1</td><td>401</td><td>56</td><td>81 ms</td></tr><tr><td>81</td><td>letmein</td><td>401</td><td>56</td><td>78 ms</td></tr><tr style="background:var(--selection)"><td>82</td><td>charon</td><td class="status-ok">200</td><td>248</td><td>84 ms</td></tr></tbody></table></div>
+        </article>
+      </section>
+
+      <section class="workspace-view settings-layout" data-view="settings" aria-label="Settings workspace">
+        <nav class="settings-nav" aria-label="Settings sections">
+          <button aria-current="page">Appearance</button><button>Proxy listener</button><button>TLS &amp; certificates</button><button>Scope</button><button>Keybindings</button><button>Storage</button>
+        </nav>
+        <article class="pane" data-pane="settings" data-focused="true">
+          <header class="pane-header"><span class="pane-title">Appearance</span><span>Mirrors ~/.config/charon/config.toml</span><span class="pane-focus">FOCUS</span></header>
+          <div class="settings-grid">
+            <div class="field"><label for="theme">Colorscheme</label><select id="theme"><option>charon-dark</option><option>terminal</option><option>gruvbox</option><option>solarized</option></select></div>
+            <div class="field"><label for="true-color">Color capability</label><select id="true-color"><option>Auto detect</option><option>True color</option><option>256 color</option><option>16 color</option></select></div>
+            <div class="field"><label for="line-numbers">Line numbers</label><select id="line-numbers"><option>On</option><option>Off</option></select></div>
+            <div class="field"><label for="compact-mode">Compact at 80 columns</label><select id="compact-mode"><option>Auto</option><option>Always</option><option>Never</option></select></div>
+          </div>
+        </article>
+      </section>
+    </section>
+
+    <footer class="telemetry-bar" aria-label="Runtime status">
+      <div class="telemetry-item mode" id="mode-indicator">NORMAL</div>
+      <div class="telemetry-item"><span class="telemetry-label">Workspace </span><span class="telemetry-value" id="workspace-status">Repeater 1</span></div>
+      <div class="telemetry-item"><span class="telemetry-label">Status </span><span class="telemetry-value" id="status-code">401</span></div>
+      <div class="telemetry-item"><span class="telemetry-label">Size </span><span class="telemetry-value">347 B</span></div>
+      <div class="telemetry-item"><span class="telemetry-label">Time </span><span class="telemetry-value" id="telemetry-time">83 ms</span></div>
+      <div class="telemetry-item"><span class="telemetry-label">TLS </span><span class="telemetry-value">1.3</span></div>
+      <div class="telemetry-spacer"></div>
+      <div class="telemetry-item"><span class="telemetry-label">Pane </span><span class="telemetry-value" id="pane-status">Request</span></div>
+      <div class="telemetry-item"><span class="telemetry-value">Ctrl-w h/l</span></div>
+    </footer>
+
+    <section class="command-area" aria-label="Command line">
+      <div class="command-suggestions" id="command-suggestions" role="listbox" aria-label="Command suggestions"></div>
+      <div class="command-row">
+        <span class="prompt-symbol" id="prompt-symbol">›</span>
+        <input class="command-input" id="command-input" aria-label="Contextual or global command" autocomplete="off" spellcheck="false" placeholder="Type / for workspace actions or : for global commands">
+        <span class="command-hint">/ contextual · : global · Esc cancel</span>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    /*
+      INTERACTION REFERENCE
+      ---------------------
+      This is not application architecture. It documents expected states and
+      keyboard behavior for the Zig action dispatcher. The native implementation
+      should route keys through its Vim FSM, then mutate application state, then
+      render. Keep network work off the render/input thread.
+    */
+    const workspaceConfig = {
+      dashboard: {
+        label: "DASHBOARD",
+        status: "Dashboard",
+        actions: [
+          ["Clear", ":clear", "danger"], ["Export", ":export", ""], ["Refresh", "/refresh", ""]
+        ]
+      },
+      proxy: {
+        label: "PROXY",
+        status: "Proxy",
+        actions: [
+          ["Intercept: off", "/intercept", "primary"], ["Forward", "/forward", ""],
+          ["Drop", "/drop", "danger"], ["Scope", "/scope", ""], ["Filter", "/filter", ""]
+        ]
+      },
+      repeater: {
+        label: "REPEATER 1",
+        status: "Repeater 1",
+        actions: [
+          ["Send", "/send", "primary"], ["New", "/new", ""], ["History", "/history", ""],
+          ["Pretty: auto", "/pretty", ""], ["Follow redirects: on", "/redirects", ""]
+        ]
+      },
+      fuzzer: {
+        label: "FUZZER",
+        status: "Fuzzer",
+        actions: [
+          ["Start", "/start", "primary"], ["Pause", "/pause", ""], ["Stop", "/stop", "danger"],
+          ["Positions", "/positions", ""], ["Payloads", "/payloads", ""]
+        ]
+      },
+      settings: {
+        label: "SETTINGS",
+        status: "Settings",
+        actions: [["Write config", ":w", "primary"], ["Reload config", ":reload", ""], ["Defaults", ":defaults", "danger"]]
+      }
+    };
+
+    /* Slash commands are scoped to the active workspace; colon commands global. */
+    const contextualCommands = {
+      dashboard: [
+        ["/refresh", "Refresh dashboard counters"], ["/hosts", "Focus host activity table"]
+      ],
+      proxy: [
+        ["/intercept", "Toggle request interception"], ["/forward", "Forward selected intercepted request"],
+        ["/drop", "Drop selected intercepted request"], ["/scope", "Edit active scope"],
+        ["/filter", "Filter request history"], ["/repeater", "Send selected request to Repeater"]
+      ],
+      repeater: [
+        ["/send", "Execute the current request"], ["/new", "Open another Repeater tab"],
+        ["/history", "Browse this tab's send history"], ["/pretty", "Toggle raw and formatted body"],
+        ["/diff", "Compare against a previous response"], ["/redirects", "Toggle redirect following"],
+        ["/find", "Search within the focused pane"]
+      ],
+      fuzzer: [
+        ["/start", "Start the configured attack"], ["/pause", "Pause active workers"],
+        ["/stop", "Stop the attack"], ["/positions", "Edit payload positions"],
+        ["/payloads", "Configure the payload source"]
+      ],
+      settings: [["/appearance", "Open appearance settings"], ["/keybindings", "Open keybinding settings"]]
+    };
+
+    const globalCommands = [
+      [":set", "Change a runtime option"], [":theme", "Switch colorscheme"],
+      [":port", "Change the proxy listener port"], [":scope", "Add or remove an in-scope host"],
+      [":filter", "Apply a global display filter"], [":export", "Export HAR or JSONL"],
+      [":ca", "Show or regenerate the root CA"], [":help", "Open help for a topic"],
+      [":clear", "Clear session history"], [":q", "Quit Charon"]
+    ];
+
+    const tabs = [...document.querySelectorAll(".module-tab")];
+    const views = [...document.querySelectorAll(".workspace-view")];
+    const contextLabel = document.querySelector("#context-label");
+    const contextActions = document.querySelector("#context-actions");
+    const workspaceStatus = document.querySelector("#workspace-status");
+    const commandInput = document.querySelector("#command-input");
+    const suggestions = document.querySelector("#command-suggestions");
+    const promptSymbol = document.querySelector("#prompt-symbol");
+    const modeIndicator = document.querySelector("#mode-indicator");
+    const paneStatus = document.querySelector("#pane-status");
+    const toast = document.querySelector("#toast");
+    let activeWorkspace = "repeater";
+    let activeSuggestion = 0;
+    let toastTimer;
+
+    function setWorkspace(name) {
+      activeWorkspace = name;
+      tabs.forEach(tab => tab.setAttribute("aria-selected", String(tab.dataset.workspace === name)));
+      views.forEach(view => view.classList.toggle("active", view.dataset.view === name));
+      contextLabel.textContent = workspaceConfig[name].label;
+      workspaceStatus.textContent = workspaceConfig[name].status;
+      renderActions();
+      closeSuggestions();
+      setFocusedPane(document.querySelector(`[data-view="${name}"] [data-focused="true"]`));
+    }
+
+    function renderActions() {
+      contextActions.replaceChildren(...workspaceConfig[activeWorkspace].actions.map(([label, command, tone]) => {
+        const button = document.createElement("button");
+        button.className = `action-button ${tone}`;
+        button.innerHTML = `${label} <span class="action-key">${command}</span>`;
+        button.addEventListener("click", () => executeCommand(command));
+        return button;
+      }));
+    }
+
+    function setFocusedPane(pane) {
+      if (!pane) return;
+      document.querySelectorAll(`[data-view="${activeWorkspace}"] [data-pane]`).forEach(item => item.dataset.focused = "false");
+      pane.dataset.focused = "true";
+      const readable = pane.dataset.pane[0].toUpperCase() + pane.dataset.pane.slice(1);
+      paneStatus.textContent = readable;
+    }
+
+    function cyclePane(direction = 1) {
+      const panes = [...document.querySelectorAll(`[data-view="${activeWorkspace}"] [data-pane]`)];
+      if (!panes.length) return;
+      const current = panes.findIndex(pane => pane.dataset.focused === "true");
+      setFocusedPane(panes[(current + direction + panes.length) % panes.length]);
+    }
+
+    function commandList(value) {
+      if (value.startsWith(":")) return globalCommands.map(item => [...item, "global"]);
+      if (value.startsWith("/")) return contextualCommands[activeWorkspace].map(item => [...item, activeWorkspace]);
+      return [];
+    }
+
+    function renderSuggestions() {
+      const value = commandInput.value.trim().toLowerCase();
+      promptSymbol.textContent = value.startsWith(":") ? ":" : value.startsWith("/") ? "/" : "›";
+      const prefix = value.split(/\s/)[0];
+      const matches = commandList(value).filter(([command]) => command.startsWith(prefix));
+      activeSuggestion = Math.min(activeSuggestion, Math.max(0, matches.length - 1));
+      suggestions.replaceChildren(...matches.map(([command, description, scope], index) => {
+        const option = document.createElement("button");
+        option.className = `suggestion ${index === activeSuggestion ? "active" : ""}`;
+        option.setAttribute("role", "option");
+        option.innerHTML = `<span class="suggestion-command">${command}</span><span class="suggestion-description">${description}</span><span class="suggestion-scope">${scope}</span>`;
+        option.addEventListener("click", () => {
+          commandInput.value = `${command} `;
+          commandInput.focus();
+          renderSuggestions();
+        });
+        return option;
+      }));
+      suggestions.classList.toggle("open", matches.length > 0);
+    }
+
+    function closeSuggestions() {
+      suggestions.classList.remove("open");
+      suggestions.replaceChildren();
+      activeSuggestion = 0;
+    }
+
+    function showToast(message) {
+      clearTimeout(toastTimer);
+      toast.textContent = message;
+      toast.classList.add("show");
+      toastTimer = setTimeout(() => toast.classList.remove("show"), 1800);
+    }
+
+    function simulateSend() {
+      if (activeWorkspace !== "repeater") {
+        showToast("/send is available in Repeater");
+        return;
+      }
+      modeIndicator.textContent = "WAIT";
+      modeIndicator.style.background = "var(--info)";
+      showToast("Sending request to api.target.local…");
+      setTimeout(() => {
+        const duration = 70 + Math.floor(Math.random() * 45);
+        document.querySelector("#response-time").textContent = `${duration} ms`;
+        document.querySelector("#telemetry-time").textContent = `${duration} ms`;
+        modeIndicator.textContent = "NORMAL";
+        modeIndicator.style.background = "var(--accent)";
+        showToast(`Response received · 401 · ${duration} ms`);
+      }, 650);
+    }
+
+    function executeCommand(raw) {
+      const command = raw.trim().split(/\s/)[0];
+      if (!command) return;
+      if (command === "/send") simulateSend();
+      else if (command === "/pretty") showToast("Response view changed: Raw → Pretty");
+      else if (command === "/intercept") showToast("Intercept enabled · queue 0");
+      else if (command === ":theme") showToast("Theme command preview — colors remain configurable");
+      else if (command === ":q") showToast("Mockup only: native Charon would quit");
+      else showToast(`Executed ${raw.trim()}`);
+      commandInput.value = "";
+      promptSymbol.textContent = "›";
+      closeSuggestions();
+      commandInput.blur();
+      modeIndicator.textContent = "NORMAL";
+    }
+
+    tabs.forEach(tab => tab.addEventListener("click", () => setWorkspace(tab.dataset.workspace)));
+    document.querySelectorAll("[data-pane]").forEach(pane => pane.addEventListener("click", () => {
+      const view = pane.closest("[data-view]");
+      if (view?.dataset.view === activeWorkspace) setFocusedPane(pane);
+    }));
+
+    commandInput.addEventListener("input", () => {
+      activeSuggestion = 0;
+      renderSuggestions();
+      modeIndicator.textContent = commandInput.value.startsWith(":") ? "COMMAND" : "ACTION";
+    });
+
+    commandInput.addEventListener("keydown", event => {
+      const options = [...suggestions.querySelectorAll(".suggestion")];
+      if (event.key === "ArrowDown" && options.length) {
+        event.preventDefault();
+        activeSuggestion = (activeSuggestion + 1) % options.length;
+        renderSuggestions();
+      } else if (event.key === "ArrowUp" && options.length) {
+        event.preventDefault();
+        activeSuggestion = (activeSuggestion - 1 + options.length) % options.length;
+        renderSuggestions();
+      } else if (event.key === "Tab" && options.length) {
+        event.preventDefault();
+        commandInput.value = `${options[activeSuggestion].querySelector(".suggestion-command").textContent} `;
+        renderSuggestions();
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        executeCommand(commandInput.value);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        commandInput.value = "";
+        closeSuggestions();
+        commandInput.blur();
+        promptSymbol.textContent = "›";
+        modeIndicator.textContent = "NORMAL";
+      }
+    });
+
+    document.addEventListener("keydown", event => {
+      if (document.activeElement === commandInput) return;
+      if (event.ctrlKey && event.key === "Enter") {
+        event.preventDefault();
+        simulateSend();
+      } else if (event.key === "/" || event.key === ":") {
+        event.preventDefault();
+        commandInput.value = event.key;
+        commandInput.focus();
+        renderSuggestions();
+        modeIndicator.textContent = event.key === ":" ? "COMMAND" : "ACTION";
+      } else if (event.ctrlKey && event.key.toLowerCase() === "w") {
+        /* Browser cannot capture the second Vim chord reliably without an FSM;
+           Tab demonstrates the same focus-ring state in this reference. */
+        event.preventDefault();
+        cyclePane(1);
+      } else if (event.key === "Tab" && !event.shiftKey) {
+        event.preventDefault();
+        cyclePane(1);
+      } else if (event.key >= "1" && event.key <= "5" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        const tab = tabs[Number(event.key) - 1];
+        if (tab) setWorkspace(tab.dataset.workspace);
+      }
+    });
+
+    renderActions();
+  </script>
+</body>
+</html>

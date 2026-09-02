@@ -1,0 +1,83 @@
+const std = @import("std");
+const theme = @import("theme.zig");
+const Theme = theme.Theme;
+
+pub const Tab = enum(u8) {
+    dashboard = 1,
+    proxy = 2,
+    repeater = 3,
+    fuzzer = 4,
+    settings = 5,
+
+    pub fn name(self: Tab) []const u8 {
+        return switch (self) {
+            .dashboard => "Dashboard",
+            .proxy => "Proxy",
+            .repeater => "Repeater 1",
+            .fuzzer => "Fuzzer",
+            .settings => "Settings",
+        };
+    }
+};
+
+/// Renders Row 1: Module Bar (Brand, Consecutive Tabs 1-5, Listener Status)
+pub fn renderModuleBar(writer: anytype, width: u16, active_tab: Tab, port: u16, is_listening: bool) !void {
+    var printed_cols: usize = 0;
+    try writer.writeAll(Theme.SURFACE_RAISED);
+
+    // 1. Brand: CHARON in bold accent (hidden on narrow screens < 80 cols to reserve room for tabs)
+    if (width >= 80) {
+        const brand = " Charon v0.1.0 ";
+        try writer.writeAll(Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ brand ++ Theme.RESET ++ Theme.SURFACE_RAISED);
+        try writer.writeAll(Theme.FG_BORDER_STRONG ++ "│" ++ Theme.RESET ++ Theme.SURFACE_RAISED);
+        printed_cols += brand.len + 1;
+    }
+
+    // 2. Tabs 1 to 5
+    inline for (std.meta.tags(Tab)) |tab| {
+        const is_active = (tab == active_tab);
+        const tab_bg = if (is_active) Theme.SURFACE_ACTIVE else Theme.SURFACE_RAISED;
+        const text_fg = if (is_active) Theme.FG_TEXT_STRONG ++ Theme.BOLD else Theme.FG_TEXT;
+        const key_num = @intFromEnum(tab);
+
+        try writer.writeAll(tab_bg);
+        try writer.print(" {s}{d}{s} {s}{s} ", .{
+            Theme.FG_MUTED,
+            key_num,
+            Theme.RESET ++ tab_bg,
+            text_fg,
+            tab.name(),
+        });
+        try writer.writeAll(Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_RAISED);
+
+        printed_cols += 1 + 1 + 1 + tab.name().len + 1 + 1; // " N Tab │"
+    }
+
+    // 3. Listener state on far right
+    var listener_buf: [32]u8 = undefined;
+    const symbol = if (is_listening) "● " else "○ ";
+    const text_state = if (is_listening) "LISTENING " else "STOPPED ";
+    const full_listener = std.fmt.bufPrint(&listener_buf, "{s}{s}:{d} ", .{ symbol, text_state, port }) catch "● :8080";
+    const needed_full = full_listener.len + 2;
+
+    const sym_color = if (is_listening) Theme.FG_SUCCESS else Theme.FG_MUTED;
+
+    if (width > printed_cols + needed_full) {
+        const pad = width - printed_cols - needed_full;
+        for (0..pad) |_| {
+            try writer.writeByte(' ');
+        }
+        try writer.writeAll(Theme.FG_BORDER ++ "│ " ++ Theme.RESET ++ Theme.SURFACE_RAISED);
+        try writer.writeAll(sym_color);
+        try writer.writeAll(symbol);
+        try writer.writeAll(Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_MUTED);
+        try writer.writeAll(text_state);
+        try writer.print(Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ ":{d} " ++ Theme.RESET, .{port});
+    } else {
+        // Compact listener: symbol + port
+        try writer.writeAll(Theme.FG_BORDER ++ "│ " ++ Theme.RESET ++ Theme.SURFACE_RAISED);
+        try writer.writeAll(sym_color);
+        try writer.writeAll(symbol);
+        try writer.print(Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ ":{d} " ++ Theme.RESET, .{port});
+    }
+}

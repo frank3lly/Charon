@@ -177,6 +177,7 @@ pub fn processConnection(
         // Intercept HTTP CONNECT method
         if (std.mem.eql(u8, req.request_line.raw_method, "CONNECT")) {
             var ev = @import("../event/event.zig").Event.init();
+            ev.id = conn.id;
             ev.timestamp_ns = std.time.nanoTimestamp();
             ev.setMethod(req.request_line.raw_method);
             ev.setHost(req.getHeader("Host") orelse req.request_line.target);
@@ -195,6 +196,7 @@ pub fn processConnection(
         }
 
         var ev = @import("../event/event.zig").Event.init();
+        ev.id = conn.id;
         ev.timestamp_ns = std.time.nanoTimestamp();
         ev.setMethod(req.request_line.raw_method);
         ev.setHost(req.getHeader("Host") orelse conn.getTargetHost());
@@ -292,6 +294,7 @@ pub fn processConnection(
             }
         }
 
+        ev.duration_ns = @intCast(@max(0, std.time.nanoTimestamp() - ev.timestamp_ns));
         event_ring.publish(ev);
         listener.closeConnection(conn);
     }
