@@ -4,6 +4,7 @@ pub const net = @import("net/mod.zig");
 pub const http = @import("http/mod.zig");
 pub const proxy = @import("proxy/mod.zig");
 pub const crypto = @import("crypto/mod.zig");
+pub const tls = @import("tls/mod.zig");
 pub const event = @import("event/mod.zig");
 pub const tui = @import("tui/mod.zig");
 
@@ -13,6 +14,7 @@ test "all tests" {
     _ = http;
     _ = proxy;
     _ = crypto;
+    _ = tls;
     _ = event;
     _ = tui;
 }
