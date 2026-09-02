@@ -387,7 +387,7 @@ pub fn buildRootCaCertificateDer(
     return allocator.dupe(u8, cert_seq.getSlice());
 }
 
-fn buildName(allocator: std.mem.Allocator, common_name: []const u8) ![]u8 {
+pub fn buildName(allocator: std.mem.Allocator, common_name: []const u8) ![]u8 {
     var atv = DerBuilder.init(allocator);
     defer atv.deinit();
     try atv.appendOid(&der.oids.common_name);
@@ -406,7 +406,7 @@ fn buildName(allocator: std.mem.Allocator, common_name: []const u8) ![]u8 {
     return allocator.dupe(u8, name.getSlice());
 }
 
-fn buildSubjectPublicKeyInfo(allocator: std.mem.Allocator, pub_key: ecdsa.PublicKey) ![]u8 {
+pub fn buildSubjectPublicKeyInfo(allocator: std.mem.Allocator, pub_key: ecdsa.PublicKey) ![]u8 {
     var spki = DerBuilder.init(allocator);
     defer spki.deinit();
 

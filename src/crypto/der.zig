@@ -44,6 +44,10 @@ pub const oids = struct {
     pub const authority_key_identifier = [_]u8{ 0x55, 0x1D, 0x23 };
     /// 2.5.29.17 - id-ce-subjectAltName
     pub const subject_alt_name = [_]u8{ 0x55, 0x1D, 0x11 };
+    /// 2.5.29.37 - id-ce-extKeyUsage
+    pub const ext_key_usage = [_]u8{ 0x55, 0x1D, 0x25 };
+    /// 1.3.6.1.5.5.7.3.1 - id-kp-serverAuth (TLS Web Server Authentication)
+    pub const server_auth = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 };
 };
 
 /// ASN.1 DER (Distinguished Encoding Rules) Builder
