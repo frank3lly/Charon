@@ -68,6 +68,9 @@ pub const Connection = struct {
     /// Pending owned request resolved from intercept gate waiting for upstream connect/write.
     pending_request: ?OwnedRequest = null,
 
+    /// Validated prepared request from editor/modification.
+    prepared_request: ?@import("../http/editable_request.zig").PreparedRequest = null,
+
     /// Event summary retained until the complete response reaches the client.
     current_event: Event,
     has_current_event: bool,
@@ -87,6 +90,7 @@ pub const Connection = struct {
             .pending_write = &.{},
             .write_offset = 0,
             .pending_request = null,
+            .prepared_request = null,
             .current_event = Event.init(),
             .has_current_event = false,
             .tls_client_ctx = null,
@@ -117,6 +121,11 @@ pub const Connection = struct {
         if (self.pending_request) |*req| {
             req.deinit();
             self.pending_request = null;
+        }
+
+        if (self.prepared_request) |*pr| {
+            pr.deinit();
+            self.prepared_request = null;
         }
 
         if (self.tls_client_ctx) |ctx| {

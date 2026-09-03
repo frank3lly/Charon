@@ -48,6 +48,7 @@ pub const App = struct {
     session_store: ?*@import("../session/store.zig").SessionStore = null,
     event_ring: ?*@import("../event/ring_buffer.zig").RingBuffer(1024) = null,
     status_message: ?[]const u8 = null,
+    diag_msg_buf: [256]u8 = undefined,
     held_editors: std.AutoHashMap(u64, @import("editor/mod.zig").Editor),
 
     pub fn init(allocator: std.mem.Allocator, port: u16) !App {
@@ -76,6 +77,7 @@ pub const App = struct {
             .session_store = null,
             .event_ring = null,
             .status_message = null,
+            .diag_msg_buf = undefined,
             .held_editors = std.AutoHashMap(u64, @import("editor/mod.zig").Editor).init(allocator),
         };
     }
@@ -139,25 +141,73 @@ pub const App = struct {
                         self.status_message = "No intercepted request";
                         return;
                     }
-                    if (ctrl.queue.peekMut(ctrl.selected_queue_index)) |held_ptr| {
-                        const ex_id = held_ptr.request.exchange_id;
-                        if (self.held_editors.getPtr(ex_id)) |ed| {
-                            if (ed.dirty) {
-                                if (ed.document.buffer.toOwnedSlice(held_ptr.request.allocator)) |mod_raw| {
-                                    held_ptr.request.allocator.free(held_ptr.request.raw);
-                                    held_ptr.request.raw = mod_raw;
-                                } else |_| {}
-                            }
+                    const held_ptr = ctrl.queue.peekMut(ctrl.selected_queue_index) orelse {
+                        self.status_message = "No intercepted request";
+                        return;
+                    };
+                    const ex_id = held_ptr.request.exchange_id;
+
+                    var prepared_opt: ?@import("../http/mod.zig").PreparedRequest = null;
+                    var is_modified = false;
+
+                    if (self.held_editors.getPtr(ex_id)) |ed| {
+                        const editor_bytes = ed.document.buffer.toOwnedSlice(self.allocator) catch {
+                            self.status_message = "Out of memory";
+                            return;
+                        };
+                        defer self.allocator.free(editor_bytes);
+
+                        const source: @import("../http/mod.zig").SourceTarget = .{
+                            .scheme = held_ptr.request.scheme,
+                            .host = held_ptr.request.host,
+                            .port = held_ptr.request.port,
+                        };
+
+                        const res = @import("../http/mod.zig").prepareRequest(self.allocator, editor_bytes, source);
+                        switch (res) {
+                            .err => |diag| {
+                                self.mode = .intercept;
+                                const msg = @import("../http/mod.zig").formatDiagnostic(diag, &self.diag_msg_buf);
+                                self.status_message = msg;
+                                return;
+                            },
+                            .ok => |prep| {
+                                prepared_opt = prep;
+                                is_modified = ed.dirty;
+                            },
+                        }
+                    }
+
+                    if (prepared_opt) |prep| {
+                        if (self.session_store) |store| {
+                            store.updateRequest(
+                                ex_id,
+                                prep.scheme,
+                                prep.host,
+                                prep.port,
+                                prep.wire,
+                                is_modified,
+                            ) catch {};
                         }
                         if (self.held_editors.fetchRemove(ex_id)) |kv| {
                             var val = kv.value;
                             val.deinit();
                         }
-                    }
-                    if (!ctrl.forwardHeld(listener, self.session_store, event_ring)) {
-                        self.status_message = "No intercepted request";
+                        if (!ctrl.forwardHeldWithPrepared(prep, listener, self.session_store, event_ring)) {
+                            self.status_message = "No intercepted request";
+                        } else {
+                            self.status_message = null;
+                        }
                     } else {
-                        self.status_message = null;
+                        if (self.held_editors.fetchRemove(ex_id)) |kv| {
+                            var val = kv.value;
+                            val.deinit();
+                        }
+                        if (!ctrl.forwardHeld(listener, self.session_store, event_ring)) {
+                            self.status_message = "No intercepted request";
+                        } else {
+                            self.status_message = null;
+                        }
                     }
                 }
             },

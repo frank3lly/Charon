@@ -31,6 +31,7 @@ pub const CapturedExchange = struct {
     status: ?u16,
     outcome: Outcome,
     error_text: ?[]u8,
+    modified: bool = false,
 
     pub fn clone(self: *const CapturedExchange, allocator: std.mem.Allocator) !CapturedExchange {
         const host_copy = try allocator.dupe(u8, self.host);
@@ -62,6 +63,7 @@ pub const CapturedExchange = struct {
             .status = self.status,
             .outcome = self.outcome,
             .error_text = err_copy,
+            .modified = self.modified,
         };
     }
 

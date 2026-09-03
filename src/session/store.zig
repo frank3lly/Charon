@@ -126,6 +126,38 @@ pub const SessionStore = struct {
         self.slots[slot_idx].?.outcome = outcome;
     }
 
+    pub fn updateRequest(
+        self: *SessionStore,
+        id: u64,
+        scheme: Scheme,
+        host: []const u8,
+        port: u16,
+        raw: []const u8,
+        modified: bool,
+    ) !void {
+        const slot_idx = self.id_to_slot.get(id) orelse return error.UnknownExchange;
+        const record = &self.slots[slot_idx].?;
+
+        const is_truncated = raw.len > self.max_request_bytes;
+        const captured_raw = if (is_truncated) raw[0..self.max_request_bytes] else raw;
+
+        const new_host = try self.allocator.dupe(u8, host);
+        errdefer self.allocator.free(new_host);
+
+        const new_raw = try self.allocator.dupe(u8, captured_raw);
+        errdefer self.allocator.free(new_raw);
+
+        self.allocator.free(record.host);
+        self.allocator.free(record.request_raw);
+
+        record.scheme = scheme;
+        record.host = new_host;
+        record.port = port;
+        record.request_raw = new_raw;
+        record.request_truncated = is_truncated;
+        record.modified = modified;
+    }
+
     pub fn complete(
         self: *SessionStore,
         id: u64,

@@ -156,7 +156,9 @@ fn writeUpstream(conn: anytype) !bool {
             else => return err,
         };
 
-    conn.write_offset += n;
+    if (n == 0) return error.UpstreamClosed;
+
+    conn.write_offset = std.math.add(usize, conn.write_offset, n) catch return error.WriteOverflow;
     conn.last_activity_ns = std.time.nanoTimestamp();
     return conn.write_offset == conn.pending_write.len;
 }
@@ -221,6 +223,29 @@ pub fn processConnection(
     if (conn.state == .idle or conn.state == .closing or conn.state == .intercepted_request) return;
 
     if (conn.state == .queued_for_upstream) {
+        if (conn.prepared_request) |*prep| {
+            if (!conn.is_tls and conn.upstream_fd < 0) {
+                const address = upstream.resolveHost(conn.arena.allocator(), prep.host, prep.port) catch |err| {
+                    std.log.warn("DNS resolution failed for {s}: {}", .{ prep.host, err });
+                    failConnection(listener, conn, "DNS resolution failed");
+                    return;
+                };
+                conn.upstream_fd = upstream.startConnectUpstream(address) catch |err| {
+                    std.log.warn("Upstream connect failed to {s}:{d}: {}", .{ prep.host, prep.port, err });
+                    failConnection(listener, conn, "Upstream connection failed");
+                    return;
+                };
+                conn.upstream_addr = address;
+            }
+
+            conn.pending_write = prep.wire;
+            conn.write_offset = 0;
+            conn.buf_len = 0;
+            conn.buf_consumed = 0;
+            conn.state = .forwarding_to_upstream;
+            return;
+        }
+
         const pending = if (conn.pending_request) |*p| p else {
             failConnection(listener, conn, "No pending request");
             return;

@@ -90,3 +90,72 @@ test "pipeline resumes nonblocking writes and reads before closing" {
     const response_len = try std.posix.read(client_pair[1], &response_buf);
     try std.testing.expectEqualStrings(response, response_buf[0..response_len]);
 }
+
+test "pipeline: prepared request forwarding and session store recording" {
+    const allocator = std.testing.allocator;
+
+    var client_pair: [2]std.posix.fd_t = undefined;
+    var upstream_pair: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &client_pair) != 0)
+        return error.Unexpected;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &upstream_pair) != 0) {
+        std.posix.close(client_pair[0]);
+        std.posix.close(client_pair[1]);
+        return error.Unexpected;
+    }
+    defer std.posix.close(client_pair[1]);
+    defer std.posix.close(upstream_pair[1]);
+
+    var store = try @import("../session/store.zig").SessionStore.init(allocator, .{});
+    defer store.deinit();
+
+    const ex_id = try store.insertRequest(null, 1, .http, "127.0.0.1", 80, "GET /original HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+
+    const wire_copy = try allocator.dupe(u8, "POST /modified HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\ntest");
+    const host_copy = try allocator.dupe(u8, "127.0.0.1");
+    const target_copy = try allocator.dupe(u8, "/modified");
+
+    const prep = @import("../http/editable_request.zig").PreparedRequest{
+        .allocator = allocator,
+        .wire = wire_copy,
+        .scheme = .http,
+        .host = host_copy,
+        .port = 80,
+        .method = .POST,
+        .origin_target = target_copy,
+        .body_offset = wire_copy.len - 4,
+    };
+
+    try store.updateRequest(ex_id, prep.scheme, prep.host, prep.port, prep.wire, true);
+
+    var conn = Connection.init(allocator);
+    defer conn.deinit();
+    conn.client_fd = client_pair[0];
+    conn.upstream_fd = upstream_pair[0];
+    conn.prepared_request = prep;
+    conn.state = .queued_for_upstream;
+    conn.current_event = Event.init();
+    conn.current_event.id = ex_id;
+
+    var listener = TestListener{};
+    var ring = TestRing{};
+
+    // First step: transitions queued_for_upstream -> forwarding_to_upstream
+    pipeline.processConnection(&listener, &conn, &ring, &store, null);
+    try std.testing.expectEqual(@import("../net/connection.zig").ConnectionState.forwarding_to_upstream, conn.state);
+    try std.testing.expect(conn.write_offset == 0);
+
+    // Second step: writes upstream -> reading_response
+    pipeline.processConnection(&listener, &conn, &ring, &store, null);
+    try std.testing.expectEqual(@import("../net/connection.zig").ConnectionState.reading_response, conn.state);
+
+    // Verify written wire bytes
+    var read_buf: [256]u8 = undefined;
+    const n = try std.posix.read(upstream_pair[1], &read_buf);
+    try std.testing.expectEqualStrings(wire_copy, read_buf[0..n]);
+
+    // Verify session store has updated request and modified = true
+    const captured = store.get(ex_id).?;
+    try std.testing.expectEqualStrings(wire_copy, captured.request_raw);
+    try std.testing.expect(captured.modified);
+}

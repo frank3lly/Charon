@@ -118,11 +118,26 @@ pub const InterceptController = struct {
         session_store: ?*SessionStore,
         event_ring: anytype,
     ) void {
+        self.resolveEntryWithPrepared(entry, null, resolution, listener, session_store, event_ring);
+    }
+
+    pub fn resolveEntryWithPrepared(
+        self: *InterceptController,
+        entry: HeldRequest,
+        prepared: ?@import("../http/editable_request.zig").PreparedRequest,
+        resolution: Resolution,
+        listener: anytype,
+        session_store: ?*SessionStore,
+        event_ring: anytype,
+    ) void {
         _ = self;
         switch (resolution) {
             .forward, .forward_all, .timeout, .overflow => {
                 const conn_opt = listener.findConnectionById(entry.request.connection_id);
                 if (conn_opt) |conn| {
+                    if (prepared) |p| {
+                        conn.prepared_request = p;
+                    }
                     conn.pending_request = entry.request;
                     conn.state = .queued_for_upstream;
                     listener.@"resume"(conn) catch |err| {
@@ -145,11 +160,19 @@ pub const InterceptController = struct {
                     ev.state = .failed;
                     event_ring.publish(ev);
 
+                    if (prepared) |p| {
+                        var mut_p = p;
+                        mut_p.deinit();
+                    }
                     var mut_entry = entry;
                     mut_entry.deinit();
                 }
             },
             .drop => {
+                if (prepared) |p| {
+                    var mut_p = p;
+                    mut_p.deinit();
+                }
                 const drop_response =
                     "HTTP/1.1 502 Bad Gateway\r\n" ++
                     "Server: Charon/0.2.0\r\n" ++
@@ -204,6 +227,16 @@ pub const InterceptController = struct {
         session_store: ?*SessionStore,
         event_ring: anytype,
     ) bool {
+        return self.forwardHeldWithPrepared(null, listener, session_store, event_ring);
+    }
+
+    pub fn forwardHeldWithPrepared(
+        self: *InterceptController,
+        prepared: ?@import("../http/editable_request.zig").PreparedRequest,
+        listener: anytype,
+        session_store: ?*SessionStore,
+        event_ring: anytype,
+    ) bool {
         if (self.queue.len == 0) return false;
         if (self.selected_queue_index >= self.queue.len) {
             self.selected_queue_index = 0;
@@ -213,7 +246,7 @@ pub const InterceptController = struct {
         const exchange_id = held_ptr.request.exchange_id;
         const entry = self.queue.removeByExchangeId(exchange_id) orelse return false;
 
-        self.resolveEntry(entry, .forward, listener, session_store, event_ring);
+        self.resolveEntryWithPrepared(entry, prepared, .forward, listener, session_store, event_ring);
 
         if (self.selected_queue_index >= self.queue.len and self.queue.len > 0) {
             self.selected_queue_index = self.queue.len - 1;
