@@ -132,6 +132,7 @@ pub const Terminal = struct {
                     'D' => return .{ .key = .left },
                     'H' => return .{ .key = .home },
                     'F' => return .{ .key = .end },
+                    'Z' => return .{ .key = .tab, .ch = '\t', .modifiers = .{ .shift = true } },
                     '1', '7' => {
                         const fourth = self.readByte() orelse return .{ .key = .escape };
                         if (fourth == '~') return .{ .key = .home };

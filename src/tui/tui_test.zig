@@ -46,7 +46,6 @@ fn expectExactFrameSize(frame: []const u8, expected_width: usize, expected_rows:
     try std.testing.expectEqual(expected_rows, count);
 }
 
-
 test "TUI App navigation updates selection and scroll" {
     const allocator = std.testing.allocator;
     var app = try App.init(allocator, 8080);
@@ -94,6 +93,49 @@ test "Quit handling requires :q or Ctrl-C" {
     app.should_quit = false;
     app.handleKey(.{ .key = .ctrl_c });
     try std.testing.expect(app.should_quit);
+}
+
+test "Repeater focus is scoped and request editor enters Insert mode" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+
+    // Workspace switching must not carry Proxy's History pane into Repeater.
+    app.handleKey(.{ .key = .char, .ch = '3' });
+    try std.testing.expectEqual(@import("tab_bar.zig").Tab.repeater, app.active_tab);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.request, app.focus_ring.active());
+
+    // A physical Tab event cycles only the two Repeater panes.
+    app.handleKey(.{ .key = .tab, .ch = '\t' });
+    try std.testing.expectEqual(@import("pane.zig").PaneType.response, app.focus_ring.active());
+    app.handleKey(.{ .key = .tab, .ch = '\t' });
+    try std.testing.expectEqual(@import("pane.zig").PaneType.request, app.focus_ring.active());
+
+    // Editing through the public input dispatcher changes the selected tab's
+    // owned request buffer and Escape returns to Normal mode.
+    app.handleKey(.{ .key = .char, .ch = 'e' });
+    try std.testing.expectEqual(@import("vim.zig").Mode.insert, app.mode);
+    app.handleKey(.{ .key = .char, .ch = 'X' });
+    const editor = app.getActiveEditor().?;
+    try std.testing.expect(editor.dirty);
+    const bytes = try editor.document.buffer.toOwnedSlice(allocator);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("XGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", bytes);
+    app.handleKey(.{ .key = .escape });
+    try std.testing.expectEqual(@import("vim.zig").Mode.normal, app.mode);
+}
+
+test "focus input is ignored by workspaces without panes" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+
+    app.handleKey(.{ .key = .char, .ch = '1' });
+    const original = app.focus_ring.active();
+    app.handleKey(.{ .key = .tab, .ch = '\t' });
+    app.handleKey(.{ .key = .char, .ch = 'w', .modifiers = .{ .ctrl = true } });
+    app.handleKey(.{ .key = .char, .ch = 'l' });
+    try std.testing.expectEqual(original, app.focus_ring.active());
 }
 test "View renderFrame writes valid ANSI without panic" {
     var buffer: [16384]u8 = undefined;

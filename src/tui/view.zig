@@ -146,8 +146,8 @@ pub fn renderFullFrame(
     repeater_total: usize,
     response_scroll_offset: usize,
 ) !void {
-    // Move cursor to top-left
-    try writer.writeAll(ANSI.CURSOR_HOME);
+    // Hide cursor during render, then move to top-left
+    try writer.writeAll("\x1b[?25l" ++ ANSI.CURSOR_HOME);
 
     // 1. Below Minimum Check: Terminal smaller than 80x24
     if (cols < 80 or rows < 24) {
@@ -250,32 +250,49 @@ pub fn renderFullFrame(
     if ((mode == .action or mode == .command) and suggestions.len > 0) {
         try renderSuggestionsOverlay(writer, cols, rows, suggestions, suggestion_idx);
     }
+
+    // Clear any stale content below the rendered frame
+    try writer.writeAll("\x1b[J");
+
+    // The editor renders its own reverse-video cursor cell. The hardware cursor
+    // is only useful in the dock, where it is positioned by terminal output.
+    if (mode == .action or mode == .command or mode == .search) {
+        try writer.writeAll("\x1b[?25h");
+    }
 }
 
 /// Renders warning message when terminal is below 80x24 minimum
 fn renderBelowMinimumSize(writer: anytype, cols: u16, rows: u16) !void {
-    try writer.writeAll(ANSI.CLEAR_SCREEN ++ ANSI.CURSOR_HOME ++ Theme.BG);
+    try writer.writeAll(ANSI.CURSOR_HOME ++ Theme.BG);
     var r: u16 = 0;
     while (r < rows) : (r += 1) {
-        if (r == rows / 2 - 1) {
-            try writer.print("\x1b[{d};1H", .{r + 1});
+        if (r == rows / 2 -| 1) {
             var msg_buf: [80]u8 = undefined;
             const msg = std.fmt.bufPrint(&msg_buf, " Terminal size too small: {d}x{d} (minimum: 80x24) ", .{ cols, rows }) catch " Terminal too small (min: 80x24) ";
-            const pad = if (cols > msg.len) (cols - msg.len) / 2 else 0;
-            for (0..pad) |_| try writer.writeByte(' ');
+            const msg_len = @min(msg.len, cols);
+            const pad_left = if (cols > msg_len) (cols - msg_len) / 2 else 0;
+            const pad_right = if (cols > pad_left + msg_len) cols - pad_left - msg_len else 0;
+            for (0..pad_left) |_| try writer.writeByte(' ');
             try writer.writeAll(Theme.FG_WARNING ++ Theme.BOLD);
-            try writer.writeAll(msg);
+            try writer.writeAll(msg[0..msg_len]);
             try writer.writeAll(Theme.RESET ++ Theme.BG);
+            for (0..pad_right) |_| try writer.writeByte(' ');
         } else if (r == rows / 2) {
-            try writer.print("\x1b[{d};1H", .{r + 1});
             const sub = " Please resize your terminal window or press 'q' to quit ";
-            const pad = if (cols > sub.len) (cols - sub.len) / 2 else 0;
-            for (0..pad) |_| try writer.writeByte(' ');
+            const sub_len = @min(sub.len, cols);
+            const pad_left = if (cols > sub_len) (cols - sub_len) / 2 else 0;
+            const pad_right = if (cols > pad_left + sub_len) cols - pad_left - sub_len else 0;
+            for (0..pad_left) |_| try writer.writeByte(' ');
             try writer.writeAll(Theme.FG_MUTED);
-            try writer.writeAll(sub);
+            try writer.writeAll(sub[0..sub_len]);
             try writer.writeAll(Theme.RESET ++ Theme.BG);
+            for (0..pad_right) |_| try writer.writeByte(' ');
+        } else {
+            for (0..cols) |_| try writer.writeByte(' ');
         }
+        if (r < rows - 1) try writer.writeAll("\r\n");
     }
+    try writer.writeAll("\x1b[J");
 }
 
 fn renderEditorLine(

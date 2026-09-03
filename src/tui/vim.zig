@@ -24,6 +24,7 @@ pub const Action = union(enum) {
     scroll_page_up,
     scroll_page_down,
     cycle_focus,
+    cycle_focus_previous,
     focus_left,
     focus_right,
     focus_up,
@@ -182,8 +183,25 @@ pub fn handleKey(mode: Mode, key: KeyEvent, accum: *KeyAccumulator, current_ms: 
         return .repeater_send;
     }
 
+    // Terminal input reports a physical Tab as its own key rather than as a
+    // character. Keep both representations supported for synthetic callers.
+    if (key.key == .tab) {
+        accum.clear();
+        return if (key.modifiers.shift) .cycle_focus_previous else .cycle_focus;
+    }
+
     if (key.key == .char) {
-        accum.push(key.ch, current_ms);
+        // Raw terminal control bytes are decoded into a printable codepoint plus
+        // a modifier. Translate them back for the existing Vim sequence FSM.
+        const sequence_ch: u21 = if (key.modifiers.ctrl) switch (key.ch) {
+            'w', 'W' => 23,
+            'd', 'D' => 4,
+            'u', 'U' => 21,
+            'f', 'F' => 6,
+            'b', 'B' => 2,
+            else => key.ch,
+        } else key.ch;
+        accum.push(sequence_ch, current_ms);
 
         if (accum.len == 1) {
             switch (accum.sequence[0]) {

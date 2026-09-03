@@ -145,6 +145,43 @@ pub const App = struct {
         return null;
     }
 
+    // Switch workspaces while keeping focus on a pane that actually exists in
+    // the destination workspace. Repeater has only Request and Response.
+    pub fn setActiveTab(self: *App, tab: Tab) void {
+        self.active_tab = tab;
+        if (tab == .repeater and self.focus_ring.active() == .history) {
+            self.focus_ring.set(.request);
+        }
+    }
+
+    fn cycleFocus(self: *App, backwards: bool) void {
+        switch (self.active_tab) {
+            .proxy => if (backwards) self.focus_ring.prev() else self.focus_ring.next(),
+            .repeater => switch (self.focus_ring.active()) {
+                .request => self.focus_ring.set(.response),
+                .response, .history => self.focus_ring.set(.request),
+            },
+            else => {},
+        }
+    }
+
+    fn moveFocus(self: *App, direction: enum { left, right, up, down }) void {
+        switch (self.active_tab) {
+            .proxy => switch (direction) {
+                .left => self.focus_ring.focusLeft(),
+                .right => self.focus_ring.focusRight(),
+                .up => self.focus_ring.focusUp(),
+                .down => self.focus_ring.focusDown(),
+            },
+            .repeater => switch (direction) {
+                .left => self.focus_ring.set(.request),
+                .right => self.focus_ring.set(.response),
+                .up, .down => {},
+            },
+            else => {},
+        }
+    }
+
     pub fn getWorkspaceLabel(self: *App) []const u8 {
         if (self.active_tab == .repeater) {
             const inst = if (self.repeater_manager) |mgr| mgr.selected_index + 1 else 1;
@@ -258,27 +295,27 @@ pub const App = struct {
     pub fn executeAction(self: *App, request: @import("command.zig").ActionRequest) @import("command.zig").CommandResult {
         switch (request.id) {
             .workspace_dashboard => {
-                self.active_tab = .dashboard;
+                self.setActiveTab(.dashboard);
                 return .{ .ok = "" };
             },
             .workspace_proxy => {
-                self.active_tab = .proxy;
+                self.setActiveTab(.proxy);
                 return .{ .ok = "" };
             },
             .workspace_repeater => {
-                self.active_tab = .repeater;
+                self.setActiveTab(.repeater);
                 return .{ .ok = "" };
             },
             .workspace_fuzzer => {
-                self.active_tab = .fuzzer;
+                self.setActiveTab(.fuzzer);
                 return .{ .ok = "" };
             },
             .workspace_settings => {
-                self.active_tab = .settings;
+                self.setActiveTab(.settings);
                 return .{ .ok = "" };
             },
             .focus_next_pane => {
-                self.focus_ring.next();
+                self.cycleFocus(false);
                 return .{ .ok = "" };
             },
             .intercept_toggle => {
@@ -481,7 +518,7 @@ pub const App = struct {
                         }
                     }
                 }
-                self.active_tab = .repeater;
+                self.setActiveTab(.repeater);
                 return .{ .ok = "Cloned to Repeater" };
             },
             .proxy_find => {
@@ -509,6 +546,7 @@ pub const App = struct {
                             return .{ .err = .{ .message = @errorName(err) } };
                         }
                     };
+                    self.repeater_response_scroll_offset = 0;
                     return .{ .ok = "Request sent" };
                 }
                 return .{ .err = .{ .message = "Repeater not initialized" } };
@@ -1186,11 +1224,12 @@ pub const App = struct {
             .scroll_half_up => self.moveUp(10),
             .scroll_page_down => self.moveDown(20),
             .scroll_page_up => self.moveUp(20),
-            .cycle_focus => self.focus_ring.next(),
-            .focus_left => self.focus_ring.focusLeft(),
-            .focus_right => self.focus_ring.focusRight(),
-            .focus_up => self.focus_ring.focusUp(),
-            .focus_down => self.focus_ring.focusDown(),
+            .cycle_focus => self.cycleFocus(false),
+            .cycle_focus_previous => self.cycleFocus(true),
+            .focus_left => self.moveFocus(.left),
+            .focus_right => self.moveFocus(.right),
+            .focus_up => self.moveFocus(.up),
+            .focus_down => self.moveFocus(.down),
             .search_next => {
                 _ = self.search_state.moveMatch(.next);
                 self.jumpToCurrentMatch();
@@ -1199,8 +1238,7 @@ pub const App = struct {
                 _ = self.search_state.moveMatch(.previous);
                 self.jumpToCurrentMatch();
             },
-            .toggle_intercept, .forward_held, .drop_held, .forward_all, .edit_held, .previous_held, .open_repeater,
-            .repeater_send, .new_repeater_tab, .close_repeater_tab, .toggle_history, .next_repeater_instance, .previous_repeater_instance => {
+            .toggle_intercept, .forward_held, .drop_held, .forward_all, .edit_held, .previous_held, .open_repeater, .repeater_send, .new_repeater_tab, .close_repeater_tab, .toggle_history, .next_repeater_instance, .previous_repeater_instance => {
                 self.dispatchAction(action);
             },
             .next_held => {
@@ -1214,16 +1252,16 @@ pub const App = struct {
             .next_workspace => {
                 const cur = @intFromEnum(self.active_tab);
                 const next_val: u8 = if (cur >= 5) 1 else cur + 1;
-                self.active_tab = @enumFromInt(next_val);
+                self.setActiveTab(@enumFromInt(next_val));
             },
             .previous_workspace => {
                 const cur = @intFromEnum(self.active_tab);
                 const prev_val: u8 = if (cur <= 1) 5 else cur - 1;
-                self.active_tab = @enumFromInt(prev_val);
+                self.setActiveTab(@enumFromInt(prev_val));
             },
             .select_workspace => |ws| {
                 if (ws >= 1 and ws <= 5) {
-                    self.active_tab = @enumFromInt(ws);
+                    self.setActiveTab(@enumFromInt(ws));
                 }
             },
             .open_action_dock => {
@@ -1256,6 +1294,11 @@ pub const App = struct {
                         }
                         return;
                     }
+                    // Scroll response pane when focused on response (not history)
+                    if (self.focus_ring.active() == .response and !tab.history_open) {
+                        self.repeater_response_scroll_offset += count;
+                        return;
+                    }
                 }
             }
         }
@@ -1277,6 +1320,15 @@ pub const App = struct {
                             tab.history_selection -= count;
                         } else {
                             tab.history_selection = 0;
+                        }
+                        return;
+                    }
+                    // Scroll response pane when focused on response (not history)
+                    if (self.focus_ring.active() == .response and !tab.history_open) {
+                        if (self.repeater_response_scroll_offset >= count) {
+                            self.repeater_response_scroll_offset -= count;
+                        } else {
+                            self.repeater_response_scroll_offset = 0;
                         }
                         return;
                     }
