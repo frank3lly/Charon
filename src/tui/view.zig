@@ -112,6 +112,10 @@ pub fn renderFrame(
         .passthrough,
         null,
         null,
+        null,
+        1,
+        1,
+        0,
     );
 }
 
@@ -137,6 +141,10 @@ pub fn renderFullFrame(
     proxy_state: @import("action_bar.zig").ProxyState,
     telemetry_extra: ?TelemetryInfo,
     active_editor: ?*const @import("editor/mod.zig").Editor,
+    repeater_tab: ?*const @import("../repeater/mod.zig").RepeaterTab,
+    repeater_instance: usize,
+    repeater_total: usize,
+    response_scroll_offset: usize,
 ) !void {
     // Move cursor to top-left
     try writer.writeAll(ANSI.CURSOR_HOME);
@@ -148,11 +156,16 @@ pub fn renderFullFrame(
     }
 
     // Row 1: Module Bar
-    try renderModuleBar(writer, cols, active_tab, port, is_listening);
+    try renderModuleBar(writer, cols, active_tab, port, is_listening, repeater_instance);
     try writer.writeAll("\r\n");
 
     // Row 2: Contextual Action Bar
-    try renderActionBar(writer, cols, active_tab.actionLabel(), proxy_state);
+    var act_label_buf: [32]u8 = undefined;
+    const action_label = if (active_tab == .repeater)
+        std.fmt.bufPrint(&act_label_buf, "REPEATER {d}/{d}", .{ repeater_instance, repeater_total }) catch "REPEATER"
+    else
+        active_tab.actionLabel();
+    try renderActionBar(writer, cols, action_label, proxy_state);
     try writer.writeAll("\r\n");
 
     // Rows 3 to (rows - 2): Workspace View
@@ -166,7 +179,17 @@ pub fn renderFullFrame(
 
     const is_compact = (cols < 100);
 
-    if (active_tab != .proxy) {
+    if (active_tab == .repeater) {
+        if (repeater_tab) |tab| {
+            if (is_compact) {
+                try renderCompactRepeaterWorkspace(writer, workspace_rect, tab, focus_ring, response_scroll_offset);
+            } else {
+                try renderFullRepeaterWorkspace(writer, workspace_rect, tab, focus_ring, response_scroll_offset);
+            }
+        } else {
+            try renderPlaceholderWorkspace(writer, workspace_rect, active_tab);
+        }
+    } else if (active_tab != .proxy) {
         try renderPlaceholderWorkspace(writer, workspace_rect, active_tab);
     } else if (is_compact) {
         try renderCompactProxyWorkspace(
@@ -745,6 +768,358 @@ fn renderPlaceholderWorkspace(writer: anytype, rect: Rect, tab: Tab) !void {
             try cells.spaces(writer, rect.width -| pad -| used);
         } else {
             try cells.spaces(writer, rect.width);
+        }
+        try writer.writeAll(Theme.RESET ++ "\r\n");
+    }
+}
+
+fn renderFullRepeaterWorkspace(
+    writer: anytype,
+    workspace_rect: Rect,
+    tab: *const @import("../repeater/mod.zig").RepeaterTab,
+    focus_ring: *const FocusRing,
+    response_scroll_offset: usize,
+) !void {
+    const w_left = (workspace_rect.width - 1) / 2;
+    const w_right = workspace_rect.width - w_left - 1;
+
+    const req_focused = (focus_ring.active() == .request);
+    const resp_focused = (focus_ring.active() == .response or focus_ring.active() == .history);
+
+    var y: u16 = 0;
+    while (y < workspace_rect.height) : (y += 1) {
+        // --- Left Pane: Request Editor ---
+        if (y == 0) {
+            try writer.writeAll(Theme.SURFACE_RAISED);
+            const focus_badge = if (req_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
+            const focus_len: usize = if (req_focused) 6 else 0;
+
+            const edit_state = if (tab.editor.dirty) "Modified " else "Raw ";
+            try writer.print("{s}{s} 1 REQUEST {s}{s}{s}{s}{s}", .{
+                Theme.FG_TEXT_STRONG,
+                Theme.BOLD,
+                Theme.RESET,
+                Theme.SURFACE_RAISED,
+                Theme.FG_MUTED,
+                edit_state,
+                Theme.RESET ++ Theme.SURFACE_RAISED,
+            });
+            const printed = 11 + edit_state.len;
+            if (w_left > printed + focus_len) {
+                for (0..(w_left - printed - focus_len)) |_| try writer.writeByte(' ');
+            }
+            try writer.writeAll(focus_badge);
+        } else {
+            try writer.writeAll(Theme.SURFACE);
+            const req_line = y - 1;
+            const printed = try renderEditorLine(writer, &tab.editor, req_line, w_left);
+            if (w_left > printed) {
+                for (0..(w_left - printed)) |_| try writer.writeByte(' ');
+            }
+        }
+
+        // --- Middle Divider ---
+        try writer.writeAll(Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_BORDER ++ "│" ++ Theme.RESET);
+
+        // --- Right Pane: Response or History ---
+        if (tab.history_open) {
+            if (y == 0) {
+                try writer.writeAll(Theme.SURFACE_RAISED);
+                const focus_badge = if (resp_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
+                const focus_len: usize = if (resp_focused) 6 else 0;
+
+                var title_buf: [64]u8 = undefined;
+                const title_str = std.fmt.bufPrint(&title_buf, " 2 HISTORY  {s}{d} items{s}", .{
+                    Theme.FG_MUTED,
+                    tab.history.items.len,
+                    Theme.RESET ++ Theme.SURFACE_RAISED,
+                }) catch " 2 HISTORY";
+
+                try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD);
+                try writer.writeAll(title_str);
+                const printed = 12 + std.fmt.count("{d}", .{tab.history.items.len}) + 6;
+                if (w_right > printed + focus_len) {
+                    for (0..(w_right - printed - focus_len)) |_| try writer.writeByte(' ');
+                }
+                try writer.writeAll(focus_badge);
+            } else if (y == 1) {
+                try writer.writeAll(Theme.SURFACE ++ Theme.FG_MUTED);
+                const header = "   #   │ Started        │ Duration   │ Status │ Bytes    ";
+                try cells.writePadded(writer, header, w_right);
+            } else {
+                const hist_row = (y - 2);
+                if (hist_row < tab.history.items.len) {
+                    const actual_idx = tab.history.items.len - 1 - hist_row;
+                    const item = &tab.history.items[actual_idx];
+                    const is_sel = (hist_row == tab.history_selection);
+                    const row_bg = if (is_sel) Theme.SELECTION_BG else Theme.SURFACE;
+
+                    var dur_buf: [16]u8 = undefined;
+                    var bytes_buf: [16]u8 = undefined;
+
+                    var dur_str: []const u8 = "---";
+                    var stat_str: []const u8 = "---";
+                    var stat_fg: []const u8 = Theme.FG_MUTED;
+                    var bytes_str: []const u8 = "0 B";
+
+                    if (item.response) |*resp| {
+                        const dur_ms = resp.duration_ns / 1_000_000;
+                        dur_str = std.fmt.bufPrint(&dur_buf, "{d} ms", .{dur_ms}) catch "---";
+                        bytes_str = formatSize(&bytes_buf, resp.raw.len);
+                        if (resp.raw.len >= 12 and std.mem.startsWith(u8, resp.raw, "HTTP/")) {
+                            if (std.mem.indexOfScalar(u8, resp.raw, ' ')) |sp1| {
+                                const rest = resp.raw[sp1 + 1 ..];
+                                const code_len = @min(3, rest.len);
+                                stat_str = rest[0..code_len];
+                                if (std.fmt.parseInt(u16, stat_str, 10)) |code| {
+                                    stat_fg = ANSI.statusColor(code);
+                                } else |_| {}
+                            }
+                        }
+                    } else if (item.error_message != null) {
+                        stat_str = "ERR";
+                        stat_fg = Theme.FG_DANGER;
+                    }
+
+                    try writer.writeAll(row_bg);
+                    try writer.print(" {s}{d:<5}{s}│ {s:<14} │ {s:<10} │ {s}{s:<6}{s}│ {s:<8}", .{
+                        Theme.FG_TEXT,
+                        actual_idx + 1,
+                        Theme.RESET ++ row_bg,
+                        "recent",
+                        dur_str,
+                        stat_fg,
+                        stat_str,
+                        Theme.RESET ++ row_bg,
+                        bytes_str,
+                    });
+                    const printed = 1 + 5 + 2 + 16 + 3 + 12 + 3 + 8 + 2 + 8;
+                    if (w_right > printed) {
+                        for (0..(w_right - printed)) |_| try writer.writeByte(' ');
+                    }
+                } else {
+                    try writer.writeAll(Theme.SURFACE);
+                    for (0..w_right) |_| try writer.writeByte(' ');
+                }
+            }
+        } else {
+            // Latest Response
+            if (y == 0) {
+                try writer.writeAll(Theme.SURFACE_RAISED);
+                const focus_badge = if (resp_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
+                const focus_len: usize = if (resp_focused) 6 else 0;
+
+                var title_buf: [96]u8 = undefined;
+                var title_str: []const u8 = " 2 RESPONSE  Raw";
+                if (tab.response) |*resp| {
+                    const dur_ms = resp.duration_ns / 1_000_000;
+                    var b_buf: [16]u8 = undefined;
+                    const b_str = formatSize(&b_buf, resp.raw.len);
+                    title_str = std.fmt.bufPrint(&title_buf, " 2 RESPONSE  {s}{d}ms  {s}{s}", .{
+                        Theme.FG_MUTED,
+                        dur_ms,
+                        b_str,
+                        Theme.RESET ++ Theme.SURFACE_RAISED,
+                    }) catch " 2 RESPONSE";
+                } else if (tab.state == .failed) {
+                    title_str = " 2 RESPONSE  " ++ Theme.FG_DANGER ++ "FAILED" ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+                } else if (tab.state != .idle and tab.state != .complete) {
+                    title_str = std.fmt.bufPrint(&title_buf, " 2 RESPONSE  {s}{s}{s}", .{
+                        Theme.FG_INFO,
+                        tab.state.toUppercase(),
+                        Theme.RESET ++ Theme.SURFACE_RAISED,
+                    }) catch " 2 RESPONSE";
+                }
+
+                try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD);
+                try writer.writeAll(title_str);
+                const printed_len = cells.width(title_str);
+                if (w_right > printed_len + focus_len) {
+                    for (0..(w_right - printed_len - focus_len)) |_| try writer.writeByte(' ');
+                }
+                try writer.writeAll(focus_badge);
+            } else {
+                try writer.writeAll(Theme.SURFACE);
+                const res_line = (y - 1) + response_scroll_offset;
+                var printed: usize = 0;
+
+                if (tab.response) |*resp| {
+                    var cur_line: usize = 0;
+                    var line_start: usize = 0;
+                    var found = false;
+                    var i: usize = 0;
+                    while (i < resp.raw.len) : (i += 1) {
+                        if (resp.raw[i] == '\n') {
+                            if (cur_line == res_line) {
+                                var l_end = i;
+                                if (l_end > line_start and resp.raw[l_end - 1] == '\r') l_end -= 1;
+                                const slice = resp.raw[line_start..l_end];
+                                try writer.writeAll(" ");
+                                const clipped = try cells.writeClipped(writer, slice, w_right -| 1);
+                                printed = 1 + clipped;
+                                found = true;
+                                break;
+                            }
+                            cur_line += 1;
+                            line_start = i + 1;
+                        }
+                    }
+                    if (!found and cur_line == res_line and line_start < resp.raw.len) {
+                        const slice = resp.raw[line_start..];
+                        try writer.writeAll(" ");
+                        const clipped = try cells.writeClipped(writer, slice, w_right -| 1);
+                        printed = 1 + clipped;
+                        found = true;
+                    }
+
+                    if (resp.truncated and res_line == cur_line) {
+                        const trunc_notice = Theme.FG_WARNING ++ " [TRUNCATED: 10MB CAP REACHED]" ++ Theme.RESET ++ Theme.SURFACE;
+                        try writer.writeAll(trunc_notice);
+                        printed += 31;
+                    }
+                } else if (tab.state == .failed and tab.history.items.len > 0) {
+                    if (res_line == 0) {
+                        const last_err = tab.history.items[tab.history.items.len - 1].error_message orelse "Request failed";
+                        try writer.print(" {s}Error: {s}{s}", .{ Theme.FG_DANGER, last_err, Theme.RESET ++ Theme.SURFACE });
+                        printed = 8 + last_err.len;
+                    }
+                } else if (tab.state != .idle and tab.state != .complete and tab.state != .failed) {
+                    if (res_line == 0) {
+                        try writer.print(" {s}Sending request... ({s}){s}", .{ Theme.FG_INFO, tab.state.toUppercase(), Theme.RESET ++ Theme.SURFACE });
+                        printed = 25 + tab.state.toUppercase().len;
+                    }
+                } else {
+                    if (res_line == 0) {
+                        try writer.writeAll(Theme.FG_MUTED ++ " (No response received yet)" ++ Theme.RESET ++ Theme.SURFACE);
+                        printed = 28;
+                    }
+                }
+
+                if (w_right > printed) {
+                    for (0..(w_right - printed)) |_| try writer.writeByte(' ');
+                }
+            }
+        }
+
+        try writer.writeAll(Theme.RESET ++ "\r\n");
+    }
+}
+
+fn renderCompactRepeaterWorkspace(
+    writer: anytype,
+    workspace_rect: Rect,
+    tab: *const @import("../repeater/mod.zig").RepeaterTab,
+    focus_ring: *const FocusRing,
+    response_scroll_offset: usize,
+) !void {
+    const active_pane = focus_ring.active();
+    const w = workspace_rect.width;
+
+    var y: u16 = 0;
+    while (y < workspace_rect.height) : (y += 1) {
+        if (active_pane != .response and active_pane != .history) {
+            // Render Request Editor full width
+            if (y == 0) {
+                try writer.writeAll(Theme.SURFACE_RAISED);
+                const edit_state = if (tab.editor.dirty) "Modified " else "Raw ";
+                try writer.print("{s}{s} 1 REQUEST {s}{s}{s}{s}{s}", .{
+                    Theme.FG_TEXT_STRONG,
+                    Theme.BOLD,
+                    Theme.RESET,
+                    Theme.SURFACE_RAISED,
+                    Theme.FG_MUTED,
+                    edit_state,
+                    Theme.RESET ++ Theme.SURFACE_RAISED,
+                });
+                const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+                const printed = 11 + edit_state.len;
+                if (w > printed + 6) for (0..(w - printed - 6)) |_| try writer.writeByte(' ');
+                try writer.writeAll(focus_badge);
+            } else {
+                try writer.writeAll(Theme.SURFACE);
+                const req_line = y - 1;
+                const printed = try renderEditorLine(writer, &tab.editor, req_line, w);
+                if (w > printed) for (0..(w - printed)) |_| try writer.writeByte(' ');
+            }
+        } else {
+            // Render Response or History full width
+            if (tab.history_open) {
+                if (y == 0) {
+                    try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 2 HISTORY " ++ Theme.RESET ++ Theme.SURFACE_RAISED);
+                    const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+                    if (w > 11 + 6) for (0..(w - 17)) |_| try writer.writeByte(' ');
+                    try writer.writeAll(focus_badge);
+                } else if (y == 1) {
+                    try writer.writeAll(Theme.SURFACE ++ Theme.FG_MUTED);
+                    const header = "   #   │ Started        │ Duration   │ Status │ Bytes    ";
+                    try cells.writePadded(writer, header, w);
+                } else {
+                    const hist_row = (y - 2);
+                    if (hist_row < tab.history.items.len) {
+                        const actual_idx = tab.history.items.len - 1 - hist_row;
+                        const item = &tab.history.items[actual_idx];
+                        const is_sel = (hist_row == tab.history_selection);
+                        const row_bg = if (is_sel) Theme.SELECTION_BG else Theme.SURFACE;
+                        try writer.writeAll(row_bg);
+                        try writer.print(" {d:<5} │ {s:<14} │ {s:<10} │ {s:<6} │", .{
+                            actual_idx + 1,
+                            "recent",
+                            "---",
+                            if (item.error_message != null) "ERR" else "OK",
+                        });
+                        const printed = 1 + 5 + 3 + 14 + 3 + 10 + 3 + 6 + 2;
+                        if (w > printed) for (0..(w - printed)) |_| try writer.writeByte(' ');
+                    } else {
+                        try writer.writeAll(Theme.SURFACE);
+                        for (0..w) |_| try writer.writeByte(' ');
+                    }
+                }
+            } else {
+                if (y == 0) {
+                    try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 2 RESPONSE " ++ Theme.RESET ++ Theme.SURFACE_RAISED);
+                    const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+                    if (w > 12 + 6) for (0..(w - 18)) |_| try writer.writeByte(' ');
+                    try writer.writeAll(focus_badge);
+                } else {
+                    try writer.writeAll(Theme.SURFACE);
+                    const res_line = (y - 1) + response_scroll_offset;
+                    var printed: usize = 0;
+                    if (tab.response) |*resp| {
+                        var cur_line: usize = 0;
+                        var line_start: usize = 0;
+                        var found = false;
+                        var i: usize = 0;
+                        while (i < resp.raw.len) : (i += 1) {
+                            if (resp.raw[i] == '\n') {
+                                if (cur_line == res_line) {
+                                    var l_end = i;
+                                    if (l_end > line_start and resp.raw[l_end - 1] == '\r') l_end -= 1;
+                                    const slice = resp.raw[line_start..l_end];
+                                    try writer.writeAll(" ");
+                                    const clipped = try cells.writeClipped(writer, slice, w -| 1);
+                                    printed = 1 + clipped;
+                                    found = true;
+                                    break;
+                                }
+                                cur_line += 1;
+                                line_start = i + 1;
+                            }
+                        }
+                        if (!found and cur_line == res_line and line_start < resp.raw.len) {
+                            const slice = resp.raw[line_start..];
+                            try writer.writeAll(" ");
+                            const clipped = try cells.writeClipped(writer, slice, w -| 1);
+                            printed = 1 + clipped;
+                        }
+                    } else {
+                        if (res_line == 0) {
+                            try writer.writeAll(Theme.FG_MUTED ++ " (No response received yet)" ++ Theme.RESET ++ Theme.SURFACE);
+                            printed = 28;
+                        }
+                    }
+                    if (w > printed) for (0..(w - printed)) |_| try writer.writeByte(' ');
+                }
+            }
         }
         try writer.writeAll(Theme.RESET ++ "\r\n");
     }

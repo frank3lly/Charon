@@ -54,6 +54,12 @@ pub const PROXY_ACTIONS_HELD = [_]ActionItem{
     .{ .command = "/repeater", .label = "Repeater", .shortcut = "[/repeater]", .description = "Send held request to Repeater tab", .scope = .workspace },
 };
 
+pub const REPEATER_ACTIONS = [_]ActionItem{
+    .{ .command = "/send", .label = "Send", .shortcut = "[Ctrl+Enter]", .description = "Send HTTP request in active tab", .scope = .workspace },
+    .{ .command = "/new", .label = "New", .shortcut = "[/new]", .description = "Create and select empty Repeater tab", .scope = .workspace },
+    .{ .command = "/history", .label = "History", .shortcut = "[/history]", .description = "Toggle history table for active tab", .scope = .workspace },
+};
+
 pub fn getProxyActions(state: ProxyState) []const ActionItem {
     return switch (state) {
         .passthrough => &PROXY_ACTIONS_PASSTHROUGH,
@@ -74,7 +80,10 @@ pub fn renderActionBar(writer: anytype, width: u16, workspace_label: []const u8,
     try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE);
     printed_cols += 1 + workspace_label.len + 1 + 1;
 
-    const actions = getProxyActions(proxy_state);
+    const actions: []const ActionItem = if (std.mem.startsWith(u8, workspace_label, "REPEATER"))
+        &REPEATER_ACTIONS
+    else
+        getProxyActions(proxy_state);
 
     for (actions) |act| {
         const item_len = 1 + act.label.len + 1 + act.shortcut.len + 1 + 1;

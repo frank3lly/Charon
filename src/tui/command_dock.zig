@@ -66,12 +66,16 @@ pub fn getSuggestions(
     mode: vim.Mode,
     query: []const u8,
     proxy_state: action_bar.ProxyState,
+    workspace_label: []const u8,
     out: []ActionItem,
 ) usize {
     var count: usize = 0;
 
     if (mode == .action) {
-        const actions = action_bar.getProxyActions(proxy_state);
+        const actions: []const ActionItem = if (std.mem.startsWith(u8, workspace_label, "REPEATER"))
+            &action_bar.REPEATER_ACTIONS
+        else
+            action_bar.getProxyActions(proxy_state);
         for (actions) |act| {
             if (count >= out.len) break;
             if (query.len <= 1 or std.mem.indexOf(u8, act.command, query) != null) {

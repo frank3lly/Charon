@@ -25,6 +25,10 @@ pub const TelemetryInfo = struct {
     intercept_total: usize = 0,
     auto_forward_sec: ?u64 = null,
     status_message: ?[]const u8 = null,
+
+    // Repeater telemetry (Spec 204 Section 10)
+    is_repeater_sending: bool = false,
+    repeater_send_state: []const u8 = "",
 };
 
 pub fn formatSize(buf: []u8, bytes: u64) []const u8 {
@@ -45,7 +49,14 @@ pub fn renderTelemetryBar(writer: anytype, width: u16, info: TelemetryInfo) !voi
     try writer.writeAll(Theme.SURFACE_ACTIVE);
 
     // 1. Mode pill
-    if (info.mode == .insert) {
+    if (info.is_repeater_sending) {
+        var wait_buf: [32]u8 = undefined;
+        const pill = std.fmt.bufPrint(&wait_buf, " WAIT {s} ", .{info.repeater_send_state}) catch " WAIT ";
+        try writer.writeAll(Theme.FG_INFO ++ Theme.BG ++ Theme.BOLD);
+        try writer.writeAll(pill);
+        try writer.writeAll(Theme.RESET ++ Theme.SURFACE_ACTIVE);
+        printed_cols += pill.len;
+    } else if (info.mode == .insert) {
         const pill = " INSERT ";
         try writer.writeAll(Theme.ACCENT_BG ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
         printed_cols += pill.len;

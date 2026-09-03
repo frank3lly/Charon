@@ -45,6 +45,12 @@ pub const Action = union(enum) {
     next_held,
     previous_held,
     open_repeater,
+    repeater_send,
+    new_repeater_tab,
+    close_repeater_tab,
+    toggle_history,
+    next_repeater_instance,
+    previous_repeater_instance,
 };
 
 pub const EditAction = @import("editor/editor.zig").EditAction;
@@ -142,99 +148,50 @@ pub const KeyAccumulator = struct {
     }
 };
 
+pub fn mapSingleChar(ch: u8) Action {
+    return switch (ch) {
+        'j' => .move_down,
+        'k' => .move_up,
+        'G' => .jump_bottom,
+        'n' => .next_held,
+        'N' => .search_prev,
+        'p' => .previous_held,
+        'x' => .toggle_intercept,
+        'f' => .forward_held,
+        'd' => .drop_held,
+        'a' => .forward_all,
+        'e', 'i' => .edit_held,
+        'r' => .open_repeater,
+        '/' => .open_action_dock,
+        ':' => .open_command_dock,
+        '\t' => .cycle_focus,
+        4 => .scroll_half_down, // Ctrl-D
+        21 => .scroll_half_up, // Ctrl-U
+        6 => .scroll_page_down, // Ctrl-F
+        2 => .scroll_page_up, // Ctrl-B
+        '1'...'5' => .{ .select_workspace = @intCast(ch - '0') },
+        else => .none,
+    };
+}
+
 pub fn handleKey(mode: Mode, key: KeyEvent, accum: *KeyAccumulator, current_ms: i64) Action {
     if (mode != .normal) return .none;
+
+    if (key.modifiers.ctrl and (key.key == .enter or key.ch == 10 or key.ch == 13)) {
+        accum.clear();
+        return .repeater_send;
+    }
 
     if (key.key == .char) {
         accum.push(key.ch, current_ms);
 
         if (accum.len == 1) {
             switch (accum.sequence[0]) {
-                'j' => {
-                    accum.clear();
-                    return .move_down;
-                },
-                'k' => {
-                    accum.clear();
-                    return .move_up;
-                },
-                'G' => {
-                    accum.clear();
-                    return .jump_bottom;
-                },
-                'n' => {
-                    accum.clear();
-                    return .next_held;
-                },
-                'N' => {
-                    accum.clear();
-                    return .search_prev;
-                },
-                'p' => {
-                    accum.clear();
-                    return .previous_held;
-                },
-                'x' => {
-                    accum.clear();
-                    return .toggle_intercept;
-                },
-                'f' => {
-                    accum.clear();
-                    return .forward_held;
-                },
-                'd' => {
-                    accum.clear();
-                    return .drop_held;
-                },
-                'a' => {
-                    accum.clear();
-                    return .forward_all;
-                },
-                'e' => {
-                    accum.clear();
-                    return .edit_held;
-                },
-                'r' => {
-                    accum.clear();
-                    return .open_repeater;
-                },
-                '/' => {
-                    accum.clear();
-                    return .open_action_dock;
-                },
-                ':' => {
-                    accum.clear();
-                    return .open_command_dock;
-                },
-                '\t' => {
-                    accum.clear();
-                    return .cycle_focus;
-                },
-                4 => { // Ctrl-D
-                    accum.clear();
-                    return .scroll_half_down;
-                },
-                21 => { // Ctrl-U
-                    accum.clear();
-                    return .scroll_half_up;
-                },
-                6 => { // Ctrl-F
-                    accum.clear();
-                    return .scroll_page_down;
-                },
-                2 => { // Ctrl-B
-                    accum.clear();
-                    return .scroll_page_up;
-                },
-                '1'...'5' => {
-                    const ws_num: u3 = @intCast(accum.sequence[0] - '0');
-                    accum.clear();
-                    return .{ .select_workspace = ws_num };
-                },
-                'g', '\x17' => return .none, // Wait for second key
+                'g', '\x17', ']', '[' => return .none, // Wait for second key
                 else => {
+                    const act = mapSingleChar(accum.sequence[0]);
                     accum.clear();
-                    return .none;
+                    return act;
                 },
             }
         }
@@ -263,6 +220,19 @@ pub fn handleKey(mode: Mode, key: KeyEvent, accum: *KeyAccumulator, current_ms: 
             if (std.mem.eql(u8, accum.sequence[0..2], "gT")) {
                 accum.clear();
                 return .previous_workspace;
+            }
+            if (std.mem.eql(u8, accum.sequence[0..2], "]r")) {
+                accum.clear();
+                return .next_repeater_instance;
+            }
+            if (std.mem.eql(u8, accum.sequence[0..2], "[r")) {
+                accum.clear();
+                return .previous_repeater_instance;
+            }
+            if (accum.sequence[0] == ']' or accum.sequence[0] == '[') {
+                const second = accum.sequence[1];
+                accum.clear();
+                return mapSingleChar(second);
             }
 
             // Unknown chord

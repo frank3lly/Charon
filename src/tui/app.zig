@@ -49,7 +49,17 @@ pub const App = struct {
     event_ring: ?*@import("../event/ring_buffer.zig").RingBuffer(1024) = null,
     status_message: ?[]const u8 = null,
     diag_msg_buf: [256]u8 = undefined,
+    workspace_label_buf: [32]u8 = undefined,
     held_editors: std.AutoHashMap(u64, @import("editor/mod.zig").Editor),
+    repeater_manager: ?*@import("../repeater/mod.zig").RepeaterManager = null,
+    repeater_response_scroll_offset: usize = 0,
+    confirmation_prompt: ?ConfirmationType = null,
+
+    pub const ConfirmationType = enum {
+        discard_unsent_edits,
+        cancel_active_send,
+        replace_unsent_edits,
+    };
 
     pub fn init(allocator: std.mem.Allocator, port: u16) !App {
         return .{
@@ -78,7 +88,11 @@ pub const App = struct {
             .event_ring = null,
             .status_message = null,
             .diag_msg_buf = undefined,
+            .workspace_label_buf = undefined,
             .held_editors = std.AutoHashMap(u64, @import("editor/mod.zig").Editor).init(allocator),
+            .repeater_manager = @import("../repeater/mod.zig").RepeaterManager.init(allocator) catch null,
+            .repeater_response_scroll_offset = 0,
+            .confirmation_prompt = null,
         };
     }
 
@@ -91,9 +105,21 @@ pub const App = struct {
             ed.deinit();
         }
         self.held_editors.deinit();
+        if (self.repeater_manager) |mgr| {
+            mgr.deinit();
+            self.repeater_manager = null;
+        }
     }
 
     pub fn getActiveEditor(self: *App) ?*@import("editor/mod.zig").Editor {
+        if (self.active_tab == .repeater) {
+            if (self.repeater_manager) |mgr| {
+                if (mgr.getSelectedTab()) |tab| {
+                    return &tab.editor;
+                }
+            }
+            return null;
+        }
         if (self.intercept_controller) |ctrl| {
             if (ctrl.queue.len > 0) {
                 if (ctrl.queue.peek(ctrl.selected_queue_index)) |held| {
@@ -102,6 +128,21 @@ pub const App = struct {
             }
         }
         return null;
+    }
+
+    pub fn getWorkspaceLabel(self: *App) []const u8 {
+        if (self.active_tab == .repeater) {
+            const inst = if (self.repeater_manager) |mgr| mgr.selected_index + 1 else 1;
+            const tot = if (self.repeater_manager) |mgr| mgr.tabs.items.len else 1;
+            return std.fmt.bufPrint(&self.workspace_label_buf, "REPEATER {d}/{d}", .{ inst, tot }) catch "REPEATER";
+        }
+        return self.active_tab.actionLabel();
+    }
+
+    pub fn tick(self: *App) void {
+        if (self.repeater_manager) |mgr| {
+            mgr.tick();
+        }
     }
 
     pub fn upsertEvent(self: *App, event: Event) !void {
@@ -126,6 +167,122 @@ pub const App = struct {
     }
 
     pub fn dispatchAction(self: *App, action: vim.Action) void {
+        switch (action) {
+            .repeater_send => {
+                if (self.repeater_manager) |mgr| {
+                    mgr.sendSelected() catch |err| {
+                        if (err == error.ValidationFailed) {
+                            self.status_message = mgr.last_diagnostic;
+                        } else if (err == error.RequestAlreadyInFlight) {
+                            self.status_message = "A request is already in flight";
+                        } else {
+                            self.status_message = @errorName(err);
+                        }
+                        return;
+                    };
+                    self.status_message = null;
+                }
+                return;
+            },
+            .new_repeater_tab => {
+                if (self.repeater_manager) |mgr| {
+                    _ = mgr.createEmpty() catch |err| {
+                        self.status_message = @errorName(err);
+                        return;
+                    };
+                    self.status_message = null;
+                }
+                return;
+            },
+            .close_repeater_tab => {
+                if (self.repeater_manager) |mgr| {
+                    mgr.closeTab(mgr.selected_index, false) catch |err| {
+                        if (err == error.DirtyRequiresConfirmation) {
+                            self.confirmation_prompt = .discard_unsent_edits;
+                            self.status_message = "Discard unsent edits? [y/N]";
+                        } else if (err == error.ActiveSendRequiresConfirmation) {
+                            self.confirmation_prompt = .cancel_active_send;
+                            self.status_message = "Discard unsent edits? [y/N]";
+                        } else {
+                            self.status_message = @errorName(err);
+                        }
+                        return;
+                    };
+                    self.status_message = null;
+                }
+                return;
+            },
+            .toggle_history => {
+                if (self.repeater_manager) |mgr| {
+                    if (mgr.getSelectedTab()) |tab| {
+                        tab.history_open = !tab.history_open;
+                        tab.history_selection = 0;
+                    }
+                }
+                return;
+            },
+            .next_repeater_instance => {
+                if (self.repeater_manager) |mgr| {
+                    mgr.selectNext();
+                }
+                return;
+            },
+            .previous_repeater_instance => {
+                if (self.repeater_manager) |mgr| {
+                    mgr.selectPrev();
+                }
+                return;
+            },
+            .open_repeater => {
+                if (self.repeater_manager) |mgr| {
+                    var cloned = false;
+                    if (self.intercept_controller) |ctrl| {
+                        if (ctrl.queue.len > 0) {
+                            if (ctrl.queue.peek(ctrl.selected_queue_index)) |held| {
+                                if (self.session_store) |store| {
+                                    _ = mgr.createFromExchange(held.request.exchange_id, store) catch |err| {
+                                        self.status_message = switch (err) {
+                                            error.RequestTruncated => "Cannot clone: request was truncated",
+                                            error.ExchangeEvicted => "Cannot clone: exchange was evicted",
+                                            else => @errorName(err),
+                                        };
+                                        return;
+                                    };
+                                    cloned = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!cloned and self.events.items.len > 0 and self.selected_index < self.events.items.len) {
+                        const ex_id = self.events.items[self.selected_index].id;
+                        if (self.session_store) |store| {
+                            _ = mgr.createFromExchange(ex_id, store) catch |err| {
+                                self.status_message = switch (err) {
+                                    error.RequestTruncated => "Cannot clone: request was truncated",
+                                    error.ExchangeEvicted => "Cannot clone: exchange was evicted",
+                                    else => @errorName(err),
+                                };
+                                return;
+                            };
+                            cloned = true;
+                        }
+                    }
+                }
+                self.active_tab = .repeater;
+                self.status_message = null;
+                return;
+            },
+            .edit_held => {
+                if (self.active_tab == .repeater) {
+                    if (self.focus_ring.active() == .request) {
+                        self.mode = .insert;
+                    }
+                    return;
+                }
+            },
+            else => {},
+        }
+
         const listener = self.listener orelse return;
         const event_ring = self.event_ring orelse return;
         switch (action) {
@@ -323,10 +480,6 @@ pub const App = struct {
                     }
                 }
             },
-            .open_repeater => {
-                self.active_tab = .repeater;
-                self.status_message = null;
-            },
             else => {},
         }
     }
@@ -423,6 +576,44 @@ pub const App = struct {
     }
 
     pub fn handleKey(self: *App, key: KeyEvent) void {
+        // Confirmation prompt handling
+        if (self.confirmation_prompt) |prompt| {
+            if (key.key == .char and (key.ch == 'y' or key.ch == 'Y')) {
+                if (self.repeater_manager) |mgr| {
+                    switch (prompt) {
+                        .discard_unsent_edits, .cancel_active_send => {
+                            if (mgr.pending_close_index) |idx| {
+                                mgr.closeTab(idx, true) catch {};
+                            }
+                        },
+                        .replace_unsent_edits => {
+                            if (mgr.getSelectedTab()) |tab| {
+                                if (mgr.pending_load_history_index) |idx| {
+                                    mgr.loadHistory(tab, idx, true) catch {};
+                                }
+                            }
+                        },
+                    }
+                }
+            } else {
+                if (self.repeater_manager) |mgr| {
+                    mgr.pending_close_index = null;
+                    mgr.pending_load_history_index = null;
+                }
+            }
+            self.confirmation_prompt = null;
+            self.status_message = null;
+            return;
+        }
+
+        // Ctrl+Enter send from any mode in Repeater
+        if (key.modifiers.ctrl and (key.key == .enter or key.ch == 10 or key.ch == 13)) {
+            if (self.active_tab == .repeater) {
+                self.dispatchAction(.repeater_send);
+                return;
+            }
+        }
+
         // Insert mode handling
         if (self.mode == .insert) {
             const active_ed = self.getActiveEditor();
@@ -499,7 +690,15 @@ pub const App = struct {
                 .enter => {
                     const text = self.dock.getText();
                     if (std.mem.eql(u8, text, ":q") or std.mem.eql(u8, text, ":quit")) {
-                        self.should_quit = true;
+                        if (self.active_tab == .repeater) {
+                            self.dispatchAction(.close_repeater_tab);
+                        } else {
+                            self.should_quit = true;
+                        }
+                    } else if (std.mem.eql(u8, text, ":close")) {
+                        if (self.active_tab == .repeater) {
+                            self.dispatchAction(.close_repeater_tab);
+                        }
                     } else if (std.mem.startsWith(u8, text, "/find")) {
                         self.beginSearch(self.focusedSearchTarget()) catch {};
                         if (text.len > 6) {
@@ -518,6 +717,12 @@ pub const App = struct {
                         self.dispatchAction(.forward_all);
                     } else if (std.mem.eql(u8, text, "/repeater")) {
                         self.dispatchAction(.open_repeater);
+                    } else if (std.mem.eql(u8, text, "/send")) {
+                        self.dispatchAction(.repeater_send);
+                    } else if (std.mem.eql(u8, text, "/new")) {
+                        self.dispatchAction(.new_repeater_tab);
+                    } else if (std.mem.eql(u8, text, "/history")) {
+                        self.dispatchAction(.toggle_history);
                     }
                     self.mode = .normal;
                     self.dock.clear();
@@ -545,7 +750,7 @@ pub const App = struct {
                 .char => {
                     if (key.ch == '\t') {
                         var s_buf: [16]ActionItem = undefined;
-                        const s_count = command_dock.getSuggestions(self.mode, self.dock.getText(), self.getProxyState(), &s_buf);
+                        const s_count = command_dock.getSuggestions(self.mode, self.dock.getText(), self.getProxyState(), self.getWorkspaceLabel(), &s_buf);
                         if (s_count > 0 and self.dock.selected_suggestion < s_count) {
                             const cmd = s_buf[self.dock.selected_suggestion].command;
                             self.dock.setText(cmd);
@@ -565,6 +770,27 @@ pub const App = struct {
                     return;
                 },
                 else => return,
+            }
+        }
+
+        // Enter key in Normal mode loads history in Repeater
+        if (key.key == .enter and self.active_tab == .repeater) {
+            if (self.repeater_manager) |mgr| {
+                if (mgr.getSelectedTab()) |tab| {
+                    if (tab.history_open and (self.focus_ring.active() == .response or self.focus_ring.active() == .history)) {
+                        mgr.loadHistory(tab, tab.history_selection, false) catch |err| {
+                            if (err == error.DirtyRequiresConfirmation) {
+                                self.confirmation_prompt = .replace_unsent_edits;
+                                self.status_message = "Replace unsent edits? [y/N]";
+                            } else {
+                                self.status_message = @errorName(err);
+                            }
+                            return;
+                        };
+                        self.status_message = null;
+                        return;
+                    }
+                }
             }
         }
 
@@ -594,7 +820,8 @@ pub const App = struct {
                 _ = self.search_state.moveMatch(.previous);
                 self.jumpToCurrentMatch();
             },
-            .toggle_intercept, .forward_held, .drop_held, .forward_all, .edit_held, .previous_held, .open_repeater => {
+            .toggle_intercept, .forward_held, .drop_held, .forward_all, .edit_held, .previous_held, .open_repeater,
+            .repeater_send, .new_repeater_tab, .close_repeater_tab, .toggle_history, .next_repeater_instance, .previous_repeater_instance => {
                 self.dispatchAction(action);
             },
             .next_held => {
@@ -639,6 +866,20 @@ pub const App = struct {
     }
 
     pub fn moveDown(self: *App, count: usize) void {
+        if (self.active_tab == .repeater) {
+            if (self.repeater_manager) |mgr| {
+                if (mgr.getSelectedTab()) |tab| {
+                    if (tab.history_open and (self.focus_ring.active() == .response or self.focus_ring.active() == .history)) {
+                        if (tab.history.items.len > 0 and tab.history_selection + count < tab.history.items.len) {
+                            tab.history_selection += count;
+                        } else if (tab.history.items.len > 0) {
+                            tab.history_selection = tab.history.items.len - 1;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         if (self.events.items.len == 0) return;
         if (self.selected_index + count < self.events.items.len) {
             self.selected_index += count;
@@ -649,6 +890,20 @@ pub const App = struct {
     }
 
     pub fn moveUp(self: *App, count: usize) void {
+        if (self.active_tab == .repeater) {
+            if (self.repeater_manager) |mgr| {
+                if (mgr.getSelectedTab()) |tab| {
+                    if (tab.history_open and (self.focus_ring.active() == .response or self.focus_ring.active() == .history)) {
+                        if (tab.history_selection >= count) {
+                            tab.history_selection -= count;
+                        } else {
+                            tab.history_selection = 0;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         if (self.selected_index >= count) {
             self.selected_index -= count;
         } else {
@@ -681,6 +936,7 @@ pub const App = struct {
     }
 
     pub fn draw(self: *App) !void {
+        self.tick();
         self.terminal.updateSize();
 
         // Ensure selection stays within valid bounds on event eviction
@@ -698,7 +954,7 @@ pub const App = struct {
         var sug_count: usize = 0;
         const proxy_state = self.getProxyState();
         if (self.mode == .action or self.mode == .command) {
-            sug_count = command_dock.getSuggestions(self.mode, self.dock.getText(), proxy_state, &suggestions_buf);
+            sug_count = command_dock.getSuggestions(self.mode, self.dock.getText(), proxy_state, self.getWorkspaceLabel(), &suggestions_buf);
         }
 
         const is_search_active = (self.mode == .search or (self.search_state.phase == .committed and self.search_state.matchCount() > 0));
@@ -720,6 +976,24 @@ pub const App = struct {
                 .status_message = self.status_message,
             };
         }
+
+        const rep_tab = if (self.repeater_manager) |mgr| mgr.getSelectedTab() else null;
+        const rep_sending = if (rep_tab) |tab| (tab.state != .idle and tab.state != .complete and tab.state != .failed) else false;
+        const rep_state = if (rep_tab) |tab| tab.state.toUppercase() else "";
+
+        if (tele_extra) |*te| {
+            te.is_repeater_sending = rep_sending;
+            te.repeater_send_state = rep_state;
+        } else {
+            tele_extra = .{
+                .is_repeater_sending = rep_sending,
+                .repeater_send_state = rep_state,
+                .status_message = self.status_message,
+            };
+        }
+
+        const rep_inst = if (self.repeater_manager) |mgr| mgr.selected_index + 1 else 1;
+        const rep_tot = if (self.repeater_manager) |mgr| mgr.tabs.items.len else 1;
 
         try renderFullFrame(
             writer,
@@ -743,6 +1017,10 @@ pub const App = struct {
             proxy_state,
             tele_extra,
             self.getActiveEditor(),
+            rep_tab,
+            rep_inst,
+            rep_tot,
+            self.repeater_response_scroll_offset,
         );
 
         _ = try posix.write(posix.STDOUT_FILENO, fbs.getWritten());
