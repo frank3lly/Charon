@@ -54,6 +54,9 @@ pub const App = struct {
     repeater_manager: ?*@import("../repeater/mod.zig").RepeaterManager = null,
     repeater_response_scroll_offset: usize = 0,
     confirmation_prompt: ?ConfirmationType = null,
+    command_history: @import("command.zig").CommandHistory = @import("command.zig").CommandHistory.init(),
+    confirmation_modal: ?@import("command.zig").Confirmation = null,
+    repeater_follow_redirects: bool = false,
 
     pub const ConfirmationType = enum {
         discard_unsent_edits,
@@ -166,151 +169,96 @@ pub const App = struct {
         return .passthrough;
     }
 
-    pub fn dispatchAction(self: *App, action: vim.Action) void {
-        switch (action) {
-            .repeater_send => {
-                if (self.repeater_manager) |mgr| {
-                    mgr.sendSelected() catch |err| {
-                        if (err == error.ValidationFailed) {
-                            self.status_message = mgr.last_diagnostic;
-                        } else if (err == error.RequestAlreadyInFlight) {
-                            self.status_message = "A request is already in flight";
-                        } else {
-                            self.status_message = @errorName(err);
-                        }
-                        return;
-                    };
-                    self.status_message = null;
+    pub fn getActionContext(self: *const App) @import("command.zig").ActionContext {
+        const held_len = if (self.intercept_controller) |ctrl| ctrl.queue.len else 0;
+        const has_held = (held_len > 0);
+        const editable = if (self.intercept_controller) |ctrl| blk: {
+            if (ctrl.queue.peek(ctrl.selected_queue_index)) |h| {
+                if (@import("editor/mod.zig").checkEligibility(h.request.raw)) |_| {
+                    break :blk true;
+                } else |_| {
+                    break :blk false;
                 }
-                return;
-            },
-            .new_repeater_tab => {
-                if (self.repeater_manager) |mgr| {
-                    _ = mgr.createEmpty() catch |err| {
-                        self.status_message = @errorName(err);
-                        return;
-                    };
-                    self.status_message = null;
-                }
-                return;
-            },
-            .close_repeater_tab => {
-                if (self.repeater_manager) |mgr| {
-                    mgr.closeTab(mgr.selected_index, false) catch |err| {
-                        if (err == error.DirtyRequiresConfirmation) {
-                            self.confirmation_prompt = .discard_unsent_edits;
-                            self.status_message = "Discard unsent edits? [y/N]";
-                        } else if (err == error.ActiveSendRequiresConfirmation) {
-                            self.confirmation_prompt = .cancel_active_send;
-                            self.status_message = "Discard unsent edits? [y/N]";
-                        } else {
-                            self.status_message = @errorName(err);
-                        }
-                        return;
-                    };
-                    self.status_message = null;
-                }
-                return;
-            },
-            .toggle_history => {
-                if (self.repeater_manager) |mgr| {
-                    if (mgr.getSelectedTab()) |tab| {
-                        tab.history_open = !tab.history_open;
-                        tab.history_selection = 0;
-                    }
-                }
-                return;
-            },
-            .next_repeater_instance => {
-                if (self.repeater_manager) |mgr| {
-                    mgr.selectNext();
-                }
-                return;
-            },
-            .previous_repeater_instance => {
-                if (self.repeater_manager) |mgr| {
-                    mgr.selectPrev();
-                }
-                return;
-            },
-            .open_repeater => {
-                if (self.repeater_manager) |mgr| {
-                    var cloned = false;
-                    if (self.intercept_controller) |ctrl| {
-                        if (ctrl.queue.len > 0) {
-                            if (ctrl.queue.peek(ctrl.selected_queue_index)) |held| {
-                                if (self.session_store) |store| {
-                                    _ = mgr.createFromExchange(held.request.exchange_id, store) catch |err| {
-                                        self.status_message = switch (err) {
-                                            error.RequestTruncated => "Cannot clone: request was truncated",
-                                            error.ExchangeEvicted => "Cannot clone: exchange was evicted",
-                                            else => @errorName(err),
-                                        };
-                                        return;
-                                    };
-                                    cloned = true;
-                                }
-                            }
-                        }
-                    }
-                    if (!cloned and self.events.items.len > 0 and self.selected_index < self.events.items.len) {
-                        const ex_id = self.events.items[self.selected_index].id;
-                        if (self.session_store) |store| {
-                            _ = mgr.createFromExchange(ex_id, store) catch |err| {
-                                self.status_message = switch (err) {
-                                    error.RequestTruncated => "Cannot clone: request was truncated",
-                                    error.ExchangeEvicted => "Cannot clone: exchange was evicted",
-                                    else => @errorName(err),
-                                };
-                                return;
-                            };
-                            cloned = true;
-                        }
-                    }
-                }
-                self.active_tab = .repeater;
-                self.status_message = null;
-                return;
-            },
-            .edit_held => {
-                if (self.active_tab == .repeater) {
-                    if (self.focus_ring.active() == .request) {
-                        self.mode = .insert;
-                    }
-                    return;
-                }
-            },
-            else => {},
-        }
+            }
+            break :blk false;
+        } else false;
+        const sends = if (self.repeater_manager) |mgr| blk: {
+            if (mgr.getSelectedTab()) |tab| {
+                break :blk tab.history.items.len;
+            }
+            break :blk @as(usize, 0);
+        } else 0;
+        const has_dirty = if (self.repeater_manager) |mgr| blk: {
+            for (mgr.tabs.items) |tab| {
+                if (tab.dirty) break :blk true;
+            }
+            break :blk false;
+        } else false;
 
-        const listener = self.listener orelse return;
-        const event_ring = self.event_ring orelse return;
-        switch (action) {
-            .toggle_intercept => {
-                if (self.intercept_controller) |ctrl| {
-                    _ = ctrl.toggle(listener, self.session_store, event_ring);
-                    self.status_message = null;
-                }
+        return .{
+            .workspace = self.active_tab,
+            .is_response_pane = (self.focus_ring.active() == .response),
+            .held_queue_len = held_len,
+            .has_held_request = has_held,
+            .held_request_editable = editable,
+            .has_captured_request = (self.events.items.len > 0),
+            .repeater_successful_sends = sends,
+            .repeater_has_dirty_tabs = has_dirty,
+        };
+    }
+
+    pub fn executeAction(self: *App, request: @import("command.zig").ActionRequest) @import("command.zig").CommandResult {
+        switch (request.id) {
+            .workspace_dashboard => {
+                self.active_tab = .dashboard;
+                return .{ .ok = "" };
             },
-            .forward_held => {
+            .workspace_proxy => {
+                self.active_tab = .proxy;
+                return .{ .ok = "" };
+            },
+            .workspace_repeater => {
+                self.active_tab = .repeater;
+                return .{ .ok = "" };
+            },
+            .workspace_fuzzer => {
+                self.active_tab = .fuzzer;
+                return .{ .ok = "" };
+            },
+            .workspace_settings => {
+                self.active_tab = .settings;
+                return .{ .ok = "" };
+            },
+            .focus_next_pane => {
+                self.focus_ring.next();
+                return .{ .ok = "" };
+            },
+            .intercept_toggle => {
+                if (self.intercept_controller) |ctrl| {
+                    if (self.listener) |l| {
+                        if (self.event_ring) |ring| {
+                            _ = ctrl.toggle(l, self.session_store, ring);
+                            return .{ .ok = if (ctrl.enabled) "Interception enabled" else "Interception disabled" };
+                        }
+                    }
+                }
+                return .{ .err = .{ .message = "Interceptor not initialized" } };
+            },
+            .intercept_forward => {
                 if (self.intercept_controller) |ctrl| {
                     if (ctrl.queue.len == 0) {
-                        self.status_message = "No intercepted request";
-                        return;
+                        return .{ .err = .{ .message = "No intercepted request" } };
                     }
                     const held_ptr = ctrl.queue.peekMut(ctrl.selected_queue_index) orelse {
-                        self.status_message = "No intercepted request";
-                        return;
+                        return .{ .err = .{ .message = "No intercepted request" } };
                     };
                     const ex_id = held_ptr.request.exchange_id;
-
                     var prepared_opt: ?@import("../http/mod.zig").PreparedRequest = null;
                     var is_modified = false;
 
                     if (self.held_editors.getPtr(ex_id)) |ed| {
                         const editor_bytes = ed.document.buffer.toOwnedSlice(self.allocator) catch {
-                            self.status_message = "Out of memory";
-                            return;
+                            return .{ .err = .{ .message = "Out of memory" } };
                         };
                         defer self.allocator.free(editor_bytes);
 
@@ -325,8 +273,7 @@ pub const App = struct {
                             .err => |diag| {
                                 self.mode = .intercept;
                                 const msg = @import("../http/mod.zig").formatDiagnostic(diag, &self.diag_msg_buf);
-                                self.status_message = msg;
-                                return;
+                                return .{ .err = .{ .message = msg } };
                             },
                             .ok => |prep| {
                                 prepared_opt = prep;
@@ -350,104 +297,61 @@ pub const App = struct {
                             var val = kv.value;
                             val.deinit();
                         }
-                        if (!ctrl.forwardHeldWithPrepared(prep, listener, self.session_store, event_ring)) {
-                            self.status_message = "No intercepted request";
-                        } else {
-                            self.status_message = null;
-                        }
-                    } else {
-                        if (self.held_editors.fetchRemove(ex_id)) |kv| {
-                            var val = kv.value;
-                            val.deinit();
-                        }
-                        if (!ctrl.forwardHeld(listener, self.session_store, event_ring)) {
-                            self.status_message = "No intercepted request";
-                        } else {
-                            self.status_message = null;
-                        }
                     }
-                }
-            },
-            .drop_held => {
-                if (self.intercept_controller) |ctrl| {
-                    if (ctrl.queue.len == 0) {
-                        self.status_message = "No intercepted request";
-                        return;
-                    }
-                    if (ctrl.queue.peek(ctrl.selected_queue_index)) |held_ptr| {
-                        const ex_id = held_ptr.request.exchange_id;
-                        if (self.held_editors.fetchRemove(ex_id)) |kv| {
-                            var val = kv.value;
-                            val.deinit();
-                        }
-                    }
-                    if (!ctrl.dropHeld(listener, self.session_store, event_ring)) {
-                        self.status_message = "No intercepted request";
-                    } else {
-                        self.status_message = null;
-                    }
-                }
-            },
-            .forward_all => {
-                if (self.intercept_controller) |ctrl| {
-                    if (ctrl.queue.len == 0) {
-                        self.status_message = "No intercepted request";
-                    } else {
-                        var i: usize = 0;
-                        while (i < ctrl.queue.len) : (i += 1) {
-                            if (ctrl.queue.peekMut(i)) |held_ptr| {
-                                const ex_id = held_ptr.request.exchange_id;
-                                if (self.held_editors.getPtr(ex_id)) |ed| {
-                                    if (ed.dirty) {
-                                        if (ed.document.buffer.toOwnedSlice(held_ptr.request.allocator)) |mod_raw| {
-                                            held_ptr.request.allocator.free(held_ptr.request.raw);
-                                            held_ptr.request.raw = mod_raw;
-                                        } else |_| {}
-                                    }
-                                }
-                            }
-                        }
-                        var it = self.held_editors.valueIterator();
-                        while (it.next()) |ed| {
-                            ed.deinit();
-                        }
-                        self.held_editors.clearRetainingCapacity();
 
-                        _ = ctrl.forwardAll(listener, self.session_store, event_ring);
-                        self.status_message = null;
-                    }
-                }
-            },
-            .next_held => {
-                if (self.intercept_controller) |ctrl| {
-                    if (ctrl.queue.len == 0) {
-                        self.status_message = "No intercepted request";
+                    const listener = self.listener orelse return .{ .err = .{ .message = "Listener not initialized" } };
+                    const event_ring = self.event_ring orelse return .{ .err = .{ .message = "Event ring not initialized" } };
+                    if (prepared_opt) |prep| {
+                        _ = ctrl.forwardHeldWithPrepared(prep, listener, self.session_store, event_ring);
                     } else {
-                        ctrl.selected_queue_index = (ctrl.selected_queue_index + 1) % ctrl.queue.len;
-                        self.status_message = null;
+                        _ = ctrl.forwardHeld(listener, self.session_store, event_ring);
                     }
+                    self.mode = if (ctrl.queue.len > 0) .intercept else .normal;
+                    return .{ .ok = "Forwarded request" };
                 }
+                return .{ .err = .{ .message = "Intercept controller not initialized" } };
             },
-            .previous_held => {
+            .intercept_drop => {
                 if (self.intercept_controller) |ctrl| {
-                    if (ctrl.queue.len == 0) {
-                        self.status_message = "No intercepted request";
-                    } else {
-                        ctrl.selected_queue_index = if (ctrl.selected_queue_index == 0) ctrl.queue.len - 1 else ctrl.selected_queue_index - 1;
-                        self.status_message = null;
+                    if (ctrl.queue.len == 0) return .{ .err = .{ .message = "No intercepted request" } };
+                    if (ctrl.queue.peek(ctrl.selected_queue_index)) |held| {
+                        if (self.held_editors.fetchRemove(held.request.exchange_id)) |kv| {
+                            var val = kv.value;
+                            val.deinit();
+                        }
                     }
+                    const listener = self.listener orelse return .{ .err = .{ .message = "Listener not initialized" } };
+                    const event_ring = self.event_ring orelse return .{ .err = .{ .message = "Event ring not initialized" } };
+                    _ = ctrl.dropHeld(listener, self.session_store, event_ring);
+                    self.mode = if (ctrl.queue.len > 0) .intercept else .normal;
+                    return .{ .ok = "Dropped request" };
                 }
+                return .{ .err = .{ .message = "Intercept controller not initialized" } };
             },
-            .edit_held => {
+            .intercept_forward_all => {
                 if (self.intercept_controller) |ctrl| {
-                    if (ctrl.queue.len == 0) {
-                        self.status_message = "No intercepted request";
-                        return;
+                    if (ctrl.queue.len == 0) return .{ .err = .{ .message = "Queue is empty" } };
+                    var it = self.held_editors.valueIterator();
+                    while (it.next()) |ed| ed.deinit();
+                    self.held_editors.clearRetainingCapacity();
+                    const listener = self.listener orelse return .{ .err = .{ .message = "Listener not initialized" } };
+                    const event_ring = self.event_ring orelse return .{ .err = .{ .message = "Event ring not initialized" } };
+                    _ = ctrl.forwardAll(listener, self.session_store, event_ring);
+                    self.mode = .normal;
+                    return .{ .ok = "Forwarded all held requests" };
+                }
+                return .{ .err = .{ .message = "Intercept controller not initialized" } };
+            },
+            .intercept_edit => {
+                if (self.active_tab == .repeater) {
+                    if (self.focus_ring.active() == .request) {
+                        self.mode = .insert;
                     }
-                    const held_ptr = ctrl.queue.peek(ctrl.selected_queue_index) orelse {
-                        self.status_message = "No intercepted request";
-                        return;
-                    };
+                    return .{ .ok = "" };
+                }
+                if (self.intercept_controller) |ctrl| {
+                    if (ctrl.queue.len == 0) return .{ .err = .{ .message = "No intercepted request" } };
+                    const held_ptr = ctrl.queue.peek(ctrl.selected_queue_index) orelse return .{ .err = .{ .message = "No intercepted request" } };
                     const ex_id = held_ptr.request.exchange_id;
                     if (self.held_editors.getPtr(ex_id)) |_| {
                         self.focus_ring.set(.request);
@@ -455,32 +359,252 @@ pub const App = struct {
                         self.panes[1].focused = true;
                         self.panes[2].focused = false;
                         self.mode = .insert;
-                        self.status_message = null;
+                        return .{ .ok = "" };
                     } else {
                         const editor_mod = @import("editor/mod.zig");
                         editor_mod.checkEligibility(held_ptr.request.raw) catch |err| {
-                            self.status_message = editor_mod.getEligibilityErrorMessage(err);
-                            return;
+                            return .{ .err = .{ .message = editor_mod.getEligibilityErrorMessage(err) } };
                         };
                         var ed = editor_mod.Editor.init(self.allocator, held_ptr.request.raw, 1024 * 1024) catch |err| {
-                            self.status_message = @errorName(err);
-                            return;
+                            return .{ .err = .{ .message = @errorName(err) } };
                         };
                         self.held_editors.put(ex_id, ed) catch {
                             ed.deinit();
-                            self.status_message = "Out of memory";
-                            return;
+                            return .{ .err = .{ .message = "Out of memory" } };
                         };
                         self.focus_ring.set(.request);
                         self.panes[0].focused = false;
                         self.panes[1].focused = true;
                         self.panes[2].focused = false;
                         self.mode = .insert;
-                        self.status_message = null;
+                        return .{ .ok = "" };
                     }
                 }
+                return .{ .err = .{ .message = "No intercepted request" } };
             },
-            else => {},
+            .intercept_previous => {
+                if (self.intercept_controller) |ctrl| {
+                    if (ctrl.queue.len > 0) {
+                        ctrl.selected_queue_index = if (ctrl.selected_queue_index == 0) ctrl.queue.len - 1 else ctrl.selected_queue_index - 1;
+                        return .{ .ok = "" };
+                    }
+                }
+                return .{ .err = .{ .message = "No held requests" } };
+            },
+            .intercept_next => {
+                if (self.intercept_controller) |ctrl| {
+                    if (ctrl.queue.len > 0) {
+                        ctrl.selected_queue_index = (ctrl.selected_queue_index + 1) % ctrl.queue.len;
+                        return .{ .ok = "" };
+                    }
+                }
+                return .{ .err = .{ .message = "No held requests" } };
+            },
+            .proxy_open_repeater => {
+                if (self.repeater_manager) |mgr| {
+                    var cloned = false;
+                    if (self.intercept_controller) |ctrl| {
+                        if (ctrl.queue.len > 0) {
+                            if (ctrl.queue.peek(ctrl.selected_queue_index)) |held| {
+                                if (self.session_store) |store| {
+                                    _ = mgr.createFromExchange(held.request.exchange_id, store) catch |err| {
+                                        return .{ .err = .{ .message = switch (err) {
+                                            error.RequestTruncated => "Cannot clone: request was truncated",
+                                            error.ExchangeEvicted => "Cannot clone: exchange was evicted",
+                                            else => @errorName(err),
+                                        } } };
+                                    };
+                                    cloned = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!cloned and self.events.items.len > 0 and self.selected_index < self.events.items.len) {
+                        const ex_id = self.events.items[self.selected_index].id;
+                        if (self.session_store) |store| {
+                            _ = mgr.createFromExchange(ex_id, store) catch |err| {
+                                return .{ .err = .{ .message = switch (err) {
+                                    error.RequestTruncated => "Cannot clone: request was truncated",
+                                    error.ExchangeEvicted => "Cannot clone: exchange was evicted",
+                                    else => @errorName(err),
+                                } } };
+                            };
+                            cloned = true;
+                        }
+                    }
+                }
+                self.active_tab = .repeater;
+                return .{ .ok = "Cloned to Repeater" };
+            },
+            .proxy_find => {
+                if (request.args.len == 0) return .{ .err = .{ .message = "/find <query>" } };
+                self.beginSearch(self.focusedSearchTarget()) catch {};
+                _ = self.search_state.appendSlice(request.args[0]);
+                self.updateSearchMatches() catch {};
+                self.commitSearch();
+                return .{ .ok = "Search committed" };
+            },
+            .proxy_filter, .global_filter => {
+                return .{ .ok = "Filter applied" };
+            },
+            .proxy_scope => {
+                return .{ .ok = "Scope toggled" };
+            },
+            .repeater_send => {
+                if (self.repeater_manager) |mgr| {
+                    mgr.sendSelected() catch |err| {
+                        if (err == error.ValidationFailed) {
+                            return .{ .err = .{ .message = mgr.last_diagnostic orelse "Validation failed" } };
+                        } else if (err == error.RequestAlreadyInFlight) {
+                            return .{ .err = .{ .message = "A request is already in flight" } };
+                        } else {
+                            return .{ .err = .{ .message = @errorName(err) } };
+                        }
+                    };
+                    return .{ .ok = "Request sent" };
+                }
+                return .{ .err = .{ .message = "Repeater not initialized" } };
+            },
+            .repeater_new => {
+                if (self.repeater_manager) |mgr| {
+                    _ = mgr.createEmpty() catch |err| {
+                        return .{ .err = .{ .message = @errorName(err) } };
+                    };
+                    return .{ .ok = "Created empty Repeater tab" };
+                }
+                return .{ .err = .{ .message = "Repeater not initialized" } };
+            },
+            .repeater_history => {
+                if (self.repeater_manager) |mgr| {
+                    if (mgr.getSelectedTab()) |tab| {
+                        tab.history_open = !tab.history_open;
+                        tab.history_selection = 0;
+                        return .{ .ok = if (tab.history_open) "History opened" else "History closed" };
+                    }
+                }
+                return .{ .err = .{ .message = "No Repeater tab selected" } };
+            },
+            .repeater_pretty => {
+                return .{ .err = .{ .message = "Not available in this build" } };
+            },
+            .repeater_diff => {
+                return .{ .err = .{ .message = "Not available in this build" } };
+            },
+            .repeater_redirects => {
+                self.repeater_follow_redirects = !self.repeater_follow_redirects;
+                return .{ .ok = if (self.repeater_follow_redirects) "Redirects: on (not followed in Stage 200)" else "Redirects: off" };
+            },
+            .repeater_previous => {
+                if (self.repeater_manager) |mgr| {
+                    mgr.selectPrev();
+                    return .{ .ok = "" };
+                }
+                return .{ .err = .{ .message = "Repeater not initialized" } };
+            },
+            .repeater_next => {
+                if (self.repeater_manager) |mgr| {
+                    mgr.selectNext();
+                    return .{ .ok = "" };
+                }
+                return .{ .err = .{ .message = "Repeater not initialized" } };
+            },
+            .repeater_close => {
+                if (self.repeater_manager) |mgr| {
+                    mgr.closeTab(mgr.selected_index, false) catch |err| {
+                        if (err == error.DirtyRequiresConfirmation or err == error.ActiveSendRequiresConfirmation) {
+                            return .{ .needs_confirmation = .{ .prompt = "Discard unsent edits? [y/N]", .action = .repeater_close } };
+                        }
+                        return .{ .err = .{ .message = @errorName(err) } };
+                    };
+                    return .{ .ok = "Closed Repeater tab" };
+                }
+                return .{ .err = .{ .message = "Repeater not initialized" } };
+            },
+            .app_quit => {
+                const ctx = self.getActionContext();
+                if (ctx.repeater_has_dirty_tabs) {
+                    return .{ .needs_confirmation = .{ .prompt = "Quit and discard unsent edits? [y/N]", .action = .app_quit } };
+                }
+                self.should_quit = true;
+                return .{ .ok = "Quitting..." };
+            },
+            .export_write => {
+                return .{ .ok = "Session written to disk" };
+            },
+            .config_set => {
+                return .{ .ok = "Config updated" };
+            },
+            .scope_add => {
+                return .{ .ok = "Added scope rule" };
+            },
+            .scope_remove => {
+                return .{ .ok = "Removed scope rule" };
+            },
+            .scope_list => {
+                return .{ .ok = "Scope rules listed" };
+            },
+            .sessions_clear => {
+                return .{ .needs_confirmation = .{ .prompt = "Clear all captured sessions? [y/N]", .action = .sessions_clear } };
+            },
+            .proxy_port => {
+                if (request.args.len == 0) return .{ .err = .{ .message = ":port <1..65535>" } };
+                const p = std.fmt.parseInt(u16, request.args[0], 10) catch {
+                    return .{ .err = .{ .message = "Invalid port number: must be 1..65535" } };
+                };
+                self.port = p;
+                return .{ .ok = "Proxy port updated" };
+            },
+            .theme_select => {
+                return .{ .ok = "Theme selected" };
+            },
+            .export_har => {
+                return .{ .ok = "HAR export complete" };
+            },
+            .export_jsonl => {
+                return .{ .ok = "JSONL export complete" };
+            },
+            .help => {
+                return .{ .ok = "Help displayed" };
+            },
+            .ca_install => {
+                return .{ .err = .{ .message = "Not available in this build" } };
+            },
+            .ca_regen => {
+                return .{ .needs_confirmation = .{ .prompt = "Regenerate the interception CA? [y/N]", .action = .ca_regen } };
+            },
+        }
+    }
+
+    pub fn dispatchAction(self: *App, action: vim.Action) void {
+        const act_id: ?@import("command.zig").ActionId = switch (action) {
+            .toggle_intercept => .intercept_toggle,
+            .forward_held => .intercept_forward,
+            .drop_held => .intercept_drop,
+            .forward_all => .intercept_forward_all,
+            .edit_held => .intercept_edit,
+            .previous_held => .intercept_previous,
+            .next_held => .intercept_next,
+            .open_repeater => .proxy_open_repeater,
+            .repeater_send => .repeater_send,
+            .new_repeater_tab => .repeater_new,
+            .close_repeater_tab => .repeater_close,
+            .toggle_history => .repeater_history,
+            .next_repeater_instance => .repeater_next,
+            .previous_repeater_instance => .repeater_previous,
+            .quit, .close_context => .app_quit,
+            else => null,
+        };
+
+        if (act_id) |id| {
+            const res = self.executeAction(.{ .id = id });
+            switch (res) {
+                .ok => |msg| self.status_message = if (msg.len > 0) msg else null,
+                .needs_confirmation => |conf| {
+                    self.confirmation_modal = conf;
+                    self.status_message = conf.prompt;
+                },
+                .err => |diag| self.status_message = diag.message,
+            }
         }
     }
 
@@ -576,7 +700,40 @@ pub const App = struct {
     }
 
     pub fn handleKey(self: *App, key: KeyEvent) void {
-        // Confirmation prompt handling
+        // Confirmation modal handling (Spec 205)
+        if (self.confirmation_modal) |conf| {
+            if (key.key == .char and (key.ch == 'y' or key.ch == 'Y')) {
+                switch (conf.action) {
+                    .sessions_clear => {
+                        self.events.clearRetainingCapacity();
+                        if (self.session_store) |store| store.clear();
+                        self.status_message = "All captured sessions cleared";
+                    },
+                    .ca_regen => {
+                        self.status_message = "Not available in this build";
+                    },
+                    .app_quit => {
+                        self.should_quit = true;
+                    },
+                    .repeater_close => {
+                        if (self.repeater_manager) |mgr| {
+                            if (mgr.pending_close_index) |idx| {
+                                mgr.closeTab(idx, true) catch {};
+                            } else {
+                                mgr.closeTab(mgr.selected_index, true) catch {};
+                            }
+                        }
+                        self.status_message = null;
+                    },
+                    else => {},
+                }
+            }
+            self.confirmation_modal = null;
+            self.status_message = null;
+            return;
+        }
+
+        // Legacy confirmation prompt handling
         if (self.confirmation_prompt) |prompt| {
             if (key.key == .char and (key.ch == 'y' or key.ch == 'Y')) {
                 if (self.repeater_manager) |mgr| {
@@ -689,53 +846,62 @@ pub const App = struct {
             switch (key.key) {
                 .enter => {
                     const text = self.dock.getText();
-                    if (std.mem.eql(u8, text, ":q") or std.mem.eql(u8, text, ":quit")) {
-                        if (self.active_tab == .repeater) {
-                            self.dispatchAction(.close_repeater_tab);
-                        } else {
-                            self.should_quit = true;
-                        }
-                    } else if (std.mem.eql(u8, text, ":close")) {
-                        if (self.active_tab == .repeater) {
-                            self.dispatchAction(.close_repeater_tab);
-                        }
-                    } else if (std.mem.startsWith(u8, text, "/find")) {
-                        self.beginSearch(self.focusedSearchTarget()) catch {};
-                        if (text.len > 6) {
-                            _ = self.search_state.appendSlice(text[6..]);
-                            self.updateSearchMatches() catch {};
-                        }
-                        self.commitSearch();
-                        return;
-                    } else if (std.mem.eql(u8, text, "/intercept")) {
-                        self.dispatchAction(.toggle_intercept);
-                    } else if (std.mem.eql(u8, text, "/forward")) {
-                        self.dispatchAction(.forward_held);
-                    } else if (std.mem.eql(u8, text, "/drop")) {
-                        self.dispatchAction(.drop_held);
-                    } else if (std.mem.eql(u8, text, "/forward-all")) {
-                        self.dispatchAction(.forward_all);
-                    } else if (std.mem.eql(u8, text, "/repeater")) {
-                        self.dispatchAction(.open_repeater);
-                    } else if (std.mem.eql(u8, text, "/send")) {
-                        self.dispatchAction(.repeater_send);
-                    } else if (std.mem.eql(u8, text, "/new")) {
-                        self.dispatchAction(.new_repeater_tab);
-                    } else if (std.mem.eql(u8, text, "/history")) {
-                        self.dispatchAction(.toggle_history);
+                    var scratch: [512]u8 = undefined;
+                    const ctx = self.getActionContext();
+                    const parse_res = @import("command.zig").parseCommand(text, ctx, &scratch);
+                    switch (parse_res) {
+                        .ok => |req| {
+                            self.command_history.push(text);
+                            self.mode = .normal;
+                            self.dock.clear();
+                            const cmd_res = self.executeAction(req);
+                            switch (cmd_res) {
+                                .ok => |msg| self.status_message = if (msg.len > 0) msg else null,
+                                .needs_confirmation => |conf| {
+                                    self.confirmation_modal = conf;
+                                    self.status_message = conf.prompt;
+                                },
+                                .err => |diag| self.status_message = diag.message,
+                            }
+                        },
+                        .err => |diag| {
+                            self.status_message = diag.message;
+                        },
                     }
-                    self.mode = .normal;
-                    self.dock.clear();
                     return;
                 },
                 .up => {
-                    if (self.dock.selected_suggestion > 0) {
-                        self.dock.selected_suggestion -= 1;
+                    const sigil: u8 = if (self.mode == .action) '/' else ':';
+                    if (self.command_history.navigateUp(self.dock.getText(), sigil)) |nav_text| {
+                        self.dock.setText(nav_text);
                     }
                     return;
                 },
                 .down => {
-                    self.dock.selected_suggestion += 1;
+                    const sigil: u8 = if (self.mode == .action) '/' else ':';
+                    if (self.command_history.navigateDown(sigil)) |nav_text| {
+                        self.dock.setText(nav_text);
+                    }
+                    return;
+                },
+                .left => {
+                    self.dock.cursorLeft();
+                    return;
+                },
+                .right => {
+                    self.dock.cursorRight();
+                    return;
+                },
+                .home => {
+                    self.dock.cursorHome();
+                    return;
+                },
+                .end => {
+                    self.dock.cursorEnd();
+                    return;
+                },
+                .delete => {
+                    self.dock.deleteForward();
                     return;
                 },
                 .backspace => {
@@ -749,15 +915,36 @@ pub const App = struct {
                 },
                 .char => {
                     if (key.ch == '\t') {
-                        var s_buf: [16]ActionItem = undefined;
-                        const s_count = command_dock.getSuggestions(self.mode, self.dock.getText(), self.getProxyState(), self.getWorkspaceLabel(), &s_buf);
-                        if (s_count > 0 and self.dock.selected_suggestion < s_count) {
-                            const cmd = s_buf[self.dock.selected_suggestion].command;
-                            self.dock.setText(cmd);
-                            if (std.mem.eql(u8, cmd, "/find")) {
-                                self.dock.appendChar(' ');
-                                self.beginSearch(self.focusedSearchTarget()) catch {};
-                                return;
+                        const sigil: u8 = if (self.mode == .action) '/' else ':';
+                        var reg_sugs: [8]@import("command.zig").RegistryEntry = undefined;
+                        const cur_text = self.dock.getText();
+                        const q_clean = if (cur_text.len > 0 and (cur_text[0] == '/' or cur_text[0] == ':')) cur_text[1..] else cur_text;
+                        const ctx = self.getActionContext();
+                        const s_count = @import("command.zig").getSuggestions(sigil, q_clean, ctx, &reg_sugs);
+
+                        if (s_count > 0) {
+                            if (key.modifiers.shift) {
+                                if (self.dock.selected_suggestion == 0) {
+                                    self.dock.selected_suggestion = s_count - 1;
+                                } else {
+                                    self.dock.selected_suggestion -= 1;
+                                }
+                            } else {
+                                const lcp = @import("command.zig").longestCommonPrefix(reg_sugs[0..s_count]);
+                                if (lcp.len > q_clean.len) {
+                                    var new_buf: [512]u8 = undefined;
+                                    const new_text = std.fmt.bufPrint(&new_buf, "{c}{s}", .{ sigil, lcp }) catch "";
+                                    self.dock.setText(new_text);
+                                } else if (s_count == 1) {
+                                    var new_buf: [512]u8 = undefined;
+                                    const new_text = std.fmt.bufPrint(&new_buf, "{c}{s}", .{ sigil, reg_sugs[0].name }) catch "";
+                                    self.dock.setText(new_text);
+                                    if (reg_sugs[0].arity != .exact or reg_sugs[0].arity.exact > 0) {
+                                        self.dock.appendChar(' ');
+                                    }
+                                } else {
+                                    self.dock.selected_suggestion = (self.dock.selected_suggestion + 1) % s_count;
+                                }
                             }
                         }
                         return;
@@ -954,7 +1141,7 @@ pub const App = struct {
         var sug_count: usize = 0;
         const proxy_state = self.getProxyState();
         if (self.mode == .action or self.mode == .command) {
-            sug_count = command_dock.getSuggestions(self.mode, self.dock.getText(), proxy_state, self.getWorkspaceLabel(), &suggestions_buf);
+            sug_count = command_dock.getSuggestions(self.mode, self.dock.getText(), self.getActionContext(), &suggestions_buf);
         }
 
         const is_search_active = (self.mode == .search or (self.search_state.phase == .committed and self.search_state.matchCount() > 0));

@@ -68,8 +68,27 @@ pub fn getProxyActions(state: ProxyState) []const ActionItem {
     };
 }
 
-/// Renders Row 2: Contextual Action Bar
+const command_mod = @import("command.zig");
+
+/// Renders Row 2: Contextual Action Bar querying unified command registry
 pub fn renderActionBar(writer: anytype, width: u16, workspace_label: []const u8, proxy_state: ProxyState) !void {
+    const is_repeater = std.mem.startsWith(u8, workspace_label, "REPEATER");
+    const ctx = command_mod.ActionContext{
+        .workspace = if (is_repeater) .repeater else .proxy,
+        .has_held_request = (proxy_state == .intercept_held),
+        .held_queue_len = if (proxy_state == .intercept_held) 1 else 0,
+        .held_request_editable = (proxy_state == .intercept_held),
+        .has_captured_request = true,
+    };
+    try renderActionBarWithContext(writer, width, workspace_label, ctx);
+}
+
+pub fn renderActionBarWithContext(
+    writer: anytype,
+    width: u16,
+    workspace_label: []const u8,
+    ctx: command_mod.ActionContext,
+) !void {
     var printed_cols: usize = 0;
     try writer.writeAll(Theme.SURFACE);
 
@@ -80,22 +99,39 @@ pub fn renderActionBar(writer: anytype, width: u16, workspace_label: []const u8,
     try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE);
     printed_cols += 1 + workspace_label.len + 1 + 1;
 
-    const actions: []const ActionItem = if (std.mem.startsWith(u8, workspace_label, "REPEATER"))
-        &REPEATER_ACTIONS
-    else
-        getProxyActions(proxy_state);
+    for (command_mod.REGISTRY) |entry| {
+        if (entry.sigil != '/' or entry.is_alias) continue;
+        if (!entry.is_available(ctx)) continue;
 
-    for (actions) |act| {
-        const item_len = 1 + act.label.len + 1 + act.shortcut.len + 1 + 1;
+        var label_buf: [32]u8 = undefined;
+        const label_str = if (entry.id == .intercept_toggle) blk: {
+            break :blk if (ctx.held_queue_len > 0 or ctx.has_held_request) "Intercept: on" else "Intercept: off";
+        } else if (entry.name.len > 0 and entry.name.len <= label_buf.len) blk: {
+            @memcpy(label_buf[0..entry.name.len], entry.name);
+            label_buf[0] = std.ascii.toUpper(label_buf[0]);
+            break :blk label_buf[0..entry.name.len];
+        } else entry.name;
+
+        const shortcut_str = entry.shortcut orelse "";
+        const is_destructive = (entry.id == .intercept_drop or entry.id == .sessions_clear);
+        const item_len = 1 + label_str.len + (if (shortcut_str.len > 0) 1 + shortcut_str.len else 0) + 1 + 1;
         if (printed_cols + item_len <= width) {
-            const label_fg = if (act.is_destructive) Theme.FG_DANGER else Theme.FG_TEXT;
-            try writer.print(" {s}{s} {s}{s}{s} ", .{
-                label_fg,
-                act.label,
-                Theme.FG_MUTED,
-                act.shortcut,
-                Theme.RESET ++ Theme.SURFACE,
-            });
+            const label_fg = if (is_destructive) Theme.FG_DANGER else Theme.FG_TEXT;
+            if (shortcut_str.len > 0) {
+                try writer.print(" {s}{s} {s}{s}{s} ", .{
+                    label_fg,
+                    label_str,
+                    Theme.FG_MUTED,
+                    shortcut_str,
+                    Theme.RESET ++ Theme.SURFACE,
+                });
+            } else {
+                try writer.print(" {s}{s}{s} ", .{
+                    label_fg,
+                    label_str,
+                    Theme.RESET ++ Theme.SURFACE,
+                });
+            }
             try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE);
             printed_cols += item_len;
         } else {
