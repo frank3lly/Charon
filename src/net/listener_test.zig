@@ -18,13 +18,13 @@ test "Test 1: Listener Socket Binding & Non-Blocking State" {
     defer listener.deinit();
 
     try std.testing.expectEqual(false, listener.running);
-    try std.testing.expect(listener.epoll_fd >= 0);
+    try std.testing.expect(listener.event_loop != null);
     try std.testing.expectEqual(@as(i32, -1), listener.listen_fd);
 
     try listener.start();
     try std.testing.expectEqual(true, listener.running);
     try std.testing.expect(listener.listen_fd >= 0);
-    try std.testing.expect(listener.epoll_fd >= 0);
+    try std.testing.expect(listener.event_loop != null);
 
     const port = try listener.getPort();
     try std.testing.expect(port > 0);

@@ -1,6 +1,14 @@
 const std = @import("std");
 const Connection = @import("connection.zig").Connection;
 const ConnectionState = @import("connection.zig").ConnectionState;
+const event_loop_mod = @import("event_loop.zig");
+const EventLoop = event_loop_mod.EventLoop;
+const Token = event_loop_mod.Token;
+const Interest = event_loop_mod.Interest;
+const ReadyEvent = event_loop_mod.ReadyEvent;
+const ResourceKind = event_loop_mod.ResourceKind;
+const makeToken = event_loop_mod.makeToken;
+const decodeToken = event_loop_mod.decodeToken;
 
 pub const ListenerConfig = struct {
     bind_address: []const u8 = "127.0.0.1",
@@ -15,10 +23,11 @@ pub const TcpListener = struct {
     allocator: std.mem.Allocator,
     config: ListenerConfig,
     listen_fd: i32,
-    epoll_fd: i32,
+    event_loop: ?EventLoop,
     connections: []Connection,
     next_connection_id: u64,
     running: bool,
+    ready_buf: [256]ReadyEvent = undefined,
 
     pub fn init(allocator: std.mem.Allocator, config: ListenerConfig) !TcpListener {
         const connections = try allocator.alloc(Connection, config.max_connections);
@@ -36,14 +45,14 @@ pub const TcpListener = struct {
             initialized_count += 1;
         }
 
-        const epoll_fd = try std.posix.epoll_create1(0);
-        errdefer std.posix.close(epoll_fd);
+        var loop = try EventLoop.init(allocator);
+        errdefer loop.deinit();
 
         return TcpListener{
             .allocator = allocator,
             .config = config,
             .listen_fd = -1,
-            .epoll_fd = epoll_fd,
+            .event_loop = loop,
             .connections = connections,
             .next_connection_id = 1,
             .running = false,
@@ -52,9 +61,9 @@ pub const TcpListener = struct {
 
     pub fn deinit(self: *TcpListener) void {
         self.stop();
-        if (self.epoll_fd >= 0) {
-            std.posix.close(self.epoll_fd);
-            self.epoll_fd = -1;
+        if (self.event_loop) |*loop| {
+            loop.deinit();
+            self.event_loop = null;
         }
         for (self.connections) |*conn| {
             conn.deinit();
@@ -65,8 +74,8 @@ pub const TcpListener = struct {
     pub fn start(self: *TcpListener) !void {
         if (self.running) return;
 
-        if (self.epoll_fd < 0) {
-            self.epoll_fd = try std.posix.epoll_create1(0);
+        if (self.event_loop == null) {
+            self.event_loop = try EventLoop.init(self.allocator);
         }
 
         const addr = try std.net.Address.parseIp4(self.config.bind_address, self.config.port);
@@ -87,11 +96,8 @@ pub const TcpListener = struct {
         try std.posix.bind(sock, &addr.any, addr.getOsSockLen());
         try std.posix.listen(sock, self.config.backlog);
 
-        var ev = std.os.linux.epoll_event{
-            .events = std.os.linux.EPOLL.IN,
-            .data = .{ .fd = sock },
-        };
-        try std.posix.epoll_ctl(self.epoll_fd, std.os.linux.EPOLL.CTL_ADD, sock, &ev);
+        const listener_token = makeToken(.listener, 1, 0);
+        try self.event_loop.?.add(sock, listener_token, .{ .read = true });
 
         self.listen_fd = sock;
         self.running = true;
@@ -102,8 +108,8 @@ pub const TcpListener = struct {
         self.running = false;
 
         if (self.listen_fd >= 0) {
-            if (self.epoll_fd >= 0) {
-                _ = std.posix.epoll_ctl(self.epoll_fd, std.os.linux.EPOLL.CTL_DEL, self.listen_fd, null) catch {};
+            if (self.event_loop) |*loop| {
+                loop.remove(self.listen_fd) catch {};
             }
             std.posix.close(self.listen_fd);
             self.listen_fd = -1;
@@ -117,18 +123,37 @@ pub const TcpListener = struct {
     }
 
     pub fn tick(self: *TcpListener, timeout_ms: i32) !usize {
-        if (!self.running or self.epoll_fd < 0) return error.NotRunning;
+        if (!self.running) return error.NotRunning;
+        var loop = &(self.event_loop orelse return error.NotRunning);
 
-        var events_buf: [64]std.os.linux.epoll_event = undefined;
-        const max_events = @min(events_buf.len, self.config.epoll_max_events);
-        const count = std.posix.epoll_wait(self.epoll_fd, events_buf[0..max_events], timeout_ms);
+        const timeout_ns: ?u64 = if (timeout_ms < 0)
+            null
+        else if (timeout_ms == 0)
+            0
+        else
+            @as(u64, @intCast(timeout_ms)) * std.time.ns_per_ms;
 
-        for (events_buf[0..count]) |ev| {
-            const fd = ev.data.fd;
-            if (fd == self.listen_fd) {
-                try self.acceptNewConnections();
-            } else {
-                self.handleFdEvent(fd, ev.events);
+        const count = try loop.wait(&self.ready_buf, timeout_ns);
+
+        for (self.ready_buf[0..count]) |ev| {
+            const decoded = decodeToken(ev.token);
+            const kind = decoded.kind orelse continue;
+
+            switch (kind) {
+                .listener => {
+                    if (ev.readable) {
+                        try self.acceptNewConnections();
+                    }
+                },
+                .proxy_connection => {
+                    const slot: usize = @intCast(decoded.slot);
+                    if (slot >= self.connections.len) continue;
+                    const conn = &self.connections[slot];
+                    if (conn.state == .idle) continue;
+
+                    self.handleConnectionEvent(conn, ev);
+                },
+                else => {},
             }
         }
 
@@ -151,13 +176,13 @@ pub const TcpListener = struct {
     }
 
     pub fn activeConnectionCount(self: *const TcpListener) usize {
-        var count: usize = 0;
+        var cnt: usize = 0;
         for (self.connections) |*conn| {
             if (conn.state != .idle) {
-                count += 1;
+                cnt += 1;
             }
         }
-        return count;
+        return cnt;
     }
 
     fn acceptNewConnections(self: *TcpListener) !void {
@@ -179,7 +204,9 @@ pub const TcpListener = struct {
                 },
             };
 
-            const conn = self.allocConnectionSlot() orelse {
+            const slot_result = self.allocConnectionSlotIndexed();
+            const slot_index = slot_result.index;
+            const conn = slot_result.conn orelse {
                 std.log.warn("Max connections ({d}) reached, dropping incoming connection", .{self.config.max_connections});
                 std.posix.close(client_fd);
                 break;
@@ -196,24 +223,28 @@ pub const TcpListener = struct {
             conn.buf_consumed = 0;
             conn.last_activity_ns = std.time.nanoTimestamp();
 
-            var ev = std.os.linux.epoll_event{
-                .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP | std.os.linux.EPOLL.ERR,
-                .data = .{ .fd = client_fd },
-            };
-            std.posix.epoll_ctl(self.epoll_fd, std.os.linux.EPOLL.CTL_ADD, client_fd, &ev) catch |err| {
-                std.log.err("epoll_ctl add client_fd error: {}", .{err});
-                self.closeConnection(conn);
-            };
+            const conn_token = makeToken(.proxy_connection, 1, @intCast(slot_index));
+            if (self.event_loop) |*loop| {
+                loop.add(client_fd, conn_token, .{ .read = true }) catch |err| {
+                    std.log.err("EventLoop add client_fd error: {}", .{err});
+                    self.closeConnection(conn);
+                };
+            }
         }
     }
 
-    fn allocConnectionSlot(self: *TcpListener) ?*Connection {
-        for (self.connections) |*conn| {
+    fn allocConnectionSlotIndexed(self: *TcpListener) struct { conn: ?*Connection, index: usize } {
+        for (self.connections, 0..) |*conn, i| {
             if (conn.state == .idle) {
-                return conn;
+                return .{ .conn = conn, .index = i };
             }
         }
-        return null;
+        return .{ .conn = null, .index = 0 };
+    }
+
+    /// Legacy API preserved for compatibility with proxy processing
+    fn allocConnectionSlot(self: *TcpListener) ?*Connection {
+        return self.allocConnectionSlotIndexed().conn;
     }
 
     pub fn findConnectionById(self: *TcpListener, id: u64) ?*Connection {
@@ -226,23 +257,26 @@ pub const TcpListener = struct {
     }
 
     pub fn park(self: *TcpListener, conn: *Connection) !void {
-        if (self.epoll_fd >= 0 and conn.client_fd >= 0) {
-            var ev = std.os.linux.epoll_event{
-                .events = std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP | std.os.linux.EPOLL.ERR,
-                .data = .{ .fd = conn.client_fd },
-            };
-            try std.posix.epoll_ctl(self.epoll_fd, std.os.linux.EPOLL.CTL_MOD, conn.client_fd, &ev);
+        if (self.event_loop != null and conn.client_fd >= 0) {
+            const slot = self.findSlotIndex(conn) orelse return;
+            const token = makeToken(.proxy_connection, 1, @intCast(slot));
+            try self.event_loop.?.modify(conn.client_fd, token, .{ .read = false, .write = false });
         }
     }
 
     pub fn @"resume"(self: *TcpListener, conn: *Connection) !void {
-        if (self.epoll_fd >= 0 and conn.client_fd >= 0) {
-            var ev = std.os.linux.epoll_event{
-                .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP | std.os.linux.EPOLL.ERR,
-                .data = .{ .fd = conn.client_fd },
-            };
-            try std.posix.epoll_ctl(self.epoll_fd, std.os.linux.EPOLL.CTL_MOD, conn.client_fd, &ev);
+        if (self.event_loop != null and conn.client_fd >= 0) {
+            const slot = self.findSlotIndex(conn) orelse return;
+            const token = makeToken(.proxy_connection, 1, @intCast(slot));
+            try self.event_loop.?.modify(conn.client_fd, token, .{ .read = true });
         }
+    }
+
+    fn findSlotIndex(self: *const TcpListener, target: *const Connection) ?usize {
+        for (self.connections, 0..) |*conn, i| {
+            if (conn == target) return i;
+        }
+        return null;
     }
 
     fn findConnectionByFd(self: *TcpListener, fd: i32) ?*Connection {
@@ -254,61 +288,36 @@ pub const TcpListener = struct {
         return null;
     }
 
-    fn handleFdEvent(self: *TcpListener, fd: i32, events: u32) void {
-        const conn = self.findConnectionByFd(fd) orelse return;
-
+    fn handleConnectionEvent(self: *TcpListener, conn: *Connection, ev: ReadyEvent) void {
         // Process readable data BEFORE checking hangup/error flags.
-        // When a peer sends final bytes and closes, both IN and RDHUP are set.
-        if (events & std.os.linux.EPOLL.IN != 0) {
-            if (fd == conn.client_fd) {
-                // OpenSSL must consume encrypted bytes itself. For plaintext,
-                // peek so a pipelined ClientHello is not swallowed with CONNECT.
-                if (conn.state != .reading_request or conn.is_tls) return;
-                if (conn.buf_len >= Connection.BUFFER_SIZE) {
-                    const response = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                    _ = std.posix.write(conn.client_fd, response) catch {};
-                    self.closeConnection(conn);
-                    return;
-                }
-                const read_bytes = std.posix.recv(conn.client_fd, &conn.buf, std.posix.MSG.PEEK) catch |err| switch (err) {
-                    error.WouldBlock => return,
-                    else => {
-                        self.closeConnection(conn);
-                        return;
-                    },
-                };
-                if (read_bytes == 0) {
-                    conn.state = .closing;
-                    self.closeConnection(conn);
-                    return;
-                }
-                conn.buf_len = read_bytes;
-                conn.last_activity_ns = std.time.nanoTimestamp();
-            } else if (fd == conn.upstream_fd) {
-                if (conn.buf_len < Connection.BUFFER_SIZE) {
-                    const read_bytes = std.posix.read(conn.upstream_fd, conn.buf[conn.buf_len..]) catch |err| switch (err) {
-                        error.WouldBlock => return,
-                        else => {
-                            self.closeConnection(conn);
-                            return;
-                        },
-                    };
-                    if (read_bytes == 0) {
-                        conn.state = .closing;
-                        self.closeConnection(conn);
-                        return;
-                    }
-                    conn.buf_len += read_bytes;
-                    conn.last_activity_ns = std.time.nanoTimestamp();
-                }
+        // When a peer sends final bytes and closes, both readable and hangup may be set.
+        if (ev.readable) {
+            // OpenSSL must consume encrypted bytes itself. For plaintext,
+            // peek so a pipelined ClientHello is not swallowed with CONNECT.
+            if (conn.state != .reading_request or conn.is_tls) return;
+            if (conn.buf_len >= Connection.BUFFER_SIZE) {
+                const response = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                _ = std.posix.write(conn.client_fd, response) catch {};
+                self.closeConnection(conn);
+                return;
             }
+            const read_bytes = std.posix.recv(conn.client_fd, &conn.buf, std.posix.MSG.PEEK) catch |err| switch (err) {
+                error.WouldBlock => return,
+                else => {
+                    self.closeConnection(conn);
+                    return;
+                },
+            };
+            if (read_bytes == 0) {
+                conn.state = .closing;
+                self.closeConnection(conn);
+                return;
+            }
+            conn.buf_len = read_bytes;
+            conn.last_activity_ns = std.time.nanoTimestamp();
         }
 
-        if (events & std.os.linux.EPOLL.OUT != 0) {
-            // Upstream write or client write readiness (extended in later stages)
-        }
-
-        if (events & (std.os.linux.EPOLL.ERR | std.os.linux.EPOLL.HUP | std.os.linux.EPOLL.RDHUP) != 0) {
+        if (ev.hangup or ev.error_ready) {
             conn.state = .closing;
             self.closeConnection(conn);
             return;
@@ -317,13 +326,13 @@ pub const TcpListener = struct {
 
     pub fn closeConnection(self: *TcpListener, conn: *Connection) void {
         if (conn.client_fd >= 0) {
-            if (self.epoll_fd >= 0) {
-                _ = std.posix.epoll_ctl(self.epoll_fd, std.os.linux.EPOLL.CTL_DEL, conn.client_fd, null) catch {};
+            if (self.event_loop) |*loop| {
+                loop.remove(conn.client_fd) catch {};
             }
         }
         if (conn.upstream_fd >= 0) {
-            if (self.epoll_fd >= 0) {
-                _ = std.posix.epoll_ctl(self.epoll_fd, std.os.linux.EPOLL.CTL_DEL, conn.upstream_fd, null) catch {};
+            if (self.event_loop) |*loop| {
+                loop.remove(conn.upstream_fd) catch {};
             }
         }
         conn.reset();
