@@ -1,5 +1,6 @@
 const std = @import("std");
 const Event = @import("../event/event.zig").Event;
+const OwnedRequest = @import("../http/owned_request.zig").OwnedRequest;
 
 pub const ConnectionState = enum {
     /// Slot is empty and available for allocation.
@@ -20,6 +21,10 @@ pub const ConnectionState = enum {
     reading_response,
     /// Forwarding upstream response bytes back to client.
     forwarding_to_client,
+    /// Request held by intercept gate; connection parked.
+    intercepted_request,
+    /// Request resolved from gate and queued for upstream transmission.
+    queued_for_upstream,
     /// Connection is finishing and ready to be closed/reclaimed.
     closing,
 };
@@ -60,6 +65,9 @@ pub const Connection = struct {
     pending_write: []const u8,
     write_offset: usize,
 
+    /// Pending owned request resolved from intercept gate waiting for upstream connect/write.
+    pending_request: ?OwnedRequest = null,
+
     /// Event summary retained until the complete response reaches the client.
     current_event: Event,
     has_current_event: bool,
@@ -78,6 +86,7 @@ pub const Connection = struct {
             .is_tls = false,
             .pending_write = &.{},
             .write_offset = 0,
+            .pending_request = null,
             .current_event = Event.init(),
             .has_current_event = false,
             .tls_client_ctx = null,
@@ -105,6 +114,11 @@ pub const Connection = struct {
     }
 
     pub fn reset(self: *Connection) void {
+        if (self.pending_request) |*req| {
+            req.deinit();
+            self.pending_request = null;
+        }
+
         if (self.tls_client_ctx) |ctx| {
             @import("../tls/engine.zig").TlsEngine.freeContext(ctx);
             self.tls_client_ctx = null;

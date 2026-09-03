@@ -17,10 +17,15 @@ pub const HttpError = types.HttpError;
 pub const RequestParser = request_parser.RequestParser;
 pub const ResponseParser = response_parser.ResponseParser;
 
+pub const owned_request = @import("owned_request.zig");
+pub const OwnedRequest = owned_request.OwnedRequest;
+pub const Scheme = owned_request.Scheme;
+
 test {
     std.testing.refAllDecls(@This());
     _ = types;
     _ = request_parser;
     _ = response_parser;
+    _ = owned_request;
     _ = @import("parser_test.zig");
 }

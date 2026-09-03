@@ -216,6 +216,35 @@ pub const TcpListener = struct {
         return null;
     }
 
+    pub fn findConnectionById(self: *TcpListener, id: u64) ?*Connection {
+        for (self.connections) |*conn| {
+            if (conn.state != .idle and conn.id == id) {
+                return conn;
+            }
+        }
+        return null;
+    }
+
+    pub fn park(self: *TcpListener, conn: *Connection) !void {
+        if (self.epoll_fd >= 0 and conn.client_fd >= 0) {
+            var ev = std.os.linux.epoll_event{
+                .events = std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP | std.os.linux.EPOLL.ERR,
+                .data = .{ .fd = conn.client_fd },
+            };
+            try std.posix.epoll_ctl(self.epoll_fd, std.os.linux.EPOLL.CTL_MOD, conn.client_fd, &ev);
+        }
+    }
+
+    pub fn @"resume"(self: *TcpListener, conn: *Connection) !void {
+        if (self.epoll_fd >= 0 and conn.client_fd >= 0) {
+            var ev = std.os.linux.epoll_event{
+                .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP | std.os.linux.EPOLL.HUP | std.os.linux.EPOLL.ERR,
+                .data = .{ .fd = conn.client_fd },
+            };
+            try std.posix.epoll_ctl(self.epoll_fd, std.os.linux.EPOLL.CTL_MOD, conn.client_fd, &ev);
+        }
+    }
+
     fn findConnectionByFd(self: *TcpListener, fd: i32) ?*Connection {
         for (self.connections) |*conn| {
             if (conn.state != .idle and (conn.client_fd == fd or conn.upstream_fd == fd)) {

@@ -10,6 +10,22 @@ const TestListener = struct {
         self.closed = true;
         conn.reset();
     }
+
+    pub fn park(self: *@This(), conn: *Connection) !void {
+        _ = self;
+        _ = conn;
+    }
+
+    pub fn @"resume"(self: *@This(), conn: *Connection) !void {
+        _ = self;
+        _ = conn;
+    }
+
+    pub fn findConnectionById(self: *@This(), id: u64) ?*Connection {
+        _ = self;
+        _ = id;
+        return null;
+    }
 };
 
 const TestRing = struct {
@@ -50,7 +66,7 @@ test "pipeline resumes nonblocking writes and reads before closing" {
     var listener = TestListener{};
     var ring = TestRing{};
 
-    pipeline.processConnection(&listener, &conn, &ring);
+    pipeline.processConnection(&listener, &conn, &ring, null, null);
     try std.testing.expectEqual(@import("../net/connection.zig").ConnectionState.reading_response, conn.state);
 
     var request_buf: [128]u8 = undefined;
@@ -60,11 +76,11 @@ test "pipeline resumes nonblocking writes and reads before closing" {
     const response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
     _ = try std.posix.write(upstream_pair[1], response);
 
-    pipeline.processConnection(&listener, &conn, &ring);
+    pipeline.processConnection(&listener, &conn, &ring, null, null);
     try std.testing.expectEqual(@import("../net/connection.zig").ConnectionState.forwarding_to_client, conn.state);
     try std.testing.expect(!listener.closed);
 
-    pipeline.processConnection(&listener, &conn, &ring);
+    pipeline.processConnection(&listener, &conn, &ring, null, null);
     try std.testing.expect(listener.closed);
     try std.testing.expectEqual(@as(usize, 1), ring.count);
     try std.testing.expectEqual(@as(?u16, 200), ring.last.status);

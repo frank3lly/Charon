@@ -37,6 +37,14 @@ pub const Action = union(enum) {
     select_workspace: u3,
     close_context,
     quit,
+    toggle_intercept,
+    forward_held,
+    drop_held,
+    forward_all,
+    edit_held,
+    next_held,
+    previous_held,
+    open_repeater,
 };
 
 pub const KeyAccumulator = struct {
@@ -83,11 +91,39 @@ pub fn handleKey(mode: Mode, key: KeyEvent, accum: *KeyAccumulator, current_ms: 
                 },
                 'n' => {
                     accum.clear();
-                    return .search_next;
+                    return .next_held;
                 },
                 'N' => {
                     accum.clear();
                     return .search_prev;
+                },
+                'p' => {
+                    accum.clear();
+                    return .previous_held;
+                },
+                'x' => {
+                    accum.clear();
+                    return .toggle_intercept;
+                },
+                'f' => {
+                    accum.clear();
+                    return .forward_held;
+                },
+                'd' => {
+                    accum.clear();
+                    return .drop_held;
+                },
+                'a' => {
+                    accum.clear();
+                    return .forward_all;
+                },
+                'e' => {
+                    accum.clear();
+                    return .edit_held;
+                },
+                'r' => {
+                    accum.clear();
+                    return .open_repeater;
                 },
                 '/' => {
                     accum.clear();

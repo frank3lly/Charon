@@ -10,6 +10,9 @@ pub const EventState = enum(u8) {
     intercepted,
     dropped,
     modified,
+    forwarded,
+    timed_out,
+    failed,
 };
 
 pub const Event = struct {

@@ -109,6 +109,8 @@ pub fn renderFrame(
         0,
         0,
         "",
+        .passthrough,
+        null,
     );
 }
 
@@ -131,6 +133,8 @@ pub fn renderFullFrame(
     match_current: usize,
     match_total: usize,
     search_query: []const u8,
+    proxy_state: @import("action_bar.zig").ProxyState,
+    telemetry_extra: ?TelemetryInfo,
 ) !void {
     // Move cursor to top-left
     try writer.writeAll(ANSI.CURSOR_HOME);
@@ -146,7 +150,7 @@ pub fn renderFullFrame(
     try writer.writeAll("\r\n");
 
     // Row 2: Contextual Action Bar
-    try renderActionBar(writer, cols, active_tab.actionLabel(), .passthrough);
+    try renderActionBar(writer, cols, active_tab.actionLabel(), proxy_state);
     try writer.writeAll("\r\n");
 
     // Rows 3 to (rows - 2): Workspace View
@@ -201,6 +205,13 @@ pub fn renderFullFrame(
             tele_info.time_ms = @intCast(ev.duration_ns / 1_000_000);
         }
         tele_info.tls_version = "1.3";
+    }
+    if (telemetry_extra) |it| {
+        tele_info.is_intercept_held = it.is_intercept_held;
+        tele_info.intercept_current = it.intercept_current;
+        tele_info.intercept_total = it.intercept_total;
+        tele_info.auto_forward_sec = it.auto_forward_sec;
+        tele_info.status_message = it.status_message;
     }
     try renderTelemetryBar(writer, cols, tele_info);
     try writer.writeAll("\r\n");

@@ -107,3 +107,27 @@ test "Multi-threaded concurrent producers test" {
 
     try std.testing.expectEqual(@as(usize, NUM_THREADS * EVENTS_PER_THREAD), consumed_total);
 }
+
+test "Ring buffer preserves caller Event ID" {
+    const allocator = std.testing.allocator;
+    const RB = RingBuffer(8);
+    const ring = try RB.init(allocator);
+    defer ring.deinit();
+
+    var ev1 = Event.init();
+    ev1.id = 41;
+    ev1.setMethod("GET");
+    ring.publish(ev1);
+
+    var ev2 = Event.init();
+    ev2.id = 99;
+    ev2.setMethod("POST");
+    ring.publish(ev2);
+
+    var read_buf: [4]Event = undefined;
+    const count = ring.read(&read_buf);
+
+    try std.testing.expectEqual(@as(usize, 2), count);
+    try std.testing.expectEqual(@as(u64, 41), read_buf[0].id);
+    try std.testing.expectEqual(@as(u64, 99), read_buf[1].id);
+}

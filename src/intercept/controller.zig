@@ -1,0 +1,317 @@
+const std = @import("std");
+const rule_mod = @import("rule.zig");
+pub const Rule = rule_mod.Rule;
+const queue_mod = @import("queue.zig");
+pub const HeldQueue = queue_mod.HeldQueue;
+pub const HeldRequest = queue_mod.HeldRequest;
+pub const PushResult = queue_mod.PushResult;
+const exchange_mod = @import("../session/exchange.zig");
+pub const Outcome = exchange_mod.Outcome;
+
+const SessionStore = @import("../session/store.zig").SessionStore;
+
+pub const Decision = union(enum) {
+    passthrough,
+    held: u64, // exchange ID
+};
+
+pub const Resolution = enum {
+    forward,
+    drop,
+    forward_all,
+    timeout,
+    overflow,
+    disconnect,
+};
+
+pub const InterceptController = struct {
+    allocator: std.mem.Allocator,
+    enabled: bool,
+    rules: []Rule,
+    queue: HeldQueue,
+    timeout_ns: ?u64,
+    selected_queue_index: usize,
+
+    pub const Options = struct {
+        enabled: bool = false,
+        queue_capacity: usize = 100,
+        timeout_ns: ?u64 = 120 * std.time.ns_per_s,
+    };
+
+    pub fn init(allocator: std.mem.Allocator, options: Options) !InterceptController {
+        const queue = try HeldQueue.init(allocator, options.queue_capacity);
+        return InterceptController{
+            .allocator = allocator,
+            .enabled = options.enabled,
+            .rules = &.{},
+            .queue = queue,
+            .timeout_ns = options.timeout_ns,
+            .selected_queue_index = 0,
+        };
+    }
+
+    pub fn deinit(self: *InterceptController) void {
+        for (self.rules) |*r| {
+            r.deinit();
+        }
+        if (self.rules.len > 0) {
+            self.allocator.free(self.rules);
+            self.rules = &.{};
+        }
+        self.queue.deinit();
+    }
+
+    pub fn setRules(self: *InterceptController, new_rules: []const Rule) !void {
+        for (self.rules) |*r| {
+            r.deinit();
+        }
+        if (self.rules.len > 0) {
+            self.allocator.free(self.rules);
+        }
+
+        const cloned = try self.allocator.alloc(Rule, new_rules.len);
+        var cloned_count: usize = 0;
+        errdefer {
+            for (cloned[0..cloned_count]) |*c| {
+                c.deinit();
+            }
+            self.allocator.free(cloned);
+        }
+
+        for (new_rules, 0..) |*r, i| {
+            cloned[i] = try r.clone(self.allocator);
+            cloned_count += 1;
+        }
+
+        self.rules = cloned;
+    }
+
+    pub fn evaluate(
+        self: *const InterceptController,
+        host: []const u8,
+        path: []const u8,
+        method: []const u8,
+        content_type: ?[]const u8,
+    ) ?usize {
+        if (!self.enabled) return null;
+        if (std.mem.eql(u8, method, "CONNECT")) return null;
+
+        if (self.rules.len == 0) {
+            // If interception is enabled and the rule list is empty, every non-CONNECT request matches.
+            return 0;
+        }
+
+        for (self.rules, 0..) |*rule, i| {
+            if (rule.matches(host, path, method, content_type)) {
+                return i;
+            }
+        }
+
+        return null;
+    }
+
+    pub fn resolveEntry(
+        self: *InterceptController,
+        entry: HeldRequest,
+        resolution: Resolution,
+        listener: anytype,
+        session_store: ?*SessionStore,
+        event_ring: anytype,
+    ) void {
+        _ = self;
+        switch (resolution) {
+            .forward, .forward_all, .timeout, .overflow => {
+                const conn_opt = listener.findConnectionById(entry.request.connection_id);
+                if (conn_opt) |conn| {
+                    conn.pending_request = entry.request;
+                    conn.state = .queued_for_upstream;
+                    listener.@"resume"(conn) catch |err| {
+                        std.log.err("Failed to resume connection #{d}: {}", .{ conn.id, err });
+                    };
+
+                    const outcome: Outcome = if (resolution == .timeout) .timed_out else .forwarded;
+                    if (session_store) |store| {
+                        store.setOutcome(entry.request.exchange_id, outcome) catch {};
+                    }
+
+                    var ev = entry.original_event;
+                    ev.state = if (resolution == .timeout) .timed_out else .forwarded;
+                    event_ring.publish(ev);
+                } else {
+                    if (session_store) |store| {
+                        store.setError(entry.request.exchange_id, "connection not found") catch {};
+                    }
+                    var ev = entry.original_event;
+                    ev.state = .failed;
+                    event_ring.publish(ev);
+
+                    var mut_entry = entry;
+                    mut_entry.deinit();
+                }
+            },
+            .drop => {
+                const drop_response =
+                    "HTTP/1.1 502 Bad Gateway\r\n" ++
+                    "Server: Charon/0.2.0\r\n" ++
+                    "Content-Type: text/plain; charset=utf-8\r\n" ++
+                    "Content-Length: 26\r\n" ++
+                    "Connection: close\r\n" ++
+                    "\r\n" ++
+                    "Request dropped by Charon\n";
+
+                const conn_opt = listener.findConnectionById(entry.request.connection_id);
+                if (conn_opt) |conn| {
+                    if (conn.is_tls and conn.tls_client_ctx != null) {
+                        const s = @import("../tls/mod.zig").TlsStream{
+                            .ctx = conn.tls_client_ctx.?,
+                            .fd = conn.client_fd,
+                        };
+                        _ = s.write(drop_response) catch {};
+                    } else if (conn.client_fd >= 0) {
+                        _ = std.posix.write(conn.client_fd, drop_response) catch {};
+                    }
+                    listener.closeConnection(conn);
+                }
+
+                if (session_store) |store| {
+                    store.setOutcome(entry.request.exchange_id, .dropped) catch {};
+                }
+                var ev = entry.original_event;
+                ev.state = .dropped;
+                ev.status = 502;
+                event_ring.publish(ev);
+
+                var mut_entry = entry;
+                mut_entry.deinit();
+            },
+            .disconnect => {
+                if (session_store) |store| {
+                    store.setError(entry.request.exchange_id, "client disconnected") catch {};
+                }
+                var ev = entry.original_event;
+                ev.state = .failed;
+                event_ring.publish(ev);
+
+                var mut_entry = entry;
+                mut_entry.deinit();
+            },
+        }
+    }
+
+    pub fn forwardHeld(
+        self: *InterceptController,
+        listener: anytype,
+        session_store: ?*SessionStore,
+        event_ring: anytype,
+    ) bool {
+        if (self.queue.len == 0) return false;
+        if (self.selected_queue_index >= self.queue.len) {
+            self.selected_queue_index = 0;
+        }
+
+        const held_ptr = self.queue.peek(self.selected_queue_index) orelse return false;
+        const exchange_id = held_ptr.request.exchange_id;
+        const entry = self.queue.removeByExchangeId(exchange_id) orelse return false;
+
+        self.resolveEntry(entry, .forward, listener, session_store, event_ring);
+
+        if (self.selected_queue_index >= self.queue.len and self.queue.len > 0) {
+            self.selected_queue_index = self.queue.len - 1;
+        }
+        return true;
+    }
+
+    pub fn dropHeld(
+        self: *InterceptController,
+        listener: anytype,
+        session_store: ?*SessionStore,
+        event_ring: anytype,
+    ) bool {
+        if (self.queue.len == 0) return false;
+        if (self.selected_queue_index >= self.queue.len) {
+            self.selected_queue_index = 0;
+        }
+
+        const held_ptr = self.queue.peek(self.selected_queue_index) orelse return false;
+        const exchange_id = held_ptr.request.exchange_id;
+        const entry = self.queue.removeByExchangeId(exchange_id) orelse return false;
+
+        self.resolveEntry(entry, .drop, listener, session_store, event_ring);
+
+        if (self.selected_queue_index >= self.queue.len and self.queue.len > 0) {
+            self.selected_queue_index = self.queue.len - 1;
+        }
+        return true;
+    }
+
+    pub fn forwardAll(
+        self: *InterceptController,
+        listener: anytype,
+        session_store: ?*SessionStore,
+        event_ring: anytype,
+    ) usize {
+        var count: usize = 0;
+        while (self.queue.popFront()) |entry| {
+            self.resolveEntry(entry, .forward_all, listener, session_store, event_ring);
+            count += 1;
+        }
+        self.selected_queue_index = 0;
+        return count;
+    }
+
+    pub fn toggle(
+        self: *InterceptController,
+        listener: anytype,
+        session_store: ?*SessionStore,
+        event_ring: anytype,
+    ) bool {
+        if (self.enabled) {
+            self.enabled = false;
+            _ = self.forwardAll(listener, session_store, event_ring);
+            return false;
+        } else {
+            self.enabled = true;
+            return true;
+        }
+    }
+
+    pub fn sweepExpired(
+        self: *InterceptController,
+        now_ns: i128,
+        listener: anytype,
+        session_store: ?*SessionStore,
+        event_ring: anytype,
+    ) usize {
+        var count: usize = 0;
+        while (self.queue.len > 0) {
+            const first = self.queue.peek(0) orelse break;
+            if (first.deadline_ns) |dl| {
+                if (dl <= now_ns) {
+                    const entry = self.queue.popFront().?;
+                    self.resolveEntry(entry, .timeout, listener, session_store, event_ring);
+                    count += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        if (self.selected_queue_index >= self.queue.len and self.queue.len > 0) {
+            self.selected_queue_index = self.queue.len - 1;
+        }
+        return count;
+    }
+
+    pub fn getRemainingTimeoutSeconds(self: *const InterceptController, now_ns: i128) ?u64 {
+        if (self.queue.len == 0) return null;
+        const idx = if (self.selected_queue_index < self.queue.len) self.selected_queue_index else 0;
+        const entry = self.queue.peek(idx) orelse return null;
+        const dl = entry.deadline_ns orelse return null;
+        if (dl > now_ns) {
+            const rem_ns = dl - now_ns;
+            return @intCast(@divTrunc(rem_ns + std.time.ns_per_s - 1, std.time.ns_per_s));
+        } else {
+            return 0;
+        }
+    }
+};

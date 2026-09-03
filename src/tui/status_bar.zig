@@ -18,6 +18,13 @@ pub const TelemetryInfo = struct {
     match_current: usize = 0,
     match_total: usize = 0,
     search_query: []const u8 = "",
+
+    // Intercept telemetry (Spec 201 Section 5)
+    is_intercept_held: bool = false,
+    intercept_current: usize = 0,
+    intercept_total: usize = 0,
+    auto_forward_sec: ?u64 = null,
+    status_message: ?[]const u8 = null,
 };
 
 pub fn formatSize(buf: []u8, bytes: u64) []const u8 {
@@ -38,47 +45,53 @@ pub fn renderTelemetryBar(writer: anytype, width: u16, info: TelemetryInfo) !voi
     try writer.writeAll(Theme.SURFACE_ACTIVE);
 
     // 1. Mode pill
-    switch (info.mode) {
-        .normal => {
-            const pill = " NORMAL ";
-            try writer.writeAll(Theme.ACCENT_BG ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
-            printed_cols += pill.len;
-        },
-        .action => {
-            const pill = " ACTION ";
-            try writer.writeAll(Theme.SURFACE_ACTIVE ++ Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
-            printed_cols += pill.len;
-        },
-        .command => {
-            const pill = " COMMAND ";
-            try writer.writeAll(Theme.SURFACE_ACTIVE ++ Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
-            printed_cols += pill.len;
-        },
-        .search => {
-            const pill = " SEARCH ";
-            try writer.writeAll("\x1b[48;2;115;169;223m" ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
-            printed_cols += pill.len;
-        },
-        .wait => {
-            const pill = "  WAIT  ";
-            try writer.writeAll(Theme.FG_INFO ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
-            printed_cols += pill.len;
-        },
-        .intercept => {
-            const pill = " INTERCEPT ";
-            try writer.writeAll(Theme.FG_WARNING ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
-            printed_cols += pill.len;
-        },
-        .insert => {
-            const pill = " INSERT ";
-            try writer.writeAll(Theme.FG_SUCCESS ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
-            printed_cols += pill.len;
-        },
-        .visual => {
-            const pill = " VISUAL ";
-            try writer.writeAll(Theme.SELECTION_BG ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
-            printed_cols += pill.len;
-        },
+    if (info.is_intercept_held) {
+        const pill = " INTERCEPT ";
+        try writer.writeAll(Theme.FG_WARNING ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+        printed_cols += pill.len;
+    } else {
+        switch (info.mode) {
+            .normal => {
+                const pill = " NORMAL ";
+                try writer.writeAll(Theme.ACCENT_BG ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+                printed_cols += pill.len;
+            },
+            .action => {
+                const pill = " ACTION ";
+                try writer.writeAll(Theme.SURFACE_ACTIVE ++ Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+                printed_cols += pill.len;
+            },
+            .command => {
+                const pill = " COMMAND ";
+                try writer.writeAll(Theme.SURFACE_ACTIVE ++ Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+                printed_cols += pill.len;
+            },
+            .search => {
+                const pill = " SEARCH ";
+                try writer.writeAll("\x1b[48;2;115;169;223m" ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+                printed_cols += pill.len;
+            },
+            .wait => {
+                const pill = "  WAIT  ";
+                try writer.writeAll(Theme.FG_INFO ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+                printed_cols += pill.len;
+            },
+            .intercept => {
+                const pill = " INTERCEPT ";
+                try writer.writeAll(Theme.FG_WARNING ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+                printed_cols += pill.len;
+            },
+            .insert => {
+                const pill = " INSERT ";
+                try writer.writeAll(Theme.FG_SUCCESS ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+                printed_cols += pill.len;
+            },
+            .visual => {
+                const pill = " VISUAL ";
+                try writer.writeAll(Theme.SELECTION_BG ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+                printed_cols += pill.len;
+            },
+        }
     }
     try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
     printed_cols += 1;
@@ -87,6 +100,39 @@ pub fn renderTelemetryBar(writer: anytype, width: u16, info: TelemetryInfo) !voi
     try writer.print(" {s}Workspace {s}{s} ", .{ Theme.FG_MUTED, Theme.FG_TEXT_STRONG, info.workspace_name });
     try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
     printed_cols += 1 + 10 + info.workspace_name.len + 1 + 1;
+
+    // Intercept queue info (if held)
+    if (info.is_intercept_held and info.intercept_total > 0) {
+        var int_buf: [32]u8 = undefined;
+        const int_str = std.fmt.bufPrint(&int_buf, "{d}/{d}", .{ info.intercept_current, info.intercept_total }) catch "0/0";
+        if (width > printed_cols + 16 + int_str.len) {
+            try writer.print(" {s}Intercepted {s}{s}{s} ", .{ Theme.FG_MUTED, Theme.FG_WARNING ++ Theme.BOLD, int_str, Theme.RESET ++ Theme.SURFACE_ACTIVE });
+            try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+            printed_cols += 1 + 12 + int_str.len + 1 + 1;
+        }
+
+        // Auto-forward countdown when <= 10 seconds
+        if (info.auto_forward_sec) |sec| {
+            if (sec <= 10) {
+                var af_buf: [32]u8 = undefined;
+                const af_str = std.fmt.bufPrint(&af_buf, "AUTO-FORWARD {d}s", .{sec}) catch "AUTO-FORWARD";
+                if (width > printed_cols + af_str.len + 4) {
+                    try writer.print(" {s}{s}{s} ", .{ Theme.FG_DANGER ++ Theme.BOLD, af_str, Theme.RESET ++ Theme.SURFACE_ACTIVE });
+                    try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+                    printed_cols += 1 + af_str.len + 1 + 1;
+                }
+            }
+        }
+    }
+
+    // Status / action message (e.g., "No intercepted request")
+    if (info.status_message) |msg| {
+        if (width > printed_cols + msg.len + 4) {
+            try writer.print(" {s}{s}{s} ", .{ Theme.FG_WARNING ++ Theme.BOLD, msg, Theme.RESET ++ Theme.SURFACE_ACTIVE });
+            try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+            printed_cols += 1 + msg.len + 1 + 1;
+        }
+    }
 
     // Match counter (if search active or committed matches exist)
     if (info.is_search_active) {

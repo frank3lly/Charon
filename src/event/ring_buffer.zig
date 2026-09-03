@@ -80,7 +80,6 @@ pub fn RingBuffer(comptime Capacity: usize) type {
 
                     // Claimed ticket current_head! Write payload
                     slot.event = event;
-                    slot.event.id = current_head;
 
                     // Publish write to consumer by updating sequence to current_head + 1
                     slot.sequence.store(current_head +% 1, .release);
@@ -96,7 +95,6 @@ pub fn RingBuffer(comptime Capacity: usize) type {
                     }
 
                     slot.event = event;
-                    slot.event.id = current_head;
                     slot.sequence.store(current_head +% 1, .release);
                     return;
                 } else {

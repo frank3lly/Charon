@@ -7,6 +7,8 @@ pub const crypto = @import("crypto/mod.zig");
 pub const tls = @import("tls/mod.zig");
 pub const event = @import("event/mod.zig");
 pub const tui = @import("tui/mod.zig");
+pub const session = @import("session/mod.zig");
+pub const intercept = @import("intercept/mod.zig");
 
 test "all tests" {
     std.testing.refAllDecls(@This());
@@ -17,4 +19,6 @@ test "all tests" {
     _ = tls;
     _ = event;
     _ = tui;
+    _ = session;
+    _ = intercept;
 }

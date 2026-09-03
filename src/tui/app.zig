@@ -43,6 +43,12 @@ pub const App = struct {
     dock: CommandDock = CommandDock.init(),
     search_state: SearchState,
 
+    intercept_controller: ?*@import("../intercept/controller.zig").InterceptController = null,
+    listener: ?*@import("../net/listener.zig").TcpListener = null,
+    session_store: ?*@import("../session/store.zig").SessionStore = null,
+    event_ring: ?*@import("../event/ring_buffer.zig").RingBuffer(1024) = null,
+    status_message: ?[]const u8 = null,
+
     pub fn init(allocator: std.mem.Allocator, port: u16) !App {
         return .{
             .allocator = allocator,
@@ -64,6 +70,11 @@ pub const App = struct {
             .key_accum = .{},
             .dock = CommandDock.init(),
             .search_state = SearchState.init(allocator),
+            .intercept_controller = null,
+            .listener = null,
+            .session_store = null,
+            .event_ring = null,
+            .status_message = null,
         };
     }
 
@@ -71,6 +82,102 @@ pub const App = struct {
         self.terminal.disableRawMode();
         self.events.deinit();
         self.search_state.deinit();
+    }
+
+    pub fn upsertEvent(self: *App, event: Event) !void {
+        for (self.events.items) |*existing| {
+            if (existing.id == event.id) {
+                existing.* = event;
+                return;
+            }
+        }
+        try self.events.append(event);
+    }
+
+    pub fn getProxyState(self: *const App) @import("action_bar.zig").ProxyState {
+        if (self.intercept_controller) |ctrl| {
+            if (ctrl.queue.len > 0) {
+                return .intercept_held;
+            } else if (ctrl.enabled) {
+                return .intercept_empty;
+            }
+        }
+        return .passthrough;
+    }
+
+    pub fn dispatchAction(self: *App, action: vim.Action) void {
+        const listener = self.listener orelse return;
+        const event_ring = self.event_ring orelse return;
+        switch (action) {
+            .toggle_intercept => {
+                if (self.intercept_controller) |ctrl| {
+                    _ = ctrl.toggle(listener, self.session_store, event_ring);
+                    self.status_message = null;
+                }
+            },
+            .forward_held => {
+                if (self.intercept_controller) |ctrl| {
+                    if (!ctrl.forwardHeld(listener, self.session_store, event_ring)) {
+                        self.status_message = "No intercepted request";
+                    } else {
+                        self.status_message = null;
+                    }
+                }
+            },
+            .drop_held => {
+                if (self.intercept_controller) |ctrl| {
+                    if (!ctrl.dropHeld(listener, self.session_store, event_ring)) {
+                        self.status_message = "No intercepted request";
+                    } else {
+                        self.status_message = null;
+                    }
+                }
+            },
+            .forward_all => {
+                if (self.intercept_controller) |ctrl| {
+                    if (ctrl.queue.len == 0) {
+                        self.status_message = "No intercepted request";
+                    } else {
+                        _ = ctrl.forwardAll(listener, self.session_store, event_ring);
+                        self.status_message = null;
+                    }
+                }
+            },
+            .next_held => {
+                if (self.intercept_controller) |ctrl| {
+                    if (ctrl.queue.len == 0) {
+                        self.status_message = "No intercepted request";
+                    } else {
+                        ctrl.selected_queue_index = (ctrl.selected_queue_index + 1) % ctrl.queue.len;
+                        self.status_message = null;
+                    }
+                }
+            },
+            .previous_held => {
+                if (self.intercept_controller) |ctrl| {
+                    if (ctrl.queue.len == 0) {
+                        self.status_message = "No intercepted request";
+                    } else {
+                        ctrl.selected_queue_index = if (ctrl.selected_queue_index == 0) ctrl.queue.len - 1 else ctrl.selected_queue_index - 1;
+                        self.status_message = null;
+                    }
+                }
+            },
+            .edit_held => {
+                if (self.intercept_controller) |ctrl| {
+                    if (ctrl.queue.len == 0) {
+                        self.status_message = "No intercepted request";
+                    } else {
+                        self.status_message = "No editor in 201";
+                    }
+                }
+            },
+            .open_repeater => {
+                self.active_tab = .repeater;
+                self.status_message = null;
+            },
+            else => {},
+        }
     }
 
     pub fn focusedSearchTarget(self: *const App) search.Target {
@@ -220,6 +327,16 @@ pub const App = struct {
                         }
                         self.commitSearch();
                         return;
+                    } else if (std.mem.eql(u8, text, "/intercept")) {
+                        self.dispatchAction(.toggle_intercept);
+                    } else if (std.mem.eql(u8, text, "/forward")) {
+                        self.dispatchAction(.forward_held);
+                    } else if (std.mem.eql(u8, text, "/drop")) {
+                        self.dispatchAction(.drop_held);
+                    } else if (std.mem.eql(u8, text, "/forward-all")) {
+                        self.dispatchAction(.forward_all);
+                    } else if (std.mem.eql(u8, text, "/repeater")) {
+                        self.dispatchAction(.open_repeater);
                     }
                     self.mode = .normal;
                     self.dock.clear();
@@ -247,7 +364,7 @@ pub const App = struct {
                 .char => {
                     if (key.ch == '\t') {
                         var s_buf: [16]ActionItem = undefined;
-                        const s_count = command_dock.getSuggestions(self.mode, self.dock.getText(), .passthrough, &s_buf);
+                        const s_count = command_dock.getSuggestions(self.mode, self.dock.getText(), self.getProxyState(), &s_buf);
                         if (s_count > 0 and self.dock.selected_suggestion < s_count) {
                             const cmd = s_buf[self.dock.selected_suggestion].command;
                             self.dock.setText(cmd);
@@ -295,6 +412,17 @@ pub const App = struct {
             .search_prev => {
                 _ = self.search_state.moveMatch(.previous);
                 self.jumpToCurrentMatch();
+            },
+            .toggle_intercept, .forward_held, .drop_held, .forward_all, .edit_held, .previous_held, .open_repeater => {
+                self.dispatchAction(action);
+            },
+            .next_held => {
+                if (self.search_state.matchCount() > 0) {
+                    _ = self.search_state.moveMatch(.next);
+                    self.jumpToCurrentMatch();
+                } else {
+                    self.dispatchAction(.next_held);
+                }
             },
             .next_workspace => {
                 const cur = @intFromEnum(self.active_tab);
@@ -387,12 +515,30 @@ pub const App = struct {
         // Autocomplete suggestions if dock is active
         var suggestions_buf: [16]ActionItem = undefined;
         var sug_count: usize = 0;
+        const proxy_state = self.getProxyState();
         if (self.mode == .action or self.mode == .command) {
-            sug_count = command_dock.getSuggestions(self.mode, self.dock.getText(), .passthrough, &suggestions_buf);
+            sug_count = command_dock.getSuggestions(self.mode, self.dock.getText(), proxy_state, &suggestions_buf);
         }
 
         const is_search_active = (self.mode == .search or (self.search_state.phase == .committed and self.search_state.matchCount() > 0));
         const disp = self.search_state.currentMatchDisplay();
+
+        var tele_extra: ?@import("status_bar.zig").TelemetryInfo = null;
+        if (self.intercept_controller) |ctrl| {
+            const now_ns = std.time.nanoTimestamp();
+            const rem_sec = ctrl.getRemainingTimeoutSeconds(now_ns);
+            tele_extra = .{
+                .is_intercept_held = (ctrl.queue.len > 0),
+                .intercept_current = if (ctrl.queue.len > 0) ctrl.selected_queue_index + 1 else 0,
+                .intercept_total = ctrl.queue.len,
+                .auto_forward_sec = rem_sec,
+                .status_message = self.status_message,
+            };
+        } else if (self.status_message != null) {
+            tele_extra = .{
+                .status_message = self.status_message,
+            };
+        }
 
         try renderFullFrame(
             writer,
@@ -413,6 +559,8 @@ pub const App = struct {
             disp.current,
             disp.total,
             self.search_state.querySlice(),
+            proxy_state,
+            tele_extra,
         );
 
         _ = try posix.write(posix.STDOUT_FILENO, fbs.getWritten());

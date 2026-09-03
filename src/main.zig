@@ -86,12 +86,19 @@ pub fn main() !void {
 
     Charon.proxy.ConnectHandler.init(&cert_forge);
 
-    // 3. Initialize Event Bus Ring Buffer
+    // 3. Initialize Session Store & Intercept Controller
+    var session_store = try Charon.session.SessionStore.init(allocator, .{});
+    defer session_store.deinit();
+
+    var intercept_controller = try Charon.intercept.InterceptController.init(allocator, .{});
+    defer intercept_controller.deinit();
+
+    // 4. Initialize Event Bus Ring Buffer
     const RB = Charon.event.RingBuffer(1024);
     const event_ring = try RB.init(allocator);
     defer event_ring.deinit();
 
-    // 4. Initialize TCP Listener
+    // 5. Initialize TCP Listener
     var listener = try Charon.net.TcpListener.init(allocator, .{
         .bind_address = cli_config.bind_address,
         .port = cli_config.port,
@@ -99,18 +106,22 @@ pub fn main() !void {
     defer listener.deinit();
     try listener.start();
 
-    // 4. Initialize TUI (if not --no-tui)
+    // 6. Initialize TUI (if not --no-tui)
     var app: ?Charon.tui.App = null;
     if (!cli_config.no_tui) {
         var tui_app = try Charon.tui.App.init(allocator, cli_config.port);
         tui_app.terminal.enableRawMode() catch {};
+        tui_app.intercept_controller = &intercept_controller;
+        tui_app.listener = &listener;
+        tui_app.session_store = &session_store;
+        tui_app.event_ring = event_ring;
         app = tui_app;
     }
     defer {
         if (app) |*a| a.deinit();
     }
 
-    // 5. Main Coordination Loop
+    // 7. Main Coordination Loop
     var event_drain_buf: [32]Charon.event.Event = undefined;
 
     while (true) {
@@ -119,14 +130,18 @@ pub fn main() !void {
 
         // Process any received client requests and forward
         for (listener.connections) |*conn| {
-            Charon.proxy.processConnection(&listener, conn, event_ring);
+            Charon.proxy.processConnection(&listener, conn, event_ring, &session_store, &intercept_controller);
         }
+
+        // Sweep expired held requests
+        const now_ns = std.time.nanoTimestamp();
+        _ = intercept_controller.sweepExpired(now_ns, &listener, &session_store, event_ring);
 
         // B. Drain new events from ring buffer into TUI app
         const read_count = event_ring.read(&event_drain_buf);
         if (read_count > 0 and app != null) {
             for (event_drain_buf[0..read_count]) |ev| {
-                try app.?.events.append(ev);
+                try app.?.upsertEvent(ev);
             }
         }
 
