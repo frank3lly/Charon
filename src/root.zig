@@ -11,6 +11,7 @@ pub const session = @import("session/mod.zig");
 pub const intercept = @import("intercept/mod.zig");
 pub const repeater = @import("repeater/mod.zig");
 pub const export_mod = @import("export/mod.zig");
+pub const config = @import("config/mod.zig");
 
 test "all tests" {
     std.testing.refAllDecls(@This());
@@ -26,4 +27,6 @@ test "all tests" {
     _ = repeater;
     _ = export_mod;
     _ = @import("export/tests.zig");
+    _ = config;
+    _ = @import("config/tests.zig");
 }

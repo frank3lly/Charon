@@ -1,0 +1,169 @@
+const std = @import("std");
+const model = @import("model.zig");
+const Config = model.Config;
+
+pub const ValidationError = struct {
+    key: []const u8,
+    message: []const u8,
+};
+
+pub fn validateColor(key_name: []const u8, hex_str: []const u8) ?ValidationError {
+    if (hex_str.len != 7 or hex_str[0] != '#') {
+        return ValidationError{ .key = key_name, .message = "Color must be formatted as #RRGGBB" };
+    }
+    for (hex_str[1..7]) |c| {
+        if (!std.ascii.isHex(c)) {
+            return ValidationError{ .key = key_name, .message = "Color must contain valid hexadecimal characters" };
+        }
+    }
+    return null;
+}
+
+pub fn validateConfig(config: *const Config, check_fs_files: bool) ?ValidationError {
+    // 1. proxy.host
+    if (config.proxy.host.len == 0 or config.proxy.host.len > 253) {
+        return .{ .key = "proxy.host", .message = "Host must be nonempty and at most 253 bytes" };
+    }
+    for (config.proxy.host) |c| {
+        if (c == 0) return .{ .key = "proxy.host", .message = "Host contains embedded NUL" };
+    }
+
+    // 2. proxy.port: 1..65535
+    if (config.proxy.port == 0) {
+        return .{ .key = "proxy.port", .message = "Port must be in range 1..65535" };
+    }
+
+    // 3. proxy.max_connections: 1..65535
+    if (config.proxy.max_connections == 0) {
+        return .{ .key = "proxy.max_connections", .message = "Max connections must be in range 1..65535" };
+    }
+
+    // 4. proxy.request_timeout_ms: 100..600000
+    if (config.proxy.request_timeout_ms < 100 or config.proxy.request_timeout_ms > 600000) {
+        return .{ .key = "proxy.request_timeout_ms", .message = "Timeout must be in range 100..600000 ms" };
+    }
+
+    // 5. repeater.send_timeout_ms: 100..600000
+    if (config.repeater.send_timeout_ms < 100 or config.repeater.send_timeout_ms > 600000) {
+        return .{ .key = "repeater.send_timeout_ms", .message = "Send timeout must be in range 100..600000 ms" };
+    }
+
+    // 6. intercept.held_timeout_ms: 0 or 1000..3600000
+    if (config.intercept.held_timeout_ms != 0 and (config.intercept.held_timeout_ms < 1000 or config.intercept.held_timeout_ms > 3600000)) {
+        return .{ .key = "intercept.held_timeout_ms", .message = "Held timeout must be 0 or in range 1000..3600000 ms" };
+    }
+
+    // 7. intercept.queue_depth: 1..1024
+    if (config.intercept.queue_depth < 1 or config.intercept.queue_depth > 1024) {
+        return .{ .key = "intercept.queue_depth", .message = "Queue depth must be in range 1..1024" };
+    }
+
+    // 8. history.max_exchanges: 1..65536
+    if (config.history.max_exchanges < 1 or config.history.max_exchanges > 65536) {
+        return .{ .key = "history.max_exchanges", .message = "Max exchanges must be in range 1..65536" };
+    }
+
+    // 9. history limits: request 4096..16777216, response 4096..67108864 and >= request
+    if (config.history.max_request_bytes < 4096 or config.history.max_request_bytes > 16777216) {
+        return .{ .key = "history.max_request_bytes", .message = "Max request bytes must be in range 4096..16777216" };
+    }
+    if (config.history.max_response_bytes < 4096 or config.history.max_response_bytes > 67108864) {
+        return .{ .key = "history.max_response_bytes", .message = "Max response bytes must be in range 4096..67108864" };
+    }
+    if (config.history.max_response_bytes < config.history.max_request_bytes) {
+        return .{ .key = "history.max_response_bytes", .message = "Max response bytes must not be smaller than max request bytes" };
+    }
+
+    // 10. repeater.max_tabs: 1..32
+    if (config.repeater.max_tabs < 1 or config.repeater.max_tabs > 32) {
+        return .{ .key = "repeater.max_tabs", .message = "Max tabs must be in range 1..32" };
+    }
+
+    // 11. repeater.history_per_tab: 1..50
+    if (config.repeater.history_per_tab < 1 or config.repeater.history_per_tab > 50) {
+        return .{ .key = "repeater.history_per_tab", .message = "History per tab must be in range 1..50" };
+    }
+
+    // 12. ui layout: compact_width: 80..400, minimum_width: 40..compact_width, minimum_height: 12..100
+    if (config.ui.compact_width < 80 or config.ui.compact_width > 400) {
+        return .{ .key = "ui.compact_width", .message = "Compact width must be in range 80..400" };
+    }
+    if (config.ui.minimum_width < 40 or config.ui.minimum_width > config.ui.compact_width) {
+        return .{ .key = "ui.minimum_width", .message = "Minimum width must be in range 40..compact_width" };
+    }
+    if (config.ui.minimum_height < 12 or config.ui.minimum_height > 100) {
+        return .{ .key = "ui.minimum_height", .message = "Minimum height must be in range 12..100" };
+    }
+
+    // 13. ui.theme: exactly default
+    if (!std.mem.eql(u8, config.ui.theme, "default")) {
+        return .{ .key = "ui.theme", .message = "Only 'default' theme is supported in Stage 200" };
+    }
+
+    // 14. ui.colors
+    const colors = config.ui.colors;
+    if (validateColor("ui.colors.bg", &colors.bg)) |err| return err;
+    if (validateColor("ui.colors.panel", &colors.panel)) |err| return err;
+    if (validateColor("ui.colors.border", &colors.border)) |err| return err;
+    if (validateColor("ui.colors.border_focus", &colors.border_focus)) |err| return err;
+    if (validateColor("ui.colors.text", &colors.text)) |err| return err;
+    if (validateColor("ui.colors.text_muted", &colors.text_muted)) |err| return err;
+    if (validateColor("ui.colors.accent", &colors.accent)) |err| return err;
+    if (validateColor("ui.colors.success", &colors.success)) |err| return err;
+    if (validateColor("ui.colors.warning", &colors.warning)) |err| return err;
+    if (validateColor("ui.colors.error", &colors.error_color)) |err| return err;
+    if (validateColor("ui.colors.selection_bg", &colors.selection_bg)) |err| return err;
+    if (validateColor("ui.colors.selection_text", &colors.selection_text)) |err| return err;
+
+    // 15. Scope lists: max 256 entries
+    if (config.scope.include.len > 256) {
+        return .{ .key = "scope.include", .message = "Scope include list exceeds maximum of 256 entries" };
+    }
+    if (config.scope.exclude.len > 256) {
+        return .{ .key = "scope.exclude", .message = "Scope exclude list exceeds maximum of 256 entries" };
+    }
+
+    // 16. Intercept rules: max 256
+    if (config.intercept.rules.len > 256) {
+        return .{ .key = "intercept.rules", .message = "Intercept rules list exceeds maximum of 256 rules" };
+    }
+
+    // 17. TLS CA paths
+    const cert_len = config.tls.ca_cert_path.len;
+    const key_len = config.tls.ca_key_path.len;
+    if (cert_len > 0 and key_len == 0) {
+        return .{ .key = "tls.ca_cert_path", .message = "CA certificate path specified without key path" };
+    }
+    if (key_len > 0 and cert_len == 0) {
+        return .{ .key = "tls.ca_key_path", .message = "CA key path specified without certificate path" };
+    }
+
+    if (cert_len > 4096) return .{ .key = "tls.ca_cert_path", .message = "Path exceeds 4096 bytes" };
+    if (key_len > 4096) return .{ .key = "tls.ca_key_path", .message = "Path exceeds 4096 bytes" };
+
+    for (config.tls.ca_cert_path) |c| {
+        if (c == 0) return .{ .key = "tls.ca_cert_path", .message = "Path contains embedded NUL" };
+    }
+    for (config.tls.ca_key_path) |c| {
+        if (c == 0) return .{ .key = "tls.ca_key_path", .message = "Path contains embedded NUL" };
+    }
+
+    if (check_fs_files and cert_len > 0 and key_len > 0) {
+        // Validate readable regular files without following symlink for final path
+        const cert_stat = std.posix.fstatat(std.posix.AT.FDCWD, config.tls.ca_cert_path, std.posix.AT.SYMLINK_NOFOLLOW) catch {
+            return .{ .key = "tls.ca_cert_path", .message = "Cannot access certificate file" };
+        };
+        if (std.posix.S.ISLNK(cert_stat.mode) or !std.posix.S.ISREG(cert_stat.mode)) {
+            return .{ .key = "tls.ca_cert_path", .message = "Certificate file must be a regular file (symlinks not allowed)" };
+        }
+
+        const key_stat = std.posix.fstatat(std.posix.AT.FDCWD, config.tls.ca_key_path, std.posix.AT.SYMLINK_NOFOLLOW) catch {
+            return .{ .key = "tls.ca_key_path", .message = "Cannot access key file" };
+        };
+        if (std.posix.S.ISLNK(key_stat.mode) or !std.posix.S.ISREG(key_stat.mode)) {
+            return .{ .key = "tls.ca_key_path", .message = "Key file must be a regular file (symlinks not allowed)" };
+        }
+    }
+
+    return null;
+}

@@ -59,6 +59,7 @@ pub const App = struct {
     repeater_follow_redirects: bool = false,
     export_manager: @import("../export/mod.zig").ExportManager,
     export_status_buf: ?[]u8 = null,
+    config: @import("../config/mod.zig").Config,
 
     pub const ConfirmationType = enum {
         discard_unsent_edits,
@@ -100,6 +101,7 @@ pub const App = struct {
             .confirmation_prompt = null,
             .export_manager = @import("../export/mod.zig").ExportManager.init(allocator),
             .export_status_buf = null,
+            .config = try @import("../config/mod.zig").Config.initDefault(allocator),
         };
     }
 
@@ -121,6 +123,7 @@ pub const App = struct {
             self.export_status_buf = null;
         }
         self.export_manager.deinit();
+        self.config.deinit();
     }
 
     pub fn getActiveEditor(self: *App) ?*@import("editor/mod.zig").Editor {
@@ -151,7 +154,37 @@ pub const App = struct {
         return self.active_tab.actionLabel();
     }
 
+    pub fn triggerReload(self: *App) void {
+        const ctx = @import("../config/mod.zig").ReloadContext{
+            .current_session_count = if (self.session_store) |s| s.len else 0,
+            .current_held_intercept_count = if (self.intercept_controller) |c| c.queue.len else 0,
+            .current_repeater_tabs_count = if (self.repeater_manager) |r| r.tabs.items.len else 0,
+            .max_history_in_any_tab = 0,
+            .current_connections = if (self.listener) |l| l.activeConnectionCount() else 0,
+            .current_ca_cert_path = self.config.tls.ca_cert_path,
+            .current_ca_key_path = self.config.tls.ca_key_path,
+            .current_host = self.config.proxy.host,
+            .current_port = self.port,
+        };
+
+        const res = @import("../config/mod.zig").prepareReload(self.allocator, null, .{}, ctx);
+        switch (res) {
+            .ok => |*cand| {
+                const c = cand.*;
+                self.config.deinit();
+                self.config = c.config;
+                self.status_message = "Configuration reloaded";
+            },
+            .err => |msg| {
+                self.status_message = msg;
+            },
+        }
+    }
+
     pub fn tick(self: *App) void {
+        if (@import("../config/mod.zig").getAndClearReloadFlag()) {
+            self.triggerReload();
+        }
         if (self.repeater_manager) |mgr| {
             mgr.tick();
         }
@@ -572,7 +605,95 @@ pub const App = struct {
                 return .{ .ok = "" };
             },
             .config_set => {
-                return .{ .ok = "Config updated" };
+                if (request.args.len < 2) return .{ .err = .{ .message = "Usage: :set <key> <value>" } };
+                const key = request.args[0];
+                const val = request.args[1];
+
+                if (std.mem.eql(u8, key, "tls.ca_cert_path") or std.mem.eql(u8, key, "tls.ca_key_path")) {
+                    return .{ .err = .{ .message = "CA path changes require restart" } };
+                }
+
+                if (std.mem.startsWith(u8, key, "ui.colors.")) {
+                    const token_name = key[10..];
+                    if (val.len != 7 or val[0] != '#') {
+                        return .{ .err = .{ .message = "Color must be #RRGGBB hex" } };
+                    }
+                    var hex: [7]u8 = undefined;
+                    @memcpy(&hex, val[0..7]);
+                    for (hex[1..7]) |c| {
+                        if (!std.ascii.isHex(c)) return .{ .err = .{ .message = "Color must contain valid hexadecimal characters" } };
+                    }
+
+                    if (std.mem.eql(u8, token_name, "bg")) {
+                        self.config.ui.colors.bg = hex;
+                    } else if (std.mem.eql(u8, token_name, "panel")) {
+                        self.config.ui.colors.panel = hex;
+                    } else if (std.mem.eql(u8, token_name, "border")) {
+                        self.config.ui.colors.border = hex;
+                    } else if (std.mem.eql(u8, token_name, "border_focus")) {
+                        self.config.ui.colors.border_focus = hex;
+                    } else if (std.mem.eql(u8, token_name, "text")) {
+                        self.config.ui.colors.text = hex;
+                    } else if (std.mem.eql(u8, token_name, "text_muted")) {
+                        self.config.ui.colors.text_muted = hex;
+                    } else if (std.mem.eql(u8, token_name, "accent")) {
+                        self.config.ui.colors.accent = hex;
+                    } else if (std.mem.eql(u8, token_name, "success")) {
+                        self.config.ui.colors.success = hex;
+                    } else if (std.mem.eql(u8, token_name, "warning")) {
+                        self.config.ui.colors.warning = hex;
+                    } else if (std.mem.eql(u8, token_name, "error") or std.mem.eql(u8, token_name, "error_color")) {
+                        self.config.ui.colors.error_color = hex;
+                    } else if (std.mem.eql(u8, token_name, "selection_bg")) {
+                        self.config.ui.colors.selection_bg = hex;
+                    } else if (std.mem.eql(u8, token_name, "selection_text")) {
+                        self.config.ui.colors.selection_text = hex;
+                    } else {
+                        return .{ .err = .{ .message = "Unknown color token" } };
+                    }
+                    return .{ .ok = "Color updated" };
+                }
+
+                if (std.mem.eql(u8, key, "proxy.port")) {
+                    const p = std.fmt.parseInt(u16, val, 10) catch return .{ .err = .{ .message = "Invalid port (1..65535)" } };
+                    if (p == 0) return .{ .err = .{ .message = "Port must be in range 1..65535" } };
+                    self.port = p;
+                    self.config.proxy.port = p;
+                    return .{ .ok = "Proxy port updated" };
+                } else if (std.mem.eql(u8, key, "proxy.host")) {
+                    if (val.len == 0 or val.len > 253) return .{ .err = .{ .message = "Host must be nonempty and at most 253 bytes" } };
+                    self.allocator.free(self.config.proxy.host);
+                    self.config.proxy.host = self.allocator.dupe(u8, val) catch return .{ .err = .{ .message = "Out of memory" } };
+                    return .{ .ok = "Proxy host updated" };
+                } else if (std.mem.eql(u8, key, "proxy.max_connections")) {
+                    const mc = std.fmt.parseInt(u16, val, 10) catch return .{ .err = .{ .message = "Invalid max_connections (1..65535)" } };
+                    if (mc == 0) return .{ .err = .{ .message = "Max connections must be in range 1..65535" } };
+                    const cur = if (self.listener) |l| l.activeConnectionCount() else 0;
+                    if (mc < cur) return .{ .err = .{ .message = "Cannot decrease max connections below active connections" } };
+                    self.config.proxy.max_connections = mc;
+                    return .{ .ok = "Proxy max connections updated" };
+                } else if (std.mem.eql(u8, key, "intercept.enabled")) {
+                    const b = if (std.mem.eql(u8, val, "true")) true else if (std.mem.eql(u8, val, "false")) false else return .{ .err = .{ .message = "Expected true/false" } };
+                    self.config.intercept.enabled = b;
+                    if (self.intercept_controller) |ctrl| ctrl.enabled = b;
+                    return .{ .ok = "Intercept enabled updated" };
+                } else if (std.mem.eql(u8, key, "repeater.follow_redirects")) {
+                    const b = if (std.mem.eql(u8, val, "true")) true else if (std.mem.eql(u8, val, "false")) false else return .{ .err = .{ .message = "Expected true/false" } };
+                    self.config.repeater.follow_redirects = b;
+                    self.repeater_follow_redirects = b;
+                    return .{ .ok = "Follow redirects updated" };
+                } else if (std.mem.eql(u8, key, "export.default_format")) {
+                    if (std.mem.eql(u8, val, "har")) {
+                        self.config.export_config.default_format = .har;
+                    } else if (std.mem.eql(u8, val, "jsonl")) {
+                        self.config.export_config.default_format = .jsonl;
+                    } else {
+                        return .{ .err = .{ .message = "export.default_format must be 'har' or 'jsonl'" } };
+                    }
+                    return .{ .ok = "Default export format updated" };
+                } else {
+                    return .{ .err = .{ .message = "Unknown config key" } };
+                }
             },
             .scope_add => {
                 return .{ .ok = "Added scope rule" };
@@ -591,11 +712,18 @@ pub const App = struct {
                 const p = std.fmt.parseInt(u16, request.args[0], 10) catch {
                     return .{ .err = .{ .message = "Invalid port number: must be 1..65535" } };
                 };
+                if (p == 0) return .{ .err = .{ .message = "Port must be in range 1..65535" } };
                 self.port = p;
+                self.config.proxy.port = p;
                 return .{ .ok = "Proxy port updated" };
             },
             .theme_select => {
-                return .{ .ok = "Theme selected" };
+                if (request.args.len == 0 or std.mem.eql(u8, request.args[0], "default")) {
+                    self.config.ui.colors = @import("../config/mod.zig").UiColorsConfig{};
+                    return .{ .ok = "Default theme restored" };
+                } else {
+                    return .{ .err = .{ .message = "Unknown theme" } };
+                }
             },
             .export_har => {
                 if (request.args.len == 0) return .{ .err = .{ .message = "Usage: :export har <path>" } };

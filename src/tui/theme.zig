@@ -24,10 +24,48 @@ pub const Role = enum {
     syntax_number,
 };
 
+pub const ColorToken = enum {
+    bg,
+    panel,
+    border,
+    border_focus,
+    text,
+    text_muted,
+    accent,
+    success,
+    warning,
+    error_color,
+    selection_bg,
+    selection_text,
+
+    pub fn fromDottedName(name: []const u8) ?ColorToken {
+        if (std.mem.eql(u8, name, "bg")) return .bg;
+        if (std.mem.eql(u8, name, "panel")) return .panel;
+        if (std.mem.eql(u8, name, "border")) return .border;
+        if (std.mem.eql(u8, name, "border_focus")) return .border_focus;
+        if (std.mem.eql(u8, name, "text")) return .text;
+        if (std.mem.eql(u8, name, "text_muted")) return .text_muted;
+        if (std.mem.eql(u8, name, "accent")) return .accent;
+        if (std.mem.eql(u8, name, "success")) return .success;
+        if (std.mem.eql(u8, name, "warning")) return .warning;
+        if (std.mem.eql(u8, name, "error") or std.mem.eql(u8, name, "error_color")) return .error_color;
+        if (std.mem.eql(u8, name, "selection_bg")) return .selection_bg;
+        if (std.mem.eql(u8, name, "selection_text")) return .selection_text;
+        return null;
+    }
+};
+
 pub const RGB = struct {
     r: u8,
     g: u8,
     b: u8,
+
+    pub fn fromHex(hex: [7]u8) RGB {
+        const r = std.fmt.parseInt(u8, hex[1..3], 16) catch 0;
+        const g = std.fmt.parseInt(u8, hex[3..5], 16) catch 0;
+        const b = std.fmt.parseInt(u8, hex[5..7], 16) catch 0;
+        return .{ .r = r, .g = g, .b = b };
+    }
 };
 
 pub const ColorCapability = enum {
@@ -35,6 +73,88 @@ pub const ColorCapability = enum {
     color_256,
     color_16,
 };
+
+pub fn ansi256ToRgb(code: u8) RGB {
+    if (code < 16) {
+        // Standard 16 ANSI colors
+        const standard = [16]RGB{
+            .{ .r = 0, .g = 0, .b = 0 },
+            .{ .r = 128, .g = 0, .b = 0 },
+            .{ .r = 0, .g = 128, .b = 0 },
+            .{ .r = 128, .g = 128, .b = 0 },
+            .{ .r = 0, .g = 0, .b = 128 },
+            .{ .r = 128, .g = 0, .b = 128 },
+            .{ .r = 0, .g = 128, .b = 128 },
+            .{ .r = 192, .g = 192, .b = 192 },
+            .{ .r = 128, .g = 128, .b = 128 },
+            .{ .r = 255, .g = 0, .b = 0 },
+            .{ .r = 0, .g = 255, .b = 0 },
+            .{ .r = 255, .g = 255, .b = 0 },
+            .{ .r = 0, .g = 0, .b = 255 },
+            .{ .r = 255, .g = 0, .b = 255 },
+            .{ .r = 0, .g = 255, .b = 255 },
+            .{ .r = 255, .g = 255, .b = 255 },
+        };
+        return standard[code];
+    } else if (code < 232) {
+        // 6x6x6 color cube
+        const c = code - 16;
+        const r_idx = c / 36;
+        const g_idx = (c % 36) / 6;
+        const b_idx = c % 6;
+        const steps = [6]u8{ 0, 95, 175, 215, 255, 255 };
+        return .{
+            .r = steps[r_idx],
+            .g = steps[g_idx],
+            .b = steps[b_idx],
+        };
+    } else {
+        // Grayscale ramp
+        const val: u8 = @intCast(8 + 10 * (code - 232));
+        return .{ .r = val, .g = val, .b = val };
+    }
+}
+
+pub fn rgbToAnsi256(rgb_val: RGB) u8 {
+    var best_idx: u8 = 0;
+    var best_dist: u32 = std.math.maxInt(u32);
+
+    var i: usize = 0;
+    while (i < 256) : (i += 1) {
+        const c = ansi256ToRgb(@intCast(i));
+        const dr: i32 = @as(i32, rgb_val.r) - @as(i32, c.r);
+        const dg: i32 = @as(i32, rgb_val.g) - @as(i32, c.g);
+        const db: i32 = @as(i32, rgb_val.b) - @as(i32, c.b);
+        const dist: u32 = @intCast(dr * dr + dg * dg + db * db);
+        if (dist < best_dist) {
+            best_dist = dist;
+            best_idx = @intCast(i);
+        }
+    }
+    return best_idx;
+}
+
+pub fn tokenTo16Fg(token: ColorToken) []const u8 {
+    return switch (token) {
+        .bg, .panel, .selection_bg => "\x1b[30m", // black
+        .text, .selection_text => "\x1b[37m", // white
+        .border, .text_muted => "\x1b[90m", // bright black
+        .border_focus, .accent, .warning => "\x1b[33m", // yellow
+        .success => "\x1b[32m", // green
+        .error_color => "\x1b[31m", // red
+    };
+}
+
+pub fn tokenTo16Bg(token: ColorToken) []const u8 {
+    return switch (token) {
+        .bg, .panel, .selection_bg => "\x1b[40m", // black
+        .text, .selection_text => "\x1b[47m", // white
+        .border, .text_muted => "\x1b[100m", // bright black
+        .border_focus, .accent, .warning => "\x1b[43m", // yellow
+        .success => "\x1b[42m", // green
+        .error_color => "\x1b[41m", // red
+    };
+}
 
 pub const Theme = struct {
     capability: ColorCapability = .true_color,
