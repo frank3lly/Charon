@@ -81,10 +81,6 @@ pub fn handleKey(mode: Mode, key: KeyEvent, accum: *KeyAccumulator, current_ms: 
                     accum.clear();
                     return .jump_bottom;
                 },
-                'q' => {
-                    accum.clear();
-                    return .close_context;
-                },
                 'n' => {
                     accum.clear();
                     return .search_next;

@@ -2,12 +2,50 @@ const std = @import("std");
 const app_mod = @import("app.zig");
 const view_mod = @import("view.zig");
 const terminal_mod = @import("terminal.zig");
+const cells = @import("cells.zig");
 const Event = @import("../event/event.zig").Event;
 
 const App = app_mod.App;
 const ANSI = view_mod.ANSI;
 const formatSize = view_mod.formatSize;
 const renderFrame = view_mod.renderFrame;
+fn visibleRowWidth(row: []const u8) usize {
+    var plain: [4096]u8 = undefined;
+    var plain_len: usize = 0;
+    var i: usize = 0;
+    while (i < row.len) {
+        if (row[i] == 0x1b and i + 1 < row.len and row[i + 1] == '[') {
+            i += 2;
+            while (i < row.len) : (i += 1) {
+                if (row[i] >= 0x40 and row[i] <= 0x7e) {
+                    i += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        plain[plain_len] = row[i];
+        plain_len += 1;
+        i += 1;
+    }
+    return cells.width(plain[0..plain_len]);
+}
+
+fn expectExactFrameSize(frame: []const u8, expected_width: usize, expected_rows: usize) !void {
+    var rows = std.mem.splitSequence(u8, frame, "\r\n");
+    var count: usize = 0;
+    while (rows.next()) |row| {
+        if (count == expected_rows and row.len == 0) break;
+        const actual_width = visibleRowWidth(row);
+        if (actual_width != expected_width) {
+            std.debug.print("frame row {d}: expected {d} cells, got {d}\n", .{ count + 1, expected_width, actual_width });
+        }
+        try std.testing.expectEqual(expected_width, actual_width);
+        count += 1;
+    }
+    try std.testing.expectEqual(expected_rows, count);
+}
+
 
 test "TUI App navigation updates selection and scroll" {
     const allocator = std.testing.allocator;
@@ -40,20 +78,23 @@ test "TUI App navigation updates selection and scroll" {
     try std.testing.expectEqual(@as(usize, 0), app.selected_index);
 }
 
-test "Quit handling on 'q' and Ctrl-C" {
+test "Quit handling requires :q or Ctrl-C" {
     const allocator = std.testing.allocator;
     var app = try App.init(allocator, 8080);
     defer app.deinit();
 
-    try std.testing.expect(!app.should_quit);
     app.handleKey(.{ .key = .char, .ch = 'q' });
+    try std.testing.expect(!app.should_quit);
+
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    app.handleKey(.{ .key = .char, .ch = 'q' });
+    app.handleKey(.{ .key = .enter });
     try std.testing.expect(app.should_quit);
 
     app.should_quit = false;
     app.handleKey(.{ .key = .ctrl_c });
     try std.testing.expect(app.should_quit);
 }
-
 test "View renderFrame writes valid ANSI without panic" {
     var buffer: [16384]u8 = undefined;
     var fbs = std.io.fixedBufferStream(&buffer);
@@ -76,12 +117,31 @@ test "View renderFrame writes valid ANSI without panic" {
     sample_events[1].status = 500;
     sample_events[1].res_body_len = 500;
 
-    try renderFrame(writer, 80, 24, 8080, &sample_events, 0, 0);
+    try renderFrame(writer, 120, 24, 8080, &sample_events, 0, 0);
     const written = fbs.getWritten();
     try std.testing.expect(written.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, written, "Charon v0.1.0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "CHARON") != null);
     try std.testing.expect(std.mem.indexOf(u8, written, "8080") != null);
     try std.testing.expect(std.mem.indexOf(u8, written, "example.com") != null);
+}
+
+test "renderer emits exact compact and full terminal dimensions" {
+    var sample = Event.init();
+    sample.id = 42;
+    sample.setMethod("CONNECT");
+    sample.setHost("an-intentionally-very-long-subdomain-for-clipping.example.com");
+    sample.setPath("/an/intentionally/very/long/path/that/must/not/wrap/across/terminal/rows?query=value");
+    sample.status = 200;
+    sample.res_body_len = 8192;
+    var events = [_]Event{sample};
+
+    const dimensions = [_][2]u16{ .{ 80, 24 }, .{ 120, 30 } };
+    for (dimensions) |size| {
+        var buffer: [131072]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buffer);
+        try renderFrame(fbs.writer(), size[0], size[1], 8080, &events, 0, 0);
+        try expectExactFrameSize(fbs.getWritten(), size[0], size[1]);
+    }
 }
 
 test "formatSize formatting utility" {

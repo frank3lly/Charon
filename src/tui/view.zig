@@ -23,6 +23,7 @@ const ActionItem = action_bar.ActionItem;
 const theme = @import("theme.zig");
 const Theme = theme.Theme;
 const vim = @import("vim.zig");
+const cells = @import("cells.zig");
 
 pub const ANSI = struct {
     pub const RESET = Theme.RESET;
@@ -145,7 +146,7 @@ pub fn renderFullFrame(
     try writer.writeAll("\r\n");
 
     // Row 2: Contextual Action Bar
-    try renderActionBar(writer, cols, active_tab.name(), .passthrough);
+    try renderActionBar(writer, cols, active_tab.actionLabel(), .passthrough);
     try writer.writeAll("\r\n");
 
     // Rows 3 to (rows - 2): Workspace View
@@ -159,7 +160,9 @@ pub fn renderFullFrame(
 
     const is_compact = (cols < 100);
 
-    if (is_compact) {
+    if (active_tab != .proxy) {
+        try renderPlaceholderWorkspace(writer, workspace_rect, active_tab);
+    } else if (is_compact) {
         try renderCompactProxyWorkspace(
             writer,
             workspace_rect,
@@ -213,7 +216,7 @@ pub fn renderFullFrame(
 
 /// Renders warning message when terminal is below 80x24 minimum
 fn renderBelowMinimumSize(writer: anytype, cols: u16, rows: u16) !void {
-    try writer.writeAll(Theme.BG);
+    try writer.writeAll(ANSI.CLEAR_SCREEN ++ ANSI.CURSOR_HOME ++ Theme.BG);
     var r: u16 = 0;
     while (r < rows) : (r += 1) {
         if (r == rows / 2 - 1) {
@@ -299,7 +302,7 @@ fn renderFullProxyWorkspace(
             try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD);
             try writer.writeAll(title_str);
 
-            const printed_left = 12 + 2 + std.fmt.count("{d}", .{events.len}) + 7;
+            const printed_left = 12 + std.fmt.count("{d}", .{events.len}) + 7;
             if (w_left > printed_left + focus_len) {
                 const pad = w_left - printed_left - focus_len;
                 for (0..pad) |_| try writer.writeByte(' ');
@@ -309,11 +312,7 @@ fn renderFullProxyWorkspace(
             // History Table Header
             try writer.writeAll(Theme.SURFACE ++ Theme.FG_MUTED);
             const col_header = "   #   │ Method  │ Host                 │ Status ";
-            const to_print = @min(col_header.len, w_left);
-            try writer.writeAll(col_header[0..to_print]);
-            if (w_left > to_print) {
-                for (0..(w_left - to_print)) |_| try writer.writeByte(' ');
-            }
+            try cells.writePadded(writer, col_header, w_left);
         } else {
             // History Data Rows
             const hist_row_idx = (y - 2) + panes[0].scroll_offset;
@@ -331,22 +330,24 @@ fn renderFullProxyWorkspace(
                     "---";
 
                 try writer.writeAll(row_bg);
-                try writer.print(" {s}{d:<5}{s}│ {s}{s:<7}{s} │ {s}{s:<20}{s} │ {s}{s:<6}{s}", .{
+                try writer.print(" {s}{d:<5}{s}│ {s}", .{
                     Theme.FG_TEXT,
                     ev.id,
                     Theme.RESET ++ row_bg,
                     m_color,
-                    ev.getMethod(),
-                    Theme.RESET ++ row_bg,
-                    Theme.FG_TEXT,
-                    ev.getHost(),
-                    Theme.RESET ++ row_bg,
-                    s_color,
-                    stat_str,
-                    Theme.RESET ++ row_bg,
                 });
+                try cells.writePadded(writer, ev.getMethod(), 7);
+                try writer.writeAll(Theme.RESET ++ row_bg ++ " │ " ++ Theme.FG_TEXT);
+                const host_width = w_left -| 27;
+                try cells.writePadded(writer, ev.getHost(), host_width);
+                try writer.writeAll(Theme.RESET);
+                try writer.writeAll(row_bg);
+                try writer.writeAll(" │ ");
+                try writer.writeAll(s_color);
+                try cells.writePadded(writer, stat_str, 6);
+                try writer.writeAll(Theme.RESET ++ row_bg);
 
-                const printed = 1 + 5 + 2 + 7 + 3 + 20 + 3 + 6;
+                const printed = 27 + host_width;
                 if (w_left > printed) {
                     for (0..(w_left - printed)) |_| try writer.writeByte(' ');
                 }
@@ -385,21 +386,27 @@ fn renderFullProxyWorkspace(
                 if (selected_event) |ev| {
                     if (req_line == 0) {
                         const m_color = methodColor(ev.getMethod());
-                        try writer.print(" {s}{s}{s} {s}{s}{s} HTTP/1.1", .{
+                        try writer.print(" {s}{s}{s} {s}", .{
                             m_color,
                             ev.getMethod(),
                             Theme.RESET ++ Theme.SURFACE,
                             Theme.FG_TEXT_STRONG,
-                            ev.getPath(),
-                            Theme.RESET ++ Theme.SURFACE,
                         });
-                        printed_line = 1 + ev.getMethod().len + 1 + ev.getPath().len + 9;
+                        const prefix_width = 1 + cells.width(ev.getMethod()) + 1;
+                        const suffix = " HTTP/1.1";
+                        const path_width = w_right -| prefix_width -| suffix.len;
+                        const used_path = try cells.writeClipped(writer, ev.getPath(), path_width);
+                        try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
+                        if (w_right >= prefix_width + used_path + suffix.len) try writer.writeAll(suffix);
+                        printed_line = prefix_width + used_path + suffix.len;
                     } else if (req_line == 1) {
-                        try writer.print(" {s}Host:{s} {s}", .{ Theme.FG_SYNTAX_KEY, Theme.RESET ++ Theme.SURFACE ++ Theme.FG_TEXT, ev.getHost() });
-                        printed_line = 1 + 5 + 1 + ev.getHost().len;
+                        try writer.print(" {s}Host:{s} ", .{ Theme.FG_SYNTAX_KEY, Theme.RESET ++ Theme.SURFACE ++ Theme.FG_TEXT });
+                        const host_width = w_right -| 7;
+                        const used_host = try cells.writeClipped(writer, ev.getHost(), host_width);
+                        printed_line = 7 + used_host;
                     } else if (req_line == 2) {
                         try writer.print(" {s}User-Agent:{s} charon/0.1.0", .{ Theme.FG_SYNTAX_KEY, Theme.RESET ++ Theme.SURFACE ++ Theme.FG_TEXT });
-                        printed_line = 27;
+                        printed_line = " User-Agent: charon/0.1.0".len;
                     } else if (req_line == 3 and ev.req_body_len > 0) {
                         try writer.print(" {s}Content-Length:{s} {d}", .{ Theme.FG_SYNTAX_KEY, Theme.RESET ++ Theme.SURFACE ++ Theme.FG_TEXT, ev.req_body_len });
                         printed_line = 17 + std.fmt.count("{d}", .{ev.req_body_len});
@@ -490,10 +497,12 @@ fn renderCompactProxyWorkspace(
                 try writer.writeAll(Theme.SURFACE_RAISED);
                 try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 1 HISTORY " ++ Theme.RESET ++ Theme.SURFACE_RAISED);
                 var ev_count_buf: [32]u8 = undefined;
-                const count_str = std.fmt.bufPrint(&ev_count_buf, "{s}{d} events {s}", .{ Theme.FG_MUTED, events.len, Theme.RESET ++ Theme.SURFACE_RAISED }) catch "";
+                const count_str = std.fmt.bufPrint(&ev_count_buf, "{d} events ", .{events.len}) catch "";
+                try writer.writeAll(Theme.FG_MUTED);
                 try writer.writeAll(count_str);
+                try writer.writeAll(Theme.RESET ++ Theme.SURFACE_RAISED);
                 const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
-                const printed = 12 + count_str.len;
+                const printed = 11 + count_str.len;
                 if (w > printed + 6) {
                     for (0..(w - printed - 6)) |_| try writer.writeByte(' ');
                 }
@@ -501,9 +510,7 @@ fn renderCompactProxyWorkspace(
             } else if (y == 1) {
                 try writer.writeAll(Theme.SURFACE ++ Theme.FG_MUTED);
                 const hdr = "   #   │ Method  │ Host                           │ Status ";
-                const to_print = @min(hdr.len, w);
-                try writer.writeAll(hdr[0..to_print]);
-                if (w > to_print) for (0..(w - to_print)) |_| try writer.writeByte(' ');
+                try cells.writePadded(writer, hdr, w);
             } else {
                 const hist_idx = (y - 2) + panes[0].scroll_offset;
                 if (hist_idx < events.len) {
@@ -513,12 +520,12 @@ fn renderCompactProxyWorkspace(
                     try writer.writeAll(row_bg);
                     var stat_buf: [8]u8 = undefined;
                     const stat_str = if (ev.status) |s| std.fmt.bufPrint(&stat_buf, "{d}", .{s}) catch "---" else "---";
-                    try writer.print(" {d:<5} │ {s:<7} │ {s:<30} │ {s:<6}", .{
-                        ev.id,
-                        ev.getMethod(),
-                        ev.getHost(),
-                        stat_str,
-                    });
+                    try writer.print(" {d:<5} │ ", .{ev.id});
+                    try cells.writePadded(writer, ev.getMethod(), 7);
+                    try writer.writeAll(" │ ");
+                    try cells.writePadded(writer, ev.getHost(), 30);
+                    try writer.writeAll(" │ ");
+                    try cells.writePadded(writer, stat_str, 6);
                     const printed = 1 + 5 + 3 + 7 + 3 + 30 + 3 + 6;
                     if (w > printed) for (0..(w - printed)) |_| try writer.writeByte(' ');
                 } else {
@@ -539,11 +546,17 @@ fn renderCompactProxyWorkspace(
                 var printed: usize = 0;
                 if (selected_event) |ev| {
                     if (line == 0) {
-                        try writer.print(" {s} {s} HTTP/1.1", .{ ev.getMethod(), ev.getPath() });
-                        printed = 1 + ev.getMethod().len + 1 + ev.getPath().len + 9;
+                        try writer.writeByte(' ');
+                        try cells.writePadded(writer, ev.getMethod(), @min(16, w -| 1));
+                        printed = 1 + @min(16, w -| 1);
+                        if (w > printed) {
+                            try writer.writeByte(' ');
+                            printed += 1;
+                            printed += try cells.writeClipped(writer, ev.getPath(), w - printed);
+                        }
                     } else if (line == 1) {
-                        try writer.print(" Host: {s}", .{ev.getHost()});
-                        printed = 7 + ev.getHost().len;
+                        try writer.writeAll(" Host: ");
+                        printed = 7 + try cells.writeClipped(writer, ev.getHost(), w -| 7);
                     } else if (line == 2) {
                         try writer.writeAll(" User-Agent: charon/0.1.0");
                         printed = 25;
@@ -578,6 +591,26 @@ fn renderCompactProxyWorkspace(
             }
         }
 
+        try writer.writeAll(Theme.RESET ++ "\r\n");
+    }
+}
+fn renderPlaceholderWorkspace(writer: anytype, rect: Rect, tab: Tab) !void {
+    var y: u16 = 0;
+    while (y < rect.height) : (y += 1) {
+        try writer.writeAll(Theme.SURFACE);
+        if (y == rect.height / 2) {
+            var msg_buf: [96]u8 = undefined;
+            const msg = std.fmt.bufPrint(&msg_buf, "{s} is planned for Stage 200+", .{tab.name()}) catch "Planned for Stage 200+";
+            const msg_width = cells.width(msg);
+            const pad = if (rect.width > msg_width) (rect.width - msg_width) / 2 else 0;
+            try cells.spaces(writer, pad);
+            try writer.writeAll(Theme.FG_MUTED);
+            const used = try cells.writeClipped(writer, msg, rect.width -| pad);
+            try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
+            try cells.spaces(writer, rect.width -| pad -| used);
+        } else {
+            try cells.spaces(writer, rect.width);
+        }
         try writer.writeAll(Theme.RESET ++ "\r\n");
     }
 }

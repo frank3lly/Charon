@@ -39,7 +39,7 @@ test "TlsEngine initialization and context creation" {
     defer engine.TlsEngine.freeContext(server_ctx);
 
     // 3. Create Client Context with SNI
-    const client_ctx = try engine.TlsEngine.createClientContext("secure.local");
+    const client_ctx = try engine.TlsEngine.createClientContextWithVerify("secure.local", false);
     defer engine.TlsEngine.freeContext(client_ctx);
 }
 
@@ -75,7 +75,7 @@ test "TlsStream non-blocking handshake, encrypted read and write" {
     const server_ctx = try engine.TlsEngine.createServerContext(cert_pem, key_pem);
     defer engine.TlsEngine.freeContext(server_ctx);
 
-    const client_ctx = try engine.TlsEngine.createClientContext("stream.local");
+    const client_ctx = try engine.TlsEngine.createClientContextWithVerify("stream.local", false);
     defer engine.TlsEngine.freeContext(client_ctx);
 
     // 2. Create non-blocking socketpair

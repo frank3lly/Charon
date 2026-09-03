@@ -58,6 +58,9 @@ test "Test 2: Epoll Accept & Read Flow" {
                 if (conn.state != .idle and conn.buf_len == 6) {
                     try std.testing.expect(conn.client_fd >= 0);
                     try std.testing.expectEqualStrings("PING\r\n", conn.buf[0..6]);
+                    var consumed: [6]u8 = undefined;
+                    _ = try std.posix.read(conn.client_fd, &consumed);
+                    try std.testing.expectEqualStrings("PING\r\n", &consumed);
                     found = true;
                     break;
                 }

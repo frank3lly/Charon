@@ -89,6 +89,6 @@ test "Vim input FSM handles basic navigation and scrolling" {
     try std.testing.expectEqual(vim.Action.scroll_half_up, vim.handleKey(.normal, .{ .key = .char, .ch = 21 }, &accum, 1040)); // Ctrl-U
     try std.testing.expectEqual(vim.Action.scroll_page_down, vim.handleKey(.normal, .{ .key = .char, .ch = 6 }, &accum, 1045)); // Ctrl-F
     try std.testing.expectEqual(vim.Action.scroll_page_up, vim.handleKey(.normal, .{ .key = .char, .ch = 2 }, &accum, 1048)); // Ctrl-B
-    try std.testing.expectEqual(vim.Action.close_context, vim.handleKey(.normal, .{ .key = .char, .ch = 'q' }, &accum, 1050));
+    try std.testing.expectEqual(vim.Action.none, vim.handleKey(.normal, .{ .key = .char, .ch = 'q' }, &accum, 1050));
     try std.testing.expectEqual(vim.Action.quit, vim.handleKey(.normal, .{ .key = .ctrl_c }, &accum, 1060));
 }

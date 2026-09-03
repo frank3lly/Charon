@@ -10,6 +10,7 @@ pub const tab_bar = @import("tab_bar.zig");
 pub const action_bar = @import("action_bar.zig");
 pub const status_bar = @import("status_bar.zig");
 pub const command_dock = @import("command_dock.zig");
+pub const cells = @import("cells.zig");
 pub const theme = @import("theme.zig");
 pub const search = @import("search.zig");
 

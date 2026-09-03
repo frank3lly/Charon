@@ -122,3 +122,26 @@ test "Synthetic 502 Bad Gateway and 504 Gateway Timeout responses" {
     n = try std.posix.read(fds[0], &buf);
     try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 504 Gateway Timeout"));
 }
+test "authority parser validates ports and supports bracketed IPv6" {
+    const ipv6 = try upstream.parseAuthority("[::1]:8443", 443);
+    try std.testing.expectEqualStrings("::1", ipv6.host);
+    try std.testing.expectEqual(@as(u16, 8443), ipv6.port);
+
+    try std.testing.expectError(error.InvalidPort, upstream.parseAuthority("example.com:not-a-port", 443));
+    try std.testing.expectError(error.InvalidPort, upstream.parseAuthority("example.com:", 443));
+    try std.testing.expectError(error.InvalidHost, upstream.parseAuthority("::1", 443));
+}
+
+test "absolute URI preserves query-only targets and custom Host port" {
+    const allocator = std.testing.allocator;
+    var parser = request_parser.RequestParser.init();
+    const raw = "GET http://example.com:8080?debug=1 HTTP/1.1\r\nHost: ignored.test\r\n\r\n";
+    const request = (try parser.parse(raw)).?;
+    const target = try UpstreamTarget.parse(allocator, request.request_line.target, request.getHeader("Host"));
+    defer if (target.path.ptr != request.request_line.target.ptr) allocator.free(target.path);
+
+    try std.testing.expectEqualStrings("/?debug=1", target.path);
+    const rewritten = try serializeUpstreamRequest(allocator, request, target);
+    defer allocator.free(rewritten);
+    try std.testing.expect(std.mem.indexOf(u8, rewritten, "Host: example.com:8080\r\n") != null);
+}

@@ -1,6 +1,7 @@
 const std = @import("std");
 const theme = @import("theme.zig");
 const Theme = theme.Theme;
+const cells = @import("cells.zig");
 
 pub const Tab = enum(u8) {
     dashboard = 1,
@@ -18,6 +19,16 @@ pub const Tab = enum(u8) {
             .settings => "Settings",
         };
     }
+
+    pub fn actionLabel(self: Tab) []const u8 {
+        return switch (self) {
+            .dashboard => "DASHBOARD",
+            .proxy => "PROXY",
+            .repeater => "REPEATER 1",
+            .fuzzer => "FUZZER",
+            .settings => "SETTINGS",
+        };
+    }
 };
 
 /// Renders Row 1: Module Bar (Brand, Consecutive Tabs 1-5, Listener Status)
@@ -25,9 +36,9 @@ pub fn renderModuleBar(writer: anytype, width: u16, active_tab: Tab, port: u16, 
     var printed_cols: usize = 0;
     try writer.writeAll(Theme.SURFACE_RAISED);
 
-    // 1. Brand: CHARON in bold accent (hidden on narrow screens < 80 cols to reserve room for tabs)
-    if (width >= 80) {
-        const brand = " Charon v0.1.0 ";
+    // 1. Brand: CHARON in bold accent (hidden below 100 cols to reserve room for tabs)
+    if (width >= 100) {
+        const brand = " CHARON ";
         try writer.writeAll(Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ brand ++ Theme.RESET ++ Theme.SURFACE_RAISED);
         try writer.writeAll(Theme.FG_BORDER_STRONG ++ "│" ++ Theme.RESET ++ Theme.SURFACE_RAISED);
         printed_cols += brand.len + 1;
@@ -37,7 +48,7 @@ pub fn renderModuleBar(writer: anytype, width: u16, active_tab: Tab, port: u16, 
     inline for (std.meta.tags(Tab)) |tab| {
         const is_active = (tab == active_tab);
         const tab_bg = if (is_active) Theme.SURFACE_ACTIVE else Theme.SURFACE_RAISED;
-        const text_fg = if (is_active) Theme.FG_TEXT_STRONG ++ Theme.BOLD else Theme.FG_TEXT;
+        const text_fg = if (is_active) Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ Theme.UNDERLINE else Theme.FG_TEXT;
         const key_num = @intFromEnum(tab);
 
         try writer.writeAll(tab_bg);
@@ -58,7 +69,7 @@ pub fn renderModuleBar(writer: anytype, width: u16, active_tab: Tab, port: u16, 
     const symbol = if (is_listening) "● " else "○ ";
     const text_state = if (is_listening) "LISTENING " else "STOPPED ";
     const full_listener = std.fmt.bufPrint(&listener_buf, "{s}{s}:{d} ", .{ symbol, text_state, port }) catch "● :8080";
-    const needed_full = full_listener.len + 2;
+    const needed_full = cells.width(full_listener) + 2;
 
     const sym_color = if (is_listening) Theme.FG_SUCCESS else Theme.FG_MUTED;
 
@@ -75,6 +86,12 @@ pub fn renderModuleBar(writer: anytype, width: u16, active_tab: Tab, port: u16, 
         try writer.print(Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ ":{d} " ++ Theme.RESET, .{port});
     } else {
         // Compact listener: symbol + port
+        var compact_buf: [16]u8 = undefined;
+        const compact_listener = std.fmt.bufPrint(&compact_buf, "{s}:{d} ", .{ symbol, port }) catch "● :8080 ";
+        const needed_compact = cells.width(compact_listener) + 2;
+        if (width > printed_cols + needed_compact) {
+            try cells.spaces(writer, width - printed_cols - needed_compact);
+        }
         try writer.writeAll(Theme.FG_BORDER ++ "│ " ++ Theme.RESET ++ Theme.SURFACE_RAISED);
         try writer.writeAll(sym_color);
         try writer.writeAll(symbol);

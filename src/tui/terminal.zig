@@ -24,6 +24,9 @@ pub const Terminal = struct {
     raw_active: bool = false,
     cols: u16 = 80,
     rows: u16 = 24,
+    input_buf: [32]u8 = undefined,
+    input_pos: usize = 0,
+    input_len: usize = 0,
 
     pub fn init() !Terminal {
         const orig = posix.tcgetattr(posix.STDIN_FILENO) catch |err| switch (err) {
@@ -61,9 +64,9 @@ pub const Terminal = struct {
         raw.lflag.IEXTEN = false;
         raw.lflag.ISIG = false;
 
-        // Read timeout: return immediately with 0 bytes if no key pressed within 100ms
+        // Never stall the proxy event loop while waiting for terminal input.
         raw.cc[@intFromEnum(posix.V.MIN)] = 0;
-        raw.cc[@intFromEnum(posix.V.TIME)] = 1; // 1 decisecond = 100ms
+        raw.cc[@intFromEnum(posix.V.TIME)] = 0;
 
         posix.tcsetattr(posix.STDIN_FILENO, .FLUSH, raw) catch |err| switch (err) {
             error.NotATerminal => {},
@@ -92,19 +95,16 @@ pub const Terminal = struct {
         }
     }
 
-    /// Reads a key from stdin (with 100ms timeout)
+    /// Reads one key while preserving any additional bytes returned by read(2).
     pub fn readKey(self: *Terminal) KeyEvent {
-        _ = self;
-        var buf: [8]u8 = undefined;
-        const n = posix.read(posix.STDIN_FILENO, &buf) catch return .{ .key = .none };
-        if (n == 0) return .{ .key = .none };
-
-        if (buf[0] == 3) {
-            return .{ .key = .ctrl_c }; // Ctrl-C
-        } else if (buf[0] == 27) { // ESC sequence
-            if (n == 1) return .{ .key = .escape };
-            if (buf[1] == '[') {
-                switch (buf[2]) {
+        const first = self.readByte() orelse return .{ .key = .none };
+        if (first == 3) {
+            return .{ .key = .ctrl_c };
+        } else if (first == 27) {
+            const second = self.readByte() orelse return .{ .key = .escape };
+            if (second == '[') {
+                const third = self.readByte() orelse return .{ .key = .escape };
+                switch (third) {
                     'A' => return .{ .key = .up },
                     'B' => return .{ .key = .down },
                     'C' => return .{ .key = .right },
@@ -113,12 +113,22 @@ pub const Terminal = struct {
                 }
             }
             return .{ .key = .escape };
-        } else if (buf[0] == '\r' or buf[0] == '\n') {
+        } else if (first == '\r' or first == '\n') {
             return .{ .key = .enter };
-        } else if (buf[0] == 127 or buf[0] == 8) {
+        } else if (first == 127 or first == 8) {
             return .{ .key = .backspace };
-        } else {
-            return .{ .key = .char, .ch = buf[0] };
         }
+        return .{ .key = .char, .ch = first };
+    }
+
+    fn readByte(self: *Terminal) ?u8 {
+        if (self.input_pos >= self.input_len) {
+            self.input_len = posix.read(posix.STDIN_FILENO, &self.input_buf) catch return null;
+            self.input_pos = 0;
+            if (self.input_len == 0) return null;
+        }
+        const byte = self.input_buf[self.input_pos];
+        self.input_pos += 1;
+        return byte;
     }
 };

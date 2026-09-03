@@ -6,71 +6,73 @@ pub const UpstreamTarget = struct {
     path: []const u8, // e.g. "/index.html?v=1" or "/"
 
     pub fn parse(allocator: std.mem.Allocator, target_uri: []const u8, host_header: ?[]const u8) !UpstreamTarget {
-        _ = allocator;
-        // Case 1: Absolute URI (e.g. "http://example.com:8080/path")
+        var default_port: u16 = 80;
+        var remainder = target_uri;
+        var absolute = false;
+
         if (std.mem.startsWith(u8, target_uri, "http://")) {
-            const after_scheme = target_uri["http://".len..];
-            const slash_idx = std.mem.indexOfScalar(u8, after_scheme, '/') orelse after_scheme.len;
-            const host_port_part = after_scheme[0..slash_idx];
-            const path_part = if (slash_idx < after_scheme.len) after_scheme[slash_idx..] else "/";
-
-            var host_slice: []const u8 = host_port_part;
-            var port: u16 = 80;
-
-            if (std.mem.indexOfScalar(u8, host_port_part, ':')) |colon_idx| {
-                host_slice = host_port_part[0..colon_idx];
-                const port_str = host_port_part[colon_idx + 1 ..];
-                port = try std.fmt.parseInt(u16, port_str, 10);
-            }
-
-            return UpstreamTarget{
-                .host = host_slice,
-                .port = port,
-                .path = path_part,
-            };
+            remainder = target_uri["http://".len..];
+            absolute = true;
         } else if (std.mem.startsWith(u8, target_uri, "https://")) {
-            const after_scheme = target_uri["https://".len..];
-            const slash_idx = std.mem.indexOfScalar(u8, after_scheme, '/') orelse after_scheme.len;
-            const host_port_part = after_scheme[0..slash_idx];
-            const path_part = if (slash_idx < after_scheme.len) after_scheme[slash_idx..] else "/";
-
-            var host_slice: []const u8 = host_port_part;
-            var port: u16 = 443;
-
-            if (std.mem.indexOfScalar(u8, host_port_part, ':')) |colon_idx| {
-                host_slice = host_port_part[0..colon_idx];
-                const port_str = host_port_part[colon_idx + 1 ..];
-                port = try std.fmt.parseInt(u16, port_str, 10);
-            }
-
-            return UpstreamTarget{
-                .host = host_slice,
-                .port = port,
-                .path = path_part,
-            };
+            remainder = target_uri["https://".len..];
+            default_port = 443;
+            absolute = true;
         }
 
-        // Case 2: Origin Form (e.g. "/path") + Host header
-        if (host_header) |host_hdr| {
-            var host_slice: []const u8 = host_hdr;
-            var port: u16 = 80;
-
-            if (std.mem.indexOfScalar(u8, host_hdr, ':')) |colon_idx| {
-                host_slice = host_hdr[0..colon_idx];
-                const port_str = host_hdr[colon_idx + 1 ..];
-                port = try std.fmt.parseInt(u16, port_str, 10);
-            }
-
-            return UpstreamTarget{
-                .host = host_slice,
-                .port = port,
-                .path = target_uri,
-            };
+        if (absolute) {
+            const authority_end = std.mem.indexOfAny(u8, remainder, "/?#") orelse remainder.len;
+            const authority = try parseAuthority(remainder[0..authority_end], default_port);
+            const suffix = remainder[authority_end..];
+            const path = if (suffix.len == 0 or suffix[0] == '#')
+                "/"
+            else if (suffix[0] == '/')
+                suffix
+            else
+                try std.mem.concat(allocator, u8, &.{ "/", suffix });
+            return .{ .host = authority.host, .port = authority.port, .path = path };
         }
 
-        return error.MissingHost;
+        const raw_authority = host_header orelse return error.MissingHost;
+        const authority = try parseAuthority(raw_authority, 80);
+        return .{ .host = authority.host, .port = authority.port, .path = target_uri };
     }
 };
+
+pub const Authority = struct {
+    host: []const u8,
+    port: u16,
+};
+
+pub fn parseAuthority(input: []const u8, default_port: u16) !Authority {
+    if (input.len == 0 or std.mem.indexOfScalar(u8, input, '@') != null) return error.InvalidHost;
+
+    var host = input;
+    var port = default_port;
+    if (input[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, input, ']') orelse return error.InvalidHost;
+        if (close == 1) return error.InvalidHost;
+        host = input[1..close];
+        const rest = input[close + 1 ..];
+        if (rest.len > 0) {
+            if (rest[0] != ':' or rest.len == 1) return error.InvalidPort;
+            port = try parsePort(rest[1..]);
+        }
+    } else if (std.mem.lastIndexOfScalar(u8, input, ':')) |colon| {
+        if (std.mem.indexOfScalar(u8, input, ':').? != colon) return error.InvalidHost;
+        if (colon == 0 or colon + 1 == input.len) return error.InvalidPort;
+        host = input[0..colon];
+        port = try parsePort(input[colon + 1 ..]);
+    }
+
+    if (host.len == 0) return error.InvalidHost;
+    return .{ .host = host, .port = port };
+}
+
+fn parsePort(text: []const u8) !u16 {
+    const port = std.fmt.parseInt(u16, text, 10) catch return error.InvalidPort;
+    if (port == 0) return error.InvalidPort;
+    return port;
+}
 
 pub const UpstreamConnectState = enum {
     resolving_dns,
@@ -104,7 +106,7 @@ pub fn resolveHost(allocator: std.mem.Allocator, hostname: []const u8, port: u16
 
 pub fn startConnectUpstream(target_addr: std.net.Address) !i32 {
     const sock = try std.posix.socket(
-        std.posix.AF.INET,
+        target_addr.any.family,
         std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC,
         std.posix.IPPROTO.TCP,
     );

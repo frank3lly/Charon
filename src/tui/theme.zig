@@ -41,9 +41,9 @@ pub const Theme = struct {
 
     pub const RESET = "\x1b[0m";
     pub const BOLD = "\x1b[1m";
+    pub const UNDERLINE = "\x1b[4m";
     pub const DIM = "\x1b[2m";
     pub const INVERT = "\x1b[7m";
-    pub const UNDERLINE = "\x1b[4m";
 
     // Direct true-color ANSI sequences for performance
     pub const BG = "\x1b[48;2;11;13;16m";

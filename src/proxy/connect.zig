@@ -27,14 +27,9 @@ pub const ConnectHandler = struct {
 
     /// Extracts host/port from CONNECT target and sends 200 Connection Established.
     pub fn handleConnectWithTarget(conn: *Connection, target: []const u8) !void {
-        var host = target;
-        var port: u16 = 443;
-        if (std.mem.indexOfScalar(u8, target, ':')) |colon| {
-            host = target[0..colon];
-            port = std.fmt.parseInt(u16, target[colon + 1 ..], 10) catch 443;
-        }
-
-        conn.setTargetHost(host, port);
+        const authority = try upstream.parseAuthority(target, 443);
+        if (authority.host.len > conn.target_host.len) return error.HostTooLong;
+        conn.setTargetHost(authority.host, authority.port);
         try send200ConnectionEstablished(conn);
     }
 
@@ -64,7 +59,14 @@ pub const ConnectHandler = struct {
     /// generating forged certificate, and starting server TLS context.
     pub fn tryInitServerTls(conn: *Connection, allocator: std.mem.Allocator) !bool {
         if (conn.state != .connect_received) return false;
-        if (conn.buf_len == 0) return false;
+        if (conn.buf_len == 0) {
+            const peeked = std.posix.recv(conn.client_fd, &conn.buf, std.posix.MSG.PEEK) catch |err| switch (err) {
+                error.WouldBlock => return false,
+                else => return err,
+            };
+            if (peeked == 0) return error.ConnectionClosed;
+            conn.buf_len = peeked;
+        }
 
         const forge = global_forge orelse return error.ForgeNotInitialized;
 
@@ -88,6 +90,7 @@ pub const ConnectHandler = struct {
         // Create Server TLS Context
         const server_ctx = try tls.TlsEngine.createServerContext(cert_pem, key_pem);
         conn.tls_client_ctx = server_ctx;
+        conn.buf_len = 0; // ClientHello remains queued for SSL_do_handshake.
         conn.state = .tls_handshake_client;
 
         return true;

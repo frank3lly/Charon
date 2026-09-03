@@ -13,5 +13,6 @@ test {
     _ = pipeline;
     _ = connect;
     _ = @import("upstream_test.zig");
+    _ = @import("pipeline_test.zig");
     _ = @import("connect_test.zig");
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const Event = @import("../event/event.zig").Event;
 
 pub const ConnectionState = enum {
     /// Slot is empty and available for allocation.
@@ -55,6 +56,14 @@ pub const Connection = struct {
     /// Per-connection arena for ephemeral allocations (reset between requests).
     arena: std.heap.ArenaAllocator,
 
+    /// Serialized request waiting to be written and the current write cursor.
+    pending_write: []const u8,
+    write_offset: usize,
+
+    /// Event summary retained until the complete response reaches the client.
+    current_event: Event,
+    has_current_event: bool,
+
     /// Timestamp in ns when connection was opened or last I/O occurred.
     last_activity_ns: i128,
 
@@ -67,6 +76,10 @@ pub const Connection = struct {
             .upstream_fd = -1,
             .upstream_addr = null,
             .is_tls = false,
+            .pending_write = &.{},
+            .write_offset = 0,
+            .current_event = Event.init(),
+            .has_current_event = false,
             .tls_client_ctx = null,
             .tls_upstream_ctx = null,
             .target_host = undefined,
@@ -103,6 +116,11 @@ pub const Connection = struct {
         self.is_tls = false;
         self.target_host_len = 0;
         self.target_port = 443;
+
+        self.pending_write = &.{};
+        self.write_offset = 0;
+        self.current_event = Event.init();
+        self.has_current_event = false;
 
         if (self.client_fd >= 0) {
             std.posix.close(self.client_fd);

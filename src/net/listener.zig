@@ -6,7 +6,7 @@ pub const ListenerConfig = struct {
     bind_address: []const u8 = "127.0.0.1",
     port: u16 = 8080,
     backlog: u31 = 512,
-    max_connections: usize = 1024,
+    max_connections: usize = 256,
     epoll_max_events: u32 = 64,
     connection_timeout_ms: u64 = 30000, // 30s timeout for inactive connections
 };
@@ -232,14 +232,16 @@ pub const TcpListener = struct {
         // When a peer sends final bytes and closes, both IN and RDHUP are set.
         if (events & std.os.linux.EPOLL.IN != 0) {
             if (fd == conn.client_fd) {
+                // OpenSSL must consume encrypted bytes itself. For plaintext,
+                // peek so a pipelined ClientHello is not swallowed with CONNECT.
+                if (conn.state != .reading_request or conn.is_tls) return;
                 if (conn.buf_len >= Connection.BUFFER_SIZE) {
-                    const resp_431 = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                    _ = std.posix.write(conn.client_fd, resp_431) catch {};
+                    const response = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    _ = std.posix.write(conn.client_fd, response) catch {};
                     self.closeConnection(conn);
                     return;
                 }
-
-                const read_bytes = std.posix.read(conn.client_fd, conn.buf[conn.buf_len..]) catch |err| switch (err) {
+                const read_bytes = std.posix.recv(conn.client_fd, &conn.buf, std.posix.MSG.PEEK) catch |err| switch (err) {
                     error.WouldBlock => return,
                     else => {
                         self.closeConnection(conn);
@@ -251,7 +253,7 @@ pub const TcpListener = struct {
                     self.closeConnection(conn);
                     return;
                 }
-                conn.buf_len += read_bytes;
+                conn.buf_len = read_bytes;
                 conn.last_activity_ns = std.time.nanoTimestamp();
             } else if (fd == conn.upstream_fd) {
                 if (conn.buf_len < Connection.BUFFER_SIZE) {

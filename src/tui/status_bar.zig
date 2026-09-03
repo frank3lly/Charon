@@ -166,7 +166,7 @@ pub fn renderTelemetryBar(writer: anytype, width: u16, info: TelemetryInfo) !voi
         .request => "Request",
         .response => "Response",
     };
-    const right_str_len = 1 + 5 + pane_name.len + 1 + 1 + 12; // " Pane History │ Ctrl-w h/l "
+    const right_str_len = 1 + 5 + pane_name.len + 1 + 2 + 10; // " Pane History │ Ctrl-w h/l"
 
     if (width > printed_cols + right_str_len) {
         const spacer = width - printed_cols - right_str_len;

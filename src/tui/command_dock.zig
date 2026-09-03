@@ -4,6 +4,7 @@ const Theme = theme.Theme;
 const action_bar = @import("action_bar.zig");
 const ActionItem = action_bar.ActionItem;
 const vim = @import("vim.zig");
+const cells = @import("cells.zig");
 
 pub const CommandDock = struct {
     input_buf: [128]u8 = undefined,
@@ -154,8 +155,9 @@ pub fn renderDockRow(
 
     // Right hint (hidden below 80 cols per compact contract)
     const hint = "/ contextual · : global · Esc cancel";
-    if (width >= 80 and width > printed_cols + hint.len + 2) {
-        const pad = width - printed_cols - hint.len - 1;
+    const hint_width = cells.width(hint);
+    if (width >= 100 and width > printed_cols + hint_width + 2) {
+        const pad = width - printed_cols - hint_width - 1;
         for (0..pad) |_| {
             try writer.writeByte(' ');
         }

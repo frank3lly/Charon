@@ -75,22 +75,22 @@ pub const TlsEngine = struct {
 
     /// Creates a Client context to connect to an upstream host.
     pub fn createClientContext(hostname: []const u8) !*anyopaque {
+        return createClientContextWithVerify(hostname, true);
+    }
+
+    pub fn createClientContextWithVerify(hostname: []const u8, verify_peer: bool) !*anyopaque {
         const method = c.TLS_client_method();
         const ssl_ctx = c.SSL_CTX_new(method) orelse return error.CertificateError;
         errdefer c.SSL_CTX_free(ssl_ctx);
-
-        _ = c.SSL_CTX_set_default_verify_paths(ssl_ctx);
 
         const ssl = c.SSL_new(ssl_ctx) orelse return error.CertificateError;
         errdefer c.SSL_free(ssl);
 
         c.SSL_set_connect_state(ssl);
-        c.SSL_set_verify(ssl, c.SSL_VERIFY_NONE, null);
         _ = c.SSL_set_mode(ssl, c.SSL_MODE_ENABLE_PARTIAL_WRITE | c.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
-        // Set SNI extension hostname (null-terminated)
         var hostname_z_buf: [256]u8 = undefined;
-        if (hostname.len >= hostname_z_buf.len) return error.CertificateError;
+        if (hostname.len == 0 or hostname.len >= hostname_z_buf.len) return error.CertificateError;
         @memcpy(hostname_z_buf[0..hostname.len], hostname);
         hostname_z_buf[hostname.len] = 0;
 
@@ -98,11 +98,21 @@ pub const TlsEngine = struct {
             return error.CertificateError;
         }
 
+        if (verify_peer) {
+            if (c.SSL_CTX_set_default_verify_paths(ssl_ctx) != 1) return error.CertificateError;
+            c.SSL_set_verify(ssl, c.SSL_VERIFY_PEER, null);
+            const param = c.SSL_get0_param(ssl);
+            const verify_ok = if (std.net.Address.parseIp4(hostname, 0) catch null != null)
+                c.X509_VERIFY_PARAM_set1_ip_asc(param, &hostname_z_buf)
+            else
+                c.X509_VERIFY_PARAM_set1_host(param, &hostname_z_buf, 0);
+            if (verify_ok != 1) return error.CertificateError;
+        } else {
+            c.SSL_set_verify(ssl, c.SSL_VERIFY_NONE, null);
+        }
+
         const handle = try std.heap.c_allocator.create(SslHandle);
-        handle.* = .{
-            .ssl = ssl,
-            .ssl_ctx = ssl_ctx,
-        };
+        handle.* = .{ .ssl = ssl, .ssl_ctx = ssl_ctx };
         return @ptrCast(handle);
     }
 
