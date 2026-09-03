@@ -29,6 +29,10 @@ pub const TelemetryInfo = struct {
     // Repeater telemetry (Spec 204 Section 10)
     is_repeater_sending: bool = false,
     repeater_send_state: []const u8 = "",
+
+    // Export telemetry (Spec 206 Section 8)
+    is_exporting: bool = false,
+    export_count: usize = 0,
 };
 
 pub fn formatSize(buf: []u8, bytes: u64) []const u8 {
@@ -49,7 +53,14 @@ pub fn renderTelemetryBar(writer: anytype, width: u16, info: TelemetryInfo) !voi
     try writer.writeAll(Theme.SURFACE_ACTIVE);
 
     // 1. Mode pill
-    if (info.is_repeater_sending) {
+    if (info.is_exporting) {
+        var wait_buf: [48]u8 = undefined;
+        const pill = std.fmt.bufPrint(&wait_buf, " WAIT Exporting {d} exchanges ", .{info.export_count}) catch " WAIT Exporting ";
+        try writer.writeAll(Theme.FG_INFO ++ Theme.BG ++ Theme.BOLD);
+        try writer.writeAll(pill);
+        try writer.writeAll(Theme.RESET ++ Theme.SURFACE_ACTIVE);
+        printed_cols += pill.len;
+    } else if (info.is_repeater_sending) {
         var wait_buf: [32]u8 = undefined;
         const pill = std.fmt.bufPrint(&wait_buf, " WAIT {s} ", .{info.repeater_send_state}) catch " WAIT ";
         try writer.writeAll(Theme.FG_INFO ++ Theme.BG ++ Theme.BOLD);

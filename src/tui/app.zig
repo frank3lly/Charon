@@ -57,6 +57,8 @@ pub const App = struct {
     command_history: @import("command.zig").CommandHistory = @import("command.zig").CommandHistory.init(),
     confirmation_modal: ?@import("command.zig").Confirmation = null,
     repeater_follow_redirects: bool = false,
+    export_manager: @import("../export/mod.zig").ExportManager,
+    export_status_buf: ?[]u8 = null,
 
     pub const ConfirmationType = enum {
         discard_unsent_edits,
@@ -96,6 +98,8 @@ pub const App = struct {
             .repeater_manager = @import("../repeater/mod.zig").RepeaterManager.init(allocator) catch null,
             .repeater_response_scroll_offset = 0,
             .confirmation_prompt = null,
+            .export_manager = @import("../export/mod.zig").ExportManager.init(allocator),
+            .export_status_buf = null,
         };
     }
 
@@ -112,6 +116,11 @@ pub const App = struct {
             mgr.deinit();
             self.repeater_manager = null;
         }
+        if (self.export_status_buf) |buf| {
+            self.allocator.free(buf);
+            self.export_status_buf = null;
+        }
+        self.export_manager.deinit();
     }
 
     pub fn getActiveEditor(self: *App) ?*@import("editor/mod.zig").Editor {
@@ -145,6 +154,12 @@ pub const App = struct {
     pub fn tick(self: *App) void {
         if (self.repeater_manager) |mgr| {
             mgr.tick();
+        }
+        if (self.export_manager.pollOutcome()) |oc| {
+            defer oc.deinit(self.allocator);
+            if (self.export_status_buf) |old| self.allocator.free(old);
+            self.export_status_buf = self.allocator.dupe(u8, oc.message) catch null;
+            self.status_message = self.export_status_buf;
         }
     }
 
@@ -529,7 +544,32 @@ pub const App = struct {
                 return .{ .ok = "Quitting..." };
             },
             .export_write => {
-                return .{ .ok = "Session written to disk" };
+                const target_path: []const u8 = if (request.args.len > 0)
+                    request.args[0]
+                else blk: {
+                    if (self.export_manager.last_successful_path) |p| {
+                        break :blk p;
+                    } else {
+                        return .{ .err = .{ .message = "No export path has been set" } };
+                    }
+                };
+
+                const fmt: @import("../export/mod.zig").ExportFormat = if (std.mem.endsWith(u8, target_path, ".jsonl"))
+                    .jsonl
+                else
+                    .har;
+
+                const store = self.session_store orelse return .{ .err = .{ .message = "Session store not initialized" } };
+                const snap = @import("../export/mod.zig").takeSnapshot(self.allocator, store) catch |err| {
+                    return .{ .err = .{ .message = @errorName(err) } };
+                };
+                self.export_manager.startExport(.{ .format = fmt, .path = target_path }, snap) catch |err| {
+                    if (err == error.ExportAlreadyInProgress) {
+                        return .{ .err = .{ .message = "Export already in progress" } };
+                    }
+                    return .{ .err = .{ .message = @errorName(err) } };
+                };
+                return .{ .ok = "" };
             },
             .config_set => {
                 return .{ .ok = "Config updated" };
@@ -558,10 +598,34 @@ pub const App = struct {
                 return .{ .ok = "Theme selected" };
             },
             .export_har => {
-                return .{ .ok = "HAR export complete" };
+                if (request.args.len == 0) return .{ .err = .{ .message = "Usage: :export har <path>" } };
+                const path = request.args[0];
+                const store = self.session_store orelse return .{ .err = .{ .message = "Session store not initialized" } };
+                const snap = @import("../export/mod.zig").takeSnapshot(self.allocator, store) catch |err| {
+                    return .{ .err = .{ .message = @errorName(err) } };
+                };
+                self.export_manager.startExport(.{ .format = .har, .path = path }, snap) catch |err| {
+                    if (err == error.ExportAlreadyInProgress) {
+                        return .{ .err = .{ .message = "Export already in progress" } };
+                    }
+                    return .{ .err = .{ .message = @errorName(err) } };
+                };
+                return .{ .ok = "" };
             },
             .export_jsonl => {
-                return .{ .ok = "JSONL export complete" };
+                if (request.args.len == 0) return .{ .err = .{ .message = "Usage: :export jsonl <path>" } };
+                const path = request.args[0];
+                const store = self.session_store orelse return .{ .err = .{ .message = "Session store not initialized" } };
+                const snap = @import("../export/mod.zig").takeSnapshot(self.allocator, store) catch |err| {
+                    return .{ .err = .{ .message = @errorName(err) } };
+                };
+                self.export_manager.startExport(.{ .format = .jsonl, .path = path }, snap) catch |err| {
+                    if (err == error.ExportAlreadyInProgress) {
+                        return .{ .err = .{ .message = "Export already in progress" } };
+                    }
+                    return .{ .err = .{ .message = @errorName(err) } };
+                };
+                return .{ .ok = "" };
             },
             .help => {
                 return .{ .ok = "Help displayed" };
@@ -1171,10 +1235,14 @@ pub const App = struct {
         if (tele_extra) |*te| {
             te.is_repeater_sending = rep_sending;
             te.repeater_send_state = rep_state;
+            te.is_exporting = self.export_manager.is_busy;
+            te.export_count = self.export_manager.exchange_count;
         } else {
             tele_extra = .{
                 .is_repeater_sending = rep_sending,
                 .repeater_send_state = rep_state,
+                .is_exporting = self.export_manager.is_busy,
+                .export_count = self.export_manager.exchange_count,
                 .status_message = self.status_message,
             };
         }
