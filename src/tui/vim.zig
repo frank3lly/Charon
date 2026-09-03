@@ -47,18 +47,91 @@ pub const Action = union(enum) {
     open_repeater,
 };
 
+pub const EditAction = @import("editor/editor.zig").EditAction;
+
+pub const InsertKeyResult = union(enum) {
+    action: EditAction,
+    unsupported_chord,
+    none,
+};
+
+pub fn routeInsertKey(key: KeyEvent) InsertKeyResult {
+    if (key.key == .escape) {
+        return .{ .action = .exit_insert };
+    }
+    if (key.key == .enter) {
+        return .{ .action = .insert_newline };
+    }
+    if (key.key == .tab) {
+        return .{ .action = .insert_tab };
+    }
+    if (key.key == .backspace) {
+        return .{ .action = .backspace };
+    }
+    if (key.key == .delete) {
+        return .{ .action = .delete };
+    }
+    if (key.key == .up) {
+        return .{ .action = .move_up };
+    }
+    if (key.key == .down) {
+        return .{ .action = .move_down };
+    }
+    if (key.key == .left) {
+        return .{ .action = .move_left };
+    }
+    if (key.key == .right) {
+        return .{ .action = .move_right };
+    }
+    if (key.key == .home) {
+        return .{ .action = .move_home };
+    }
+    if (key.key == .end) {
+        return .{ .action = .move_end };
+    }
+    if (key.key == .page_up) {
+        return .{ .action = .page_up };
+    }
+    if (key.key == .page_down) {
+        return .{ .action = .page_down };
+    }
+
+    if (key.modifiers.ctrl) {
+        if (key.ch == 'w' or key.ch == 'W') {
+            return .{ .action = .delete_word_before };
+        }
+        if (key.ch == 'u' or key.ch == 'U') {
+            return .{ .action = .delete_to_line_start };
+        }
+        return .unsupported_chord;
+    }
+
+    if (key.modifiers.alt) {
+        return .unsupported_chord;
+    }
+
+    if (key.key == .char) {
+        if (key.ch == '\t') {
+            return .{ .action = .insert_tab };
+        }
+        return .{ .action = .{ .insert_codepoint = key.ch } };
+    }
+
+    return .none;
+}
+
 pub const KeyAccumulator = struct {
     sequence: [4]u8 = .{0} ** 4,
     len: usize = 0,
     last_press_ms: i64 = 0,
     timeout_ms: i64 = 500,
 
-    pub fn push(self: *KeyAccumulator, ch: u8, current_ms: i64) void {
+    pub fn push(self: *KeyAccumulator, ch: u21, current_ms: i64) void {
         if (current_ms - self.last_press_ms > self.timeout_ms) {
             self.len = 0;
         }
-        if (self.len < self.sequence.len) {
-            self.sequence[self.len] = ch;
+        if (self.len < self.sequence.len and ch < 128) {
+            self.sequence[self.len] = @intCast(ch);
             self.len += 1;
         }
         self.last_press_ms = current_ms;

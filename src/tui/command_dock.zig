@@ -30,11 +30,21 @@ pub const CommandDock = struct {
         self.selected_suggestion = 0;
     }
 
-    pub fn appendChar(self: *CommandDock, ch: u8) void {
-        if (self.input_len < self.input_buf.len) {
-            self.input_buf[self.input_len] = ch;
-            self.input_len += 1;
-            self.selected_suggestion = 0;
+    pub fn appendChar(self: *CommandDock, ch: u21) void {
+        if (ch < 128) {
+            if (self.input_len < self.input_buf.len) {
+                self.input_buf[self.input_len] = @intCast(ch);
+                self.input_len += 1;
+                self.selected_suggestion = 0;
+            }
+        } else {
+            var buf: [4]u8 = undefined;
+            const len = std.unicode.utf8Encode(ch, &buf) catch return;
+            if (self.input_len + len <= self.input_buf.len) {
+                @memcpy(self.input_buf[self.input_len .. self.input_len + len], buf[0..len]);
+                self.input_len += len;
+                self.selected_suggestion = 0;
+            }
         }
     }
 

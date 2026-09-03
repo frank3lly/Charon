@@ -45,7 +45,11 @@ pub fn renderTelemetryBar(writer: anytype, width: u16, info: TelemetryInfo) !voi
     try writer.writeAll(Theme.SURFACE_ACTIVE);
 
     // 1. Mode pill
-    if (info.is_intercept_held) {
+    if (info.mode == .insert) {
+        const pill = " INSERT ";
+        try writer.writeAll(Theme.ACCENT_BG ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+        printed_cols += pill.len;
+    } else if (info.is_intercept_held) {
         const pill = " INTERCEPT ";
         try writer.writeAll(Theme.FG_WARNING ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
         printed_cols += pill.len;
@@ -83,7 +87,7 @@ pub fn renderTelemetryBar(writer: anytype, width: u16, info: TelemetryInfo) !voi
             },
             .insert => {
                 const pill = " INSERT ";
-                try writer.writeAll(Theme.FG_SUCCESS ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+                try writer.writeAll(Theme.ACCENT_BG ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
                 printed_cols += pill.len;
             },
             .visual => {

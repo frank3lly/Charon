@@ -13,6 +13,7 @@ pub const command_dock = @import("command_dock.zig");
 pub const cells = @import("cells.zig");
 pub const theme = @import("theme.zig");
 pub const search = @import("search.zig");
+pub const editor = @import("editor/mod.zig");
 
 pub const Key = terminal.Key;
 pub const KeyEvent = terminal.KeyEvent;
@@ -57,6 +58,7 @@ test {
     _ = command_dock;
     _ = theme;
     _ = search;
+    _ = editor;
     _ = @import("tui_test.zig");
     _ = @import("layout_test.zig");
     _ = @import("vim_test.zig");

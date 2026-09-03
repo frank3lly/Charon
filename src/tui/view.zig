@@ -111,6 +111,7 @@ pub fn renderFrame(
         "",
         .passthrough,
         null,
+        null,
     );
 }
 
@@ -135,6 +136,7 @@ pub fn renderFullFrame(
     search_query: []const u8,
     proxy_state: @import("action_bar.zig").ProxyState,
     telemetry_extra: ?TelemetryInfo,
+    active_editor: ?*const @import("editor/mod.zig").Editor,
 ) !void {
     // Move cursor to top-left
     try writer.writeAll(ANSI.CURSOR_HOME);
@@ -174,6 +176,7 @@ pub fn renderFullFrame(
             focus_ring,
             events,
             selected_idx,
+            active_editor,
         );
     } else {
         try renderFullProxyWorkspace(
@@ -183,6 +186,7 @@ pub fn renderFullFrame(
             focus_ring,
             events,
             selected_idx,
+            active_editor,
         );
     }
 
@@ -251,6 +255,96 @@ fn renderBelowMinimumSize(writer: anytype, cols: u16, rows: u16) !void {
     }
 }
 
+fn renderEditorLine(
+    writer: anytype,
+    ed: *const @import("editor/mod.zig").Editor,
+    req_line: usize,
+    max_width: usize,
+) !usize {
+    const doc_line_idx = ed.viewport_first_line + req_line;
+    if (doc_line_idx >= ed.document.lineCount()) return 0;
+
+    const total_lines = ed.document.lineCount();
+    const num_digits = std.fmt.count("{d}", .{total_lines});
+    const num_width = num_digits + 1;
+
+    var printed_line: usize = 0;
+    try writer.writeAll(Theme.FG_MUTED);
+    var num_buf: [16]u8 = undefined;
+    const num_str = std.fmt.bufPrint(&num_buf, "{d}", .{doc_line_idx + 1}) catch "";
+    try cells.writePadded(writer, num_str, num_width);
+    try writer.writeAll(" " ++ Theme.RESET ++ Theme.SURFACE);
+    printed_line += num_width + 1;
+
+    const lr = ed.document.lineRange(doc_line_idx).?;
+    const cursor_offset = ed.cursor();
+    const is_cursor_line = (ed.currentLine() == doc_line_idx);
+
+    var offset = lr.start;
+    var visual_col: usize = 0;
+
+    while (offset < lr.content_end and printed_line < max_width) {
+        const b = ed.document.buffer.byteAt(offset).?;
+        const is_cursor = is_cursor_line and (offset == cursor_offset);
+
+        if (is_cursor) {
+            try writer.writeAll("\x1b[7m" ++ Theme.FG_ACCENT_STRONG);
+        }
+
+        if (b == '\t') {
+            const next_vcol = (visual_col + 4) / 4 * 4;
+            const spaces = next_vcol - visual_col;
+            for (0..spaces) |_| {
+                if (printed_line < max_width) {
+                    try writer.writeByte(' ');
+                    printed_line += 1;
+                }
+            }
+            visual_col = next_vcol;
+            offset += 1;
+        } else if (b == '\r') {
+            if (printed_line + 2 <= max_width) {
+                try writer.writeAll("^M");
+                printed_line += 2;
+            }
+            visual_col += 2;
+            offset += 1;
+        } else if (b < 0x80) {
+            if (b < 32) {
+                if (printed_line + 2 <= max_width) {
+                    try writer.print("^{c}", .{b + '@'});
+                    printed_line += 2;
+                }
+                visual_col += 2;
+            } else {
+                try writer.writeByte(b);
+                printed_line += 1;
+                visual_col += 1;
+            }
+            offset += 1;
+        } else {
+            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 1;
+            var u8_buf: [4]u8 = undefined;
+            ed.document.buffer.copyRange(u8_buf[0..seq_len], offset, offset + seq_len) catch {};
+            try writer.writeAll(u8_buf[0..seq_len]);
+            printed_line += 1;
+            visual_col += 1;
+            offset += seq_len;
+        }
+
+        if (is_cursor) {
+            try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
+        }
+    }
+
+    if (is_cursor_line and cursor_offset >= lr.content_end and printed_line < max_width) {
+        try writer.writeAll("\x1b[7m" ++ Theme.FG_ACCENT_STRONG ++ " " ++ Theme.RESET ++ Theme.SURFACE);
+        printed_line += 1;
+    }
+
+    return printed_line;
+}
+
 /// Renders full 36/64 split Proxy workspace
 fn renderFullProxyWorkspace(
     writer: anytype,
@@ -259,6 +353,7 @@ fn renderFullProxyWorkspace(
     focus_ring: *const FocusRing,
     events: []const Event,
     selected_idx: usize,
+    active_editor: ?*const @import("editor/mod.zig").Editor,
 ) !void {
     var split_cols: [2]Rect = undefined;
     computeLayout(workspace_rect, .{
@@ -382,8 +477,20 @@ fn renderFullProxyWorkspace(
                 const focus_badge = if (panes[1].focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
                 const focus_len: usize = if (panes[1].focused) 6 else 0;
 
-                try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 2 REQUEST " ++ Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_MUTED ++ "Raw " ++ Theme.RESET ++ Theme.SURFACE_RAISED);
-                const printed_req = 15;
+                const edit_state = if (active_editor != null)
+                    (if (active_editor.?.dirty) "Editable · Modified " else "Editable · Raw ")
+                else
+                    "Raw ";
+                try writer.print("{s}{s} 2 REQUEST {s}{s}{s}{s}{s}", .{
+                    Theme.FG_TEXT_STRONG,
+                    Theme.BOLD,
+                    Theme.RESET,
+                    Theme.SURFACE_RAISED,
+                    Theme.FG_MUTED,
+                    edit_state,
+                    Theme.RESET ++ Theme.SURFACE_RAISED,
+                });
+                const printed_req = 11 + edit_state.len;
                 if (w_right > printed_req + focus_len) {
                     const pad = w_right - printed_req - focus_len;
                     for (0..pad) |_| try writer.writeByte(' ');
@@ -394,7 +501,9 @@ fn renderFullProxyWorkspace(
                 const req_line = y - 1;
                 var printed_line: usize = 0;
 
-                if (selected_event) |ev| {
+                if (active_editor) |ed| {
+                    printed_line = try renderEditorLine(writer, ed, req_line, w_right);
+                } else if (selected_event) |ev| {
                     if (req_line == 0) {
                         const m_color = methodColor(ev.getMethod());
                         try writer.print(" {s}{s}{s} {s}", .{
@@ -481,6 +590,7 @@ fn renderCompactProxyWorkspace(
     focus_ring: *const FocusRing,
     events: []const Event,
     selected_idx: usize,
+    active_editor: ?*const @import("editor/mod.zig").Editor,
 ) !void {
     const active_pane = focus_ring.active();
     panes[0].rect = workspace_rect;
@@ -546,16 +656,30 @@ fn renderCompactProxyWorkspace(
             }
         } else if (active_pane == .request) {
             if (y == 0) {
-                try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 2 REQUEST " ++ Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_MUTED ++ "Raw ");
+                const edit_state = if (active_editor != null)
+                    (if (active_editor.?.dirty) "Editable · Modified " else "Editable · Raw ")
+                else
+                    "Raw ";
+                try writer.print("{s}{s} 2 REQUEST {s}{s}{s}{s}{s}", .{
+                    Theme.FG_TEXT_STRONG,
+                    Theme.BOLD,
+                    Theme.RESET,
+                    Theme.SURFACE_RAISED,
+                    Theme.FG_MUTED,
+                    edit_state,
+                    Theme.RESET ++ Theme.SURFACE_RAISED,
+                });
                 const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
-                const printed = 15;
+                const printed = 11 + edit_state.len;
                 if (w > printed + 6) for (0..(w - printed - 6)) |_| try writer.writeByte(' ');
                 try writer.writeAll(focus_badge);
             } else {
                 try writer.writeAll(Theme.SURFACE);
                 const line = y - 1;
                 var printed: usize = 0;
-                if (selected_event) |ev| {
+                if (active_editor) |ed| {
+                    printed = try renderEditorLine(writer, ed, line, w);
+                } else if (selected_event) |ev| {
                     if (line == 0) {
                         try writer.writeByte(' ');
                         try cells.writePadded(writer, ev.getMethod(), @min(16, w -| 1));

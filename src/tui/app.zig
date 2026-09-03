@@ -48,6 +48,7 @@ pub const App = struct {
     session_store: ?*@import("../session/store.zig").SessionStore = null,
     event_ring: ?*@import("../event/ring_buffer.zig").RingBuffer(1024) = null,
     status_message: ?[]const u8 = null,
+    held_editors: std.AutoHashMap(u64, @import("editor/mod.zig").Editor),
 
     pub fn init(allocator: std.mem.Allocator, port: u16) !App {
         return .{
@@ -75,6 +76,7 @@ pub const App = struct {
             .session_store = null,
             .event_ring = null,
             .status_message = null,
+            .held_editors = std.AutoHashMap(u64, @import("editor/mod.zig").Editor).init(allocator),
         };
     }
 
@@ -82,6 +84,22 @@ pub const App = struct {
         self.terminal.disableRawMode();
         self.events.deinit();
         self.search_state.deinit();
+        var it = self.held_editors.valueIterator();
+        while (it.next()) |ed| {
+            ed.deinit();
+        }
+        self.held_editors.deinit();
+    }
+
+    pub fn getActiveEditor(self: *App) ?*@import("editor/mod.zig").Editor {
+        if (self.intercept_controller) |ctrl| {
+            if (ctrl.queue.len > 0) {
+                if (ctrl.queue.peek(ctrl.selected_queue_index)) |held| {
+                    return self.held_editors.getPtr(held.request.exchange_id);
+                }
+            }
+        }
+        return null;
     }
 
     pub fn upsertEvent(self: *App, event: Event) !void {
@@ -117,6 +135,25 @@ pub const App = struct {
             },
             .forward_held => {
                 if (self.intercept_controller) |ctrl| {
+                    if (ctrl.queue.len == 0) {
+                        self.status_message = "No intercepted request";
+                        return;
+                    }
+                    if (ctrl.queue.peekMut(ctrl.selected_queue_index)) |held_ptr| {
+                        const ex_id = held_ptr.request.exchange_id;
+                        if (self.held_editors.getPtr(ex_id)) |ed| {
+                            if (ed.dirty) {
+                                if (ed.document.buffer.toOwnedSlice(held_ptr.request.allocator)) |mod_raw| {
+                                    held_ptr.request.allocator.free(held_ptr.request.raw);
+                                    held_ptr.request.raw = mod_raw;
+                                } else |_| {}
+                            }
+                        }
+                        if (self.held_editors.fetchRemove(ex_id)) |kv| {
+                            var val = kv.value;
+                            val.deinit();
+                        }
+                    }
                     if (!ctrl.forwardHeld(listener, self.session_store, event_ring)) {
                         self.status_message = "No intercepted request";
                     } else {
@@ -126,6 +163,17 @@ pub const App = struct {
             },
             .drop_held => {
                 if (self.intercept_controller) |ctrl| {
+                    if (ctrl.queue.len == 0) {
+                        self.status_message = "No intercepted request";
+                        return;
+                    }
+                    if (ctrl.queue.peek(ctrl.selected_queue_index)) |held_ptr| {
+                        const ex_id = held_ptr.request.exchange_id;
+                        if (self.held_editors.fetchRemove(ex_id)) |kv| {
+                            var val = kv.value;
+                            val.deinit();
+                        }
+                    }
                     if (!ctrl.dropHeld(listener, self.session_store, event_ring)) {
                         self.status_message = "No intercepted request";
                     } else {
@@ -138,6 +186,26 @@ pub const App = struct {
                     if (ctrl.queue.len == 0) {
                         self.status_message = "No intercepted request";
                     } else {
+                        var i: usize = 0;
+                        while (i < ctrl.queue.len) : (i += 1) {
+                            if (ctrl.queue.peekMut(i)) |held_ptr| {
+                                const ex_id = held_ptr.request.exchange_id;
+                                if (self.held_editors.getPtr(ex_id)) |ed| {
+                                    if (ed.dirty) {
+                                        if (ed.document.buffer.toOwnedSlice(held_ptr.request.allocator)) |mod_raw| {
+                                            held_ptr.request.allocator.free(held_ptr.request.raw);
+                                            held_ptr.request.raw = mod_raw;
+                                        } else |_| {}
+                                    }
+                                }
+                            }
+                        }
+                        var it = self.held_editors.valueIterator();
+                        while (it.next()) |ed| {
+                            ed.deinit();
+                        }
+                        self.held_editors.clearRetainingCapacity();
+
                         _ = ctrl.forwardAll(listener, self.session_store, event_ring);
                         self.status_message = null;
                     }
@@ -167,8 +235,41 @@ pub const App = struct {
                 if (self.intercept_controller) |ctrl| {
                     if (ctrl.queue.len == 0) {
                         self.status_message = "No intercepted request";
+                        return;
+                    }
+                    const held_ptr = ctrl.queue.peek(ctrl.selected_queue_index) orelse {
+                        self.status_message = "No intercepted request";
+                        return;
+                    };
+                    const ex_id = held_ptr.request.exchange_id;
+                    if (self.held_editors.getPtr(ex_id)) |_| {
+                        self.focus_ring.set(.request);
+                        self.panes[0].focused = false;
+                        self.panes[1].focused = true;
+                        self.panes[2].focused = false;
+                        self.mode = .insert;
+                        self.status_message = null;
                     } else {
-                        self.status_message = "No editor in 201";
+                        const editor_mod = @import("editor/mod.zig");
+                        editor_mod.checkEligibility(held_ptr.request.raw) catch |err| {
+                            self.status_message = editor_mod.getEligibilityErrorMessage(err);
+                            return;
+                        };
+                        var ed = editor_mod.Editor.init(self.allocator, held_ptr.request.raw, 1024 * 1024) catch |err| {
+                            self.status_message = @errorName(err);
+                            return;
+                        };
+                        self.held_editors.put(ex_id, ed) catch {
+                            ed.deinit();
+                            self.status_message = "Out of memory";
+                            return;
+                        };
+                        self.focus_ring.set(.request);
+                        self.panes[0].focused = false;
+                        self.panes[1].focused = true;
+                        self.panes[2].focused = false;
+                        self.mode = .insert;
+                        self.status_message = null;
                     }
                 }
             },
@@ -272,6 +373,36 @@ pub const App = struct {
     }
 
     pub fn handleKey(self: *App, key: KeyEvent) void {
+        // Insert mode handling
+        if (self.mode == .insert) {
+            const active_ed = self.getActiveEditor();
+            if (active_ed) |ed| {
+                const res = vim.routeInsertKey(key);
+                switch (res) {
+                    .action => |act| {
+                        const vp_h = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+                        const vp_w = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+                        const keep_editing = ed.applyAction(act, vp_h, vp_w) catch false;
+                        if (!keep_editing or act == .exit_insert) {
+                            self.mode = if (self.intercept_controller != null and self.intercept_controller.?.queue.len > 0) .intercept else .normal;
+                        }
+                        self.status_message = null;
+                        return;
+                    },
+                    .unsupported_chord => {
+                        self.status_message = "Unsupported Insert key";
+                        return;
+                    },
+                    .none => return,
+                }
+            } else {
+                if (key.key == .escape) {
+                    self.mode = .normal;
+                    return;
+                }
+            }
+        }
+
         // Escape handling
         if (key.key == .escape) {
             if (self.mode == .search) {
@@ -561,6 +692,7 @@ pub const App = struct {
             self.search_state.querySlice(),
             proxy_state,
             tele_extra,
+            self.getActiveEditor(),
         );
 
         _ = try posix.write(posix.STDOUT_FILENO, fbs.getWritten());

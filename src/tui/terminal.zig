@@ -1,12 +1,24 @@
 const std = @import("std");
 const posix = std.posix;
 
+pub const Modifiers = struct {
+    ctrl: bool = false,
+    alt: bool = false,
+    shift: bool = false,
+};
+
 pub const Key = enum {
     char,
     up,
     down,
     left,
     right,
+    home,
+    end,
+    page_up,
+    page_down,
+    delete,
+    tab,
     enter,
     escape,
     backspace,
@@ -16,7 +28,16 @@ pub const Key = enum {
 
 pub const KeyEvent = struct {
     key: Key,
-    ch: u8 = 0,
+    ch: u21 = 0,
+    modifiers: Modifiers = .{},
+
+    pub fn char(c: u21) KeyEvent {
+        return .{ .key = .char, .ch = c };
+    }
+
+    pub fn ctrl(c: u21) KeyEvent {
+        return .{ .key = .char, .ch = c, .modifiers = .{ .ctrl = true } };
+    }
 };
 
 pub const Terminal = struct {
@@ -99,7 +120,7 @@ pub const Terminal = struct {
     pub fn readKey(self: *Terminal) KeyEvent {
         const first = self.readByte() orelse return .{ .key = .none };
         if (first == 3) {
-            return .{ .key = .ctrl_c };
+            return .{ .key = .ctrl_c, .modifiers = .{ .ctrl = true } };
         } else if (first == 27) {
             const second = self.readByte() orelse return .{ .key = .escape };
             if (second == '[') {
@@ -109,16 +130,70 @@ pub const Terminal = struct {
                     'B' => return .{ .key = .down },
                     'C' => return .{ .key = .right },
                     'D' => return .{ .key = .left },
+                    'H' => return .{ .key = .home },
+                    'F' => return .{ .key = .end },
+                    '1', '7' => {
+                        const fourth = self.readByte() orelse return .{ .key = .escape };
+                        if (fourth == '~') return .{ .key = .home };
+                        return .{ .key = .escape };
+                    },
+                    '3' => {
+                        const fourth = self.readByte() orelse return .{ .key = .escape };
+                        if (fourth == '~') return .{ .key = .delete };
+                        return .{ .key = .escape };
+                    },
+                    '4', '8' => {
+                        const fourth = self.readByte() orelse return .{ .key = .escape };
+                        if (fourth == '~') return .{ .key = .end };
+                        return .{ .key = .escape };
+                    },
+                    '5' => {
+                        const fourth = self.readByte() orelse return .{ .key = .escape };
+                        if (fourth == '~') return .{ .key = .page_up };
+                        return .{ .key = .escape };
+                    },
+                    '6' => {
+                        const fourth = self.readByte() orelse return .{ .key = .escape };
+                        if (fourth == '~') return .{ .key = .page_down };
+                        return .{ .key = .escape };
+                    },
                     else => return .{ .key = .escape },
                 }
+            } else if (second == 'O') {
+                const third = self.readByte() orelse return .{ .key = .escape };
+                switch (third) {
+                    'H' => return .{ .key = .home },
+                    'F' => return .{ .key = .end },
+                    else => return .{ .key = .escape },
+                }
+            } else {
+                return .{ .key = .char, .ch = second, .modifiers = .{ .alt = true } };
             }
-            return .{ .key = .escape };
+        } else if (first == '\t') {
+            return .{ .key = .tab, .ch = '\t' };
         } else if (first == '\r' or first == '\n') {
             return .{ .key = .enter };
         } else if (first == 127 or first == 8) {
             return .{ .key = .backspace };
+        } else if (first == 23) { // Ctrl-W (0x17)
+            return .{ .key = .char, .ch = 'w', .modifiers = .{ .ctrl = true } };
+        } else if (first == 21) { // Ctrl-U (0x15)
+            return .{ .key = .char, .ch = 'u', .modifiers = .{ .ctrl = true } };
+        } else if (first < 32) {
+            return .{ .key = .char, .ch = first + 'a' - 1, .modifiers = .{ .ctrl = true } };
+        } else if (first < 0x80) {
+            return .{ .key = .char, .ch = first };
+        } else {
+            const seq_len = std.unicode.utf8ByteSequenceLength(first) catch return .{ .key = .none };
+            var utf8_buf: [4]u8 = undefined;
+            utf8_buf[0] = first;
+            var i: usize = 1;
+            while (i < seq_len) : (i += 1) {
+                utf8_buf[i] = self.readByte() orelse return .{ .key = .none };
+            }
+            const cp = std.unicode.utf8Decode(utf8_buf[0..seq_len]) catch return .{ .key = .none };
+            return .{ .key = .char, .ch = cp };
         }
-        return .{ .key = .char, .ch = first };
     }
 
     fn readByte(self: *Terminal) ?u8 {
