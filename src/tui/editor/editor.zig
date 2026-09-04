@@ -136,6 +136,11 @@ pub const EditAction = union(enum) {
     exit_insert,
 };
 
+pub const VisualMode = enum {
+    char,
+    line,
+};
+
 pub const Editor = struct {
     allocator: std.mem.Allocator,
     document: Document,
@@ -144,6 +149,8 @@ pub const Editor = struct {
     preferred_column: usize,
     dirty: bool,
     validation_error: ?ValidationMessage,
+    visual_anchor: ?usize = null,
+    visual_mode: ?VisualMode = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -164,11 +171,56 @@ pub const Editor = struct {
             .preferred_column = 0,
             .dirty = false,
             .validation_error = null,
+            .visual_anchor = null,
+            .visual_mode = null,
         };
     }
 
     pub fn deinit(self: *Editor) void {
         self.document.deinit();
+    }
+
+    pub fn startVisual(self: *Editor, mode: VisualMode) void {
+        self.visual_anchor = self.cursor();
+        self.visual_mode = mode;
+    }
+
+    pub fn clearVisual(self: *Editor) void {
+        self.visual_anchor = null;
+        self.visual_mode = null;
+    }
+
+    pub fn isVisualActive(self: *const Editor) bool {
+        return self.visual_anchor != null;
+    }
+
+    pub fn getVisualRange(self: *const Editor) ?struct { start: usize, end: usize } {
+        const anchor = self.visual_anchor orelse return null;
+        const cur = self.cursor();
+        const mode = self.visual_mode orelse .char;
+
+        switch (mode) {
+            .char => {
+                const start = @min(anchor, cur);
+                var end = @max(anchor, cur);
+                if (end < self.document.buffer.len()) {
+                    const b = self.document.buffer.byteAt(end).?;
+                    const char_len = std.unicode.utf8ByteSequenceLength(b) catch 1;
+                    end += char_len;
+                }
+                return .{ .start = start, .end = end };
+            },
+            .line => {
+                const line1 = self.document.lineForOffset(anchor);
+                const line2 = self.document.lineForOffset(cur);
+                const start_line = @min(line1, line2);
+                const end_line = @max(line1, line2);
+
+                const lr_start = self.document.lineRange(start_line) orelse return null;
+                const lr_end = self.document.lineRange(end_line) orelse return null;
+                return .{ .start = lr_start.start, .end = lr_end.next_start };
+            },
+        }
     }
 
     pub fn cursor(self: *const Editor) usize {

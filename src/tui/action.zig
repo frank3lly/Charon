@@ -48,6 +48,7 @@ pub const ActionId = enum {
     fuzzer_open_from_proxy,
     fuzzer_mark_position,
     fuzzer_clear_positions,
+    fuzzer_validate_positions,
     fuzzer_load_wordlist,
     fuzzer_start,
     fuzzer_pause,

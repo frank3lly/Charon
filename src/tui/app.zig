@@ -962,10 +962,57 @@ pub const App = struct {
                 return .{ .ok = "Attack cancelled" };
             },
             .fuzzer_mark_position => {
-                return .{ .ok = "Position marker" };
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                if (ctrl.model.confirmation) |conf| {
+                    return .{ .needs_confirmation = .{
+                        .prompt = conf.prompt,
+                        .action = .fuzzer_mark_position,
+                    } };
+                }
+                ctrl.wrapVisualSelection() catch |err| {
+                    if (ctrl.model.confirmation) |conf| {
+                        return .{ .needs_confirmation = .{
+                            .prompt = conf.prompt,
+                            .action = .fuzzer_mark_position,
+                        } };
+                    }
+                    if (err == error.InvalidState and !ctrl.model.editor.isVisualActive()) {
+                        return .{ .err = .{ .message = "No visual selection" } };
+                    }
+                    const msg = if (ctrl.model.diagnostic) |d| d else @errorName(err);
+                    return .{ .err = .{ .message = msg } };
+                };
+                self.mode = .normal;
+                return .{ .ok = "Position marked" };
             },
             .fuzzer_clear_positions => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                if (ctrl.model.confirmation) |conf| {
+                    return .{ .needs_confirmation = .{
+                        .prompt = conf.prompt,
+                        .action = .fuzzer_clear_positions,
+                    } };
+                }
+                ctrl.clearPositions() catch |err| {
+                    if (ctrl.model.confirmation) |conf| {
+                        return .{ .needs_confirmation = .{
+                            .prompt = conf.prompt,
+                            .action = .fuzzer_clear_positions,
+                        } };
+                    }
+                    const msg = if (ctrl.model.diagnostic) |d| d else @errorName(err);
+                    return .{ .err = .{ .message = msg } };
+                };
                 return .{ .ok = "Positions cleared" };
+            },
+            .fuzzer_validate_positions => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                const count = ctrl.validatePositions() catch |err| {
+                    const msg = if (ctrl.model.diagnostic) |d| d else @errorName(err);
+                    return .{ .err = .{ .message = msg } };
+                };
+                const msg = std.fmt.bufPrint(&self.diag_msg_buf, "{d} payload positions", .{count}) catch "Validated positions";
+                return .{ .ok = msg };
             },
             .fuzzer_load_wordlist => {
                 if (request.args.len >= 1) {
@@ -1154,7 +1201,7 @@ pub const App = struct {
                             self.status_message = "Cloned to Fuzzer";
                         }
                     },
-                    .fuzzer_mark_position => {
+                    .fuzzer_mark_position, .fuzzer_clear_positions => {
                         if (self.fuzzer_controller) |ctrl| {
                             ctrl.handleConfirmation(true, self.session_store) catch {};
                         }
@@ -1162,7 +1209,7 @@ pub const App = struct {
                     else => {},
                 }
             } else {
-                if (conf.action == .fuzzer_open_from_proxy or conf.action == .fuzzer_mark_position) {
+                if (conf.action == .fuzzer_open_from_proxy or conf.action == .fuzzer_mark_position or conf.action == .fuzzer_clear_positions) {
                     if (self.fuzzer_controller) |ctrl| {
                         ctrl.handleConfirmation(false, self.session_store) catch {};
                     }
@@ -1221,6 +1268,9 @@ pub const App = struct {
                         const vp_h = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
                         const vp_w = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
                         const keep_editing = ed.applyAction(act, vp_h, vp_w) catch false;
+                        if (self.active_tab == .fuzzer and self.fuzzer_controller != null) {
+                            self.fuzzer_controller.?.model.template_dirty = true;
+                        }
                         if (!keep_editing or act == .exit_insert) {
                             self.mode = if (self.intercept_controller != null and self.intercept_controller.?.queue.len > 0) .intercept else .normal;
                         }
@@ -1233,6 +1283,81 @@ pub const App = struct {
                     },
                     .none => return,
                 }
+            } else {
+                if (key.key == .escape) {
+                    self.mode = .normal;
+                    return;
+                }
+            }
+        }
+
+        // Visual mode handling (Spec 302 Section 6)
+        if (self.mode == .visual) {
+            const active_ed = self.getActiveEditor();
+            if (active_ed) |ed| {
+                if (key.key == .escape) {
+                    ed.clearVisual();
+                    self.mode = .normal;
+                    self.status_message = null;
+                    return;
+                }
+                if (key.key == .char and (key.ch == 0x00A7 or key.ch == '§')) {
+                    if (self.active_tab == .fuzzer and self.fuzzer_controller != null) {
+                        const ctrl = self.fuzzer_controller.?;
+                        ctrl.wrapVisualSelection() catch |err| {
+                            const msg = if (ctrl.model.diagnostic) |d| d else @errorName(err);
+                            self.status_message = msg;
+                            return;
+                        };
+                        self.mode = .normal;
+                        self.status_message = "Position marked";
+                        return;
+                    }
+                }
+                if (key.key == .char and (key.ch == 'v' or key.ch == 'V')) {
+                    ed.clearVisual();
+                    self.mode = .normal;
+                    return;
+                }
+                if (key.key == .char and key.ch == ':') {
+                    self.mode = .command;
+                    self.dock.clear();
+                    self.dock.appendChar(':');
+                    return;
+                }
+                if (key.key == .char and key.ch == '/') {
+                    self.mode = .action;
+                    self.dock.clear();
+                    self.dock.appendChar('/');
+                    return;
+                }
+                const vp_h = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+                const vp_w = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+                const edit_act: ?@import("editor/editor.zig").EditAction = switch (key.key) {
+                    .up => .move_up,
+                    .down => .move_down,
+                    .left => .move_left,
+                    .right => .move_right,
+                    .home => .move_home,
+                    .end => .move_end,
+                    .page_up => .page_up,
+                    .page_down => .page_down,
+                    .char => switch (key.ch) {
+                        'h' => .move_left,
+                        'j' => .move_down,
+                        'k' => .move_up,
+                        'l' => .move_right,
+                        '0' => .move_home,
+                        '$' => .move_end,
+                        else => null,
+                    },
+                    else => null,
+                };
+                if (edit_act) |ea| {
+                    _ = ed.applyAction(ea, vp_h, vp_w) catch false;
+                    return;
+                }
+                return;
             } else {
                 if (key.key == .escape) {
                     self.mode = .normal;
@@ -1438,6 +1563,41 @@ pub const App = struct {
                         };
                         self.status_message = conf.prompt;
                     }
+                    return;
+                }
+            }
+        }
+
+        // Normal mode in Fuzzer: visual mode trigger and '§' typing
+        if (self.mode == .normal and self.active_tab == .fuzzer and self.fuzzer_controller != null) {
+            const ctrl = self.fuzzer_controller.?;
+            if (ctrl.model.active_pane == .template) {
+                if (key.key == .char and (key.ch == 0x00A7 or key.ch == '§')) {
+                    if (!(ctrl.beforeConfigOrTemplateEdit() catch false)) {
+                        if (ctrl.model.confirmation) |conf| {
+                            self.confirmation_modal = .{
+                                .prompt = conf.prompt,
+                                .action = .fuzzer_mark_position,
+                            };
+                            self.status_message = conf.prompt;
+                        }
+                        return;
+                    }
+                    self.mode = .insert;
+                    const vp_h = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+                    const vp_w = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+                    _ = ctrl.model.editor.applyAction(.{ .insert_codepoint = 0x00A7 }, vp_h, vp_w) catch false;
+                    ctrl.model.template_dirty = true;
+                    return;
+                }
+                if (key.key == .char and key.ch == 'v') {
+                    ctrl.model.editor.startVisual(.char);
+                    self.mode = .visual;
+                    return;
+                }
+                if (key.key == .char and key.ch == 'V') {
+                    ctrl.model.editor.startVisual(.line);
+                    self.mode = .visual;
                     return;
                 }
             }

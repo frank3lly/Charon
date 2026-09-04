@@ -32,4 +32,5 @@ test "all tests" {
     _ = @import("config/tests.zig");
     _ = fuzzer;
     _ = @import("fuzzer/workspace_test.zig");
+    _ = @import("fuzzer/position_test.zig");
 }

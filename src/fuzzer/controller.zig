@@ -12,6 +12,9 @@ pub const Confirmation = model_mod.Confirmation;
 const Editor = @import("../tui/editor/mod.zig").Editor;
 const checkEligibility = @import("../tui/editor/mod.zig").checkEligibility;
 const SessionStore = @import("../session/store.zig").SessionStore;
+pub const template_mod = @import("template.zig");
+pub const position_mod = @import("position.zig");
+pub const substitute_mod = @import("substitute.zig");
 
 pub const ConfigField = enum(u3) {
     attack_type = 0,
@@ -270,8 +273,135 @@ pub const FuzzerController = struct {
         self.model.config_dirty = true;
     }
 
+    pub fn recompileTemplate(self: *FuzzerController, require_positions: bool) FuzzerWorkspaceError!void {
+        const raw_bytes = try self.model.editor.document.buffer.toOwnedSlice(self.model.allocator);
+        defer self.model.allocator.free(raw_bytes);
+
+        var diag: ?template_mod.TemplateDiagnostic = null;
+        const compiled = template_mod.compile(self.model.allocator, raw_bytes, self.model.editor.document.revision, require_positions, &diag) catch |err| {
+            if (self.model.compiled) |*c| {
+                c.deinit();
+                self.model.compiled = null;
+            }
+            if (self.model.diagnostic) |d| self.model.allocator.free(d);
+            self.model.diagnostic = if (diag) |d| self.model.allocator.dupe(u8, d.message) catch null else null;
+            return err;
+        };
+
+        if (self.model.compiled) |*c| c.deinit();
+        self.model.compiled = compiled;
+        if (self.model.diagnostic) |d| {
+            self.model.allocator.free(d);
+            self.model.diagnostic = null;
+        }
+    }
+
+    pub fn wrapSelectionWithMarkers(self: *FuzzerController, start_offset: usize, end_offset: usize) FuzzerWorkspaceError!void {
+        if (self.model.state.isActive()) return error.AttackActive;
+        if (self.model.state.isTerminal()) {
+            if (!try self.beforeConfigOrTemplateEdit()) return;
+        }
+
+        // 1. Half-open range [start, end)
+        if (start_offset >= end_offset) return error.InvalidState;
+
+        const raw_bytes = try self.model.editor.document.buffer.toOwnedSlice(self.model.allocator);
+        defer self.model.allocator.free(raw_bytes);
+
+        if (start_offset >= raw_bytes.len or end_offset > raw_bytes.len) return error.OutOfBounds;
+        const sel = raw_bytes[start_offset..end_offset];
+
+        // 2. Reject empty range or one containing only line endings
+        if (sel.len == 0 or std.mem.trim(u8, sel, "\r\n").len == 0) {
+            return error.InvalidState;
+        }
+
+        // 3. Reject selection containing marker bytes or in forbidden zones
+        if (std.mem.indexOf(u8, sel, "\xC2\xA7") != null) {
+            return error.MarkerForbiddenHere;
+        }
+        var o = start_offset;
+        while (o < end_offset) : (o += 1) {
+            if (!template_mod.isMarkerAllowedAt(raw_bytes, o)) {
+                return error.MarkerForbiddenHere;
+            }
+        }
+
+        // 4. Reserve editor gap and line-index capacity for four inserted UTF-8 bytes
+        if (raw_bytes.len + 4 > 1024 * 1024) return error.GeneratedRequestTooLarge;
+        try self.model.editor.document.ensureCapacity(4);
+
+        // 5. Insert closing marker first, opening marker second
+        try self.model.editor.document.buffer.setCursor(end_offset);
+        try self.model.editor.document.buffer.insert("\xC2\xA7");
+
+        try self.model.editor.document.buffer.setCursor(start_offset);
+        try self.model.editor.document.buffer.insert("\xC2\xA7");
+
+        // 6. Increment revision once, set dirty, clear visual mode, move cursor after closing marker
+        self.model.editor.document.revision += 1;
+        try self.model.editor.document.rebuildLineIndex();
+        self.model.template_dirty = true;
+        self.model.editor.clearVisual();
+        try self.model.editor.document.buffer.setCursor(end_offset + 4);
+
+        _ = self.recompileTemplate(false) catch {};
+    }
+
+    pub fn wrapVisualSelection(self: *FuzzerController) FuzzerWorkspaceError!void {
+        const range = self.model.editor.getVisualRange() orelse return error.InvalidState;
+        return self.wrapSelectionWithMarkers(range.start, range.end);
+    }
+
+    pub fn clearPositions(self: *FuzzerController) FuzzerWorkspaceError!void {
+        if (self.model.state.isActive()) return error.AttackActive;
+        if (self.model.state.isTerminal()) {
+            if (!try self.beforeConfigOrTemplateEdit()) return;
+        }
+
+        const raw_bytes = try self.model.editor.document.buffer.toOwnedSlice(self.model.allocator);
+        defer self.model.allocator.free(raw_bytes);
+
+        var diag: ?template_mod.TemplateDiagnostic = null;
+        var compiled = try template_mod.compile(self.model.allocator, raw_bytes, self.model.editor.document.revision, false, &diag);
+        defer compiled.deinit();
+
+        const new_editor = try Editor.init(self.model.allocator, compiled.base_request, 1024 * 1024);
+        self.model.editor.deinit();
+        self.model.editor = new_editor;
+        self.model.template_dirty = true;
+        if (self.model.compiled) |*c| {
+            c.deinit();
+            self.model.compiled = null;
+        }
+        _ = self.recompileTemplate(false) catch {};
+    }
+
+    pub fn validatePositions(self: *FuzzerController) FuzzerWorkspaceError!usize {
+        const raw_bytes = try self.model.editor.document.buffer.toOwnedSlice(self.model.allocator);
+        defer self.model.allocator.free(raw_bytes);
+
+        var diag: ?template_mod.TemplateDiagnostic = null;
+        const compiled = template_mod.compile(self.model.allocator, raw_bytes, self.model.editor.document.revision, false, &diag) catch |err| {
+            if (diag) |d| {
+                if (self.model.diagnostic) |old_d| self.model.allocator.free(old_d);
+                self.model.diagnostic = self.model.allocator.dupe(u8, d.message) catch null;
+            }
+            return err;
+        };
+
+        if (self.model.compiled) |*c| c.deinit();
+        self.model.compiled = compiled;
+        if (self.model.diagnostic) |d| {
+            self.model.allocator.free(d);
+            self.model.diagnostic = null;
+        }
+        return compiled.positions.len;
+    }
+
     pub fn startAttack(self: *FuzzerController) FuzzerWorkspaceError!void {
         if (self.model.state.isActive()) return error.InvalidState;
+        try self.recompileTemplate(true);
         if (self.next_attack_id == std.math.maxInt(AttackId)) {
             return error.AttackIdExhausted;
         }

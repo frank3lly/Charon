@@ -82,20 +82,12 @@ pub const PayloadKind = enum {
     }
 };
 
-pub const TemplateError = error{
-    InvalidUtf8,
-    InvalidHttp,
-    UnclosedMarker,
-    MarkerForbiddenHere,
-    TooManyPositions,
-    NoPositions,
-    StaleRevision,
-    InvalidReplacementOrder,
-    InvalidPositionIndex,
-    PayloadContainsNul,
-    GeneratedRequestTooLarge,
-    SizeOverflow,
-};
+pub const position = @import("position.zig");
+pub const template = @import("template.zig");
+pub const Position = position.Position;
+pub const CompiledTemplate = template.CompiledTemplate;
+pub const TemplateError = template.TemplateError;
+pub const TemplateDiagnostic = template.TemplateDiagnostic;
 
 pub const PayloadError = error{
     EmptySource,
@@ -151,25 +143,6 @@ pub const FuzzerWorkspaceError = error{
     OutOfBounds,
 } || TemplateError || PayloadError || AttackError || ResultError ||
     std.mem.Allocator.Error;
-
-pub const Position = struct {
-    index: u8,
-    start: u32,
-    end: u32,
-    original: []const u8,
-};
-
-pub const CompiledTemplate = struct {
-    allocator: std.mem.Allocator,
-    marked_revision: u64 = 0,
-    base_request: []u8,
-    positions: []Position,
-
-    pub fn deinit(self: *CompiledTemplate) void {
-        self.allocator.free(self.base_request);
-        self.allocator.free(self.positions);
-    }
-};
 
 pub const WordlistConfig = struct {
     path: ?[]u8 = null,
@@ -345,35 +318,13 @@ pub const FuzzerModel = struct {
         }
     }
 
-    pub fn positionCount(self: *const FuzzerModel) usize {
-        if (self.compiled) |*c| {
-            return c.positions.len;
-        }
-        // Count U+00A7 (§: 0xC2 0xA7) marker pairs in editor buffer
-        var count: usize = 0;
-        var in_pos = false;
-        const buf = &self.editor.document.buffer;
-        var i: usize = 0;
-        const total = buf.len();
-        while (i < total) {
-            if (i + 1 < total and buf.byteAt(i) == 0xC2 and buf.byteAt(i + 1) == 0xA7) {
-                // Check if escaped §§ (0xC2 0xA7 0xC2 0xA7)
-                if (i + 3 < total and buf.byteAt(i + 2) == 0xC2 and buf.byteAt(i + 3) == 0xA7) {
-                    i += 4;
-                    continue;
-                }
-                if (!in_pos) {
-                    in_pos = true;
-                } else {
-                    in_pos = false;
-                    count += 1;
-                }
-                i += 2;
-            } else {
-                i += 1;
+    pub fn positionCount(self: *const FuzzerModel) ?usize {
+        if (self.compiled) |c| {
+            if (c.marked_revision == self.editor.document.revision) {
+                return c.positions.len;
             }
         }
-        return count;
+        return null;
     }
 
     pub fn setCompactPaneIndex(self: *FuzzerModel, idx: u2) FuzzerWorkspaceError!void {

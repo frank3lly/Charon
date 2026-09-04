@@ -246,6 +246,9 @@ pub fn renderFullFrame(
         tele_info.fuzzer_active_workers = ctrl.model.concurrency;
         tele_info.fuzzer_rate = 0;
         tele_info.fuzzer_pane_name = ctrl.model.active_pane.name();
+        if (ctrl.model.diagnostic) |d| {
+            tele_info.status_message = d;
+        }
     } else if (events.len > 0 and selected_idx < events.len) {
         const ev = &events[selected_idx];
         tele_info.status_code = ev.status;

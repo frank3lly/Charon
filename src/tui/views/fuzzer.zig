@@ -70,21 +70,136 @@ pub fn renderEditorLineForFuzzer(
     const lr = ed.document.lineRange(doc_line_idx).?;
     const cursor_offset = ed.cursor();
     const is_cursor_line = (ed.currentLine() == doc_line_idx);
+    const visual_range = ed.getVisualRange();
+    const buf_len = ed.document.buffer.len();
+
+    // Determine position state at line start by scanning from 0
+    var in_pos = false;
+    var scan_idx: usize = 0;
+    while (scan_idx < lr.start) {
+        if (scan_idx + 4 <= buf_len and
+            ed.document.buffer.byteAt(scan_idx) == 0xC2 and ed.document.buffer.byteAt(scan_idx + 1) == 0xA7 and
+            ed.document.buffer.byteAt(scan_idx + 2) == 0xC2 and ed.document.buffer.byteAt(scan_idx + 3) == 0xA7)
+        {
+            scan_idx += 4;
+        } else if (scan_idx + 2 <= buf_len and
+            ed.document.buffer.byteAt(scan_idx) == 0xC2 and ed.document.buffer.byteAt(scan_idx + 1) == 0xA7)
+        {
+            in_pos = !in_pos;
+            scan_idx += 2;
+        } else {
+            scan_idx += 1;
+        }
+    }
 
     var offset = lr.start;
     while (offset < lr.content_end and printed_line < max_width) {
-        const b = ed.document.buffer.byteAt(offset).?;
-        const is_cursor = is_cursor_line and (offset == cursor_offset);
+        // Check for literal §§ vs single § marker
+        const is_marker_pair = (offset + 4 <= buf_len and
+            ed.document.buffer.byteAt(offset) == 0xC2 and ed.document.buffer.byteAt(offset + 1) == 0xA7 and
+            ed.document.buffer.byteAt(offset + 2) == 0xC2 and ed.document.buffer.byteAt(offset + 3) == 0xA7);
 
+        if (is_marker_pair) {
+            // Literal §§: two characters, not a marker boundary.
+            const is_cursor1 = is_cursor_line and (offset == cursor_offset);
+            const is_visual1 = if (visual_range) |vr| (offset >= vr.start and offset < vr.end) else false;
+
+            if (is_cursor1) {
+                try writer.writeAll(Theme.INVERT ++ Theme.FG_ACCENT_STRONG);
+            } else if (is_visual1) {
+                try writer.writeAll(Theme.SELECTION_BG ++ Theme.FG_TEXT_STRONG);
+            } else if (in_pos) {
+                try writer.writeAll(Theme.SELECTION_BG ++ Theme.FG_TEXT);
+            } else {
+                try writer.writeAll(Theme.SURFACE ++ Theme.FG_TEXT);
+            }
+            try writer.writeAll("\xC2\xA7");
+            try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
+            printed_line += 1;
+            offset += 2;
+
+            if (printed_line < max_width) {
+                const is_cursor2 = is_cursor_line and (offset == cursor_offset);
+                const is_visual2 = if (visual_range) |vr| (offset >= vr.start and offset < vr.end) else false;
+
+                if (is_cursor2) {
+                    try writer.writeAll(Theme.INVERT ++ Theme.FG_ACCENT_STRONG);
+                } else if (is_visual2) {
+                    try writer.writeAll(Theme.SELECTION_BG ++ Theme.FG_TEXT_STRONG);
+                } else if (in_pos) {
+                    try writer.writeAll(Theme.SELECTION_BG ++ Theme.FG_TEXT);
+                } else {
+                    try writer.writeAll(Theme.SURFACE ++ Theme.FG_TEXT);
+                }
+                try writer.writeAll("\xC2\xA7");
+                try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
+                printed_line += 1;
+                offset += 2;
+            } else {
+                offset += 2;
+            }
+            continue;
+        }
+
+        const is_single_marker = (offset + 2 <= buf_len and
+            ed.document.buffer.byteAt(offset) == 0xC2 and ed.document.buffer.byteAt(offset + 1) == 0xA7);
+
+        const is_cursor = is_cursor_line and (offset == cursor_offset);
+        const is_visual = if (visual_range) |vr| (offset >= vr.start and offset < vr.end) else false;
+
+        if (is_single_marker) {
+            // Marker: accent_strong + underline
+            if (is_cursor) {
+                try writer.writeAll(Theme.INVERT ++ Theme.FG_ACCENT_STRONG);
+            } else if (is_visual) {
+                try writer.writeAll(Theme.SELECTION_BG ++ Theme.FG_TEXT_STRONG);
+            } else {
+                try writer.writeAll(Theme.SURFACE ++ Theme.FG_ACCENT_STRONG ++ Theme.UNDERLINE);
+            }
+            try writer.writeAll("\xC2\xA7");
+            try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
+            printed_line += 1;
+            offset += 2;
+            in_pos = !in_pos;
+            continue;
+        }
+
+        const b = ed.document.buffer.byteAt(offset).?;
         if (is_cursor) {
+            try writer.writeAll(Theme.INVERT ++ Theme.FG_ACCENT_STRONG);
+        } else if (is_visual) {
             try writer.writeAll(Theme.SELECTION_BG ++ Theme.FG_TEXT_STRONG);
+        } else if (in_pos) {
+            try writer.writeAll(Theme.SELECTION_BG ++ Theme.FG_TEXT);
         } else {
             try writer.writeAll(Theme.SURFACE ++ Theme.FG_TEXT);
         }
 
-        try writer.writeByte(b);
+        if (b < 0x80) {
+            if (b == '\t') {
+                try writer.writeByte(' ');
+            } else if (b == '\r') {
+                try writer.writeByte(' ');
+            } else {
+                try writer.writeByte(b);
+            }
+            printed_line += 1;
+            offset += 1;
+        } else {
+            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 1;
+            var u8_buf: [4]u8 = undefined;
+            ed.document.buffer.copyRange(u8_buf[0..seq_len], offset, offset + seq_len) catch {};
+            try writer.writeAll(u8_buf[0..seq_len]);
+            printed_line += 1;
+            offset += seq_len;
+        }
+
+        try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
+    }
+
+    if (is_cursor_line and cursor_offset >= lr.content_end and printed_line < max_width) {
+        try writer.writeAll(Theme.INVERT ++ Theme.FG_ACCENT_STRONG ++ " " ++ Theme.RESET ++ Theme.SURFACE);
         printed_line += 1;
-        offset += 1;
     }
 
     try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
@@ -149,7 +264,10 @@ fn renderFullLayout(writer: anytype, rect: Rect, ctrl: *const FuzzerController) 
 
             var title_buf: [64]u8 = undefined;
             const n_pos = model.positionCount();
-            const title = std.fmt.bufPrint(&title_buf, " 1 Request Template · {d} positions", .{n_pos}) catch " 1 Request Template";
+            const title = if (n_pos) |n|
+                std.fmt.bufPrint(&title_buf, " 1 Request Template · {d} positions", .{n}) catch " 1 Request Template"
+            else
+                " 1 Request Template · ? positions";
             const focus_badge = if (template_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
             const focus_len: usize = if (template_focused) 6 else 0;
 
@@ -261,7 +379,10 @@ fn renderCompactLayout(writer: anytype, rect: Rect, ctrl: *const FuzzerControlle
             try writer.writeAll(Theme.SURFACE_RAISED);
             var title_buf: [64]u8 = undefined;
             const title = switch (pane_idx) {
-                0 => std.fmt.bufPrint(&title_buf, " 1 Request Template · {d} positions", .{model.positionCount()}) catch " 1 Request Template",
+                0 => if (model.positionCount()) |n|
+                    std.fmt.bufPrint(&title_buf, " 1 Request Template · {d} positions", .{n}) catch " 1 Request Template"
+                else
+                    " 1 Request Template · ? positions",
                 1 => std.fmt.bufPrint(&title_buf, " 2 Payload Configuration · {s}", .{model.attack_type.label()}) catch " 2 Payload Configuration",
                 2 => std.fmt.bufPrint(&title_buf, " 3 Results · {d}/{d}", .{ model.results.committed_snapshot, model.results.committed_snapshot }) catch " 3 Results · 0/0",
                 else => unreachable,

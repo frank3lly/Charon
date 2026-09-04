@@ -336,6 +336,16 @@ pub const REGISTRY = [_]RegistryEntry{
         .shortcut = null,
     },
     .{
+        .id = .fuzzer_validate_positions,
+        .sigil = '/',
+        .name = "positions validate",
+        .usage = "/positions validate",
+        .summary = "validate payload positions",
+        .arity = .{ .exact = 0 },
+        .is_available = availFuzzerIdle,
+        .shortcut = null,
+    },
+    .{
         .id = .fuzzer_load_wordlist,
         .sigil = '/',
         .name = "payloads",

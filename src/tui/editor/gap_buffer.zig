@@ -75,34 +75,36 @@ pub const GapBuffer = struct {
         }
     }
 
-    pub fn insert(self: *GapBuffer, bytes: []const u8) !void {
-        if (bytes.len == 0) return;
+    pub fn ensureGapCapacity(self: *GapBuffer, needed: usize) !void {
+        const gap_size = self.gap_end - self.gap_start;
+        if (gap_size >= needed) return;
 
         const current_len = self.len();
-        if (current_len + bytes.len > self.max_len) {
+        if (current_len + needed > self.max_len) {
             return error.DocumentTooLarge;
         }
 
-        const gap_size = self.gap_end - self.gap_start;
-        if (gap_size < bytes.len) {
-            const target = @max(self.storage.len * 2, current_len + bytes.len + 4096);
-            const new_cap = @min(self.max_len, target);
-            const new_storage = try self.allocator.alloc(u8, new_cap);
+        const target = @max(self.storage.len * 2, current_len + needed + 4096);
+        const new_cap = @min(self.max_len, target);
+        const new_storage = try self.allocator.alloc(u8, new_cap);
 
-            const suffix_len = self.storage.len - self.gap_end;
-            if (self.gap_start > 0) {
-                @memcpy(new_storage[0..self.gap_start], self.storage[0..self.gap_start]);
-            }
-            if (suffix_len > 0) {
-                @memcpy(new_storage[new_cap - suffix_len .. new_cap], self.storage[self.gap_end..self.storage.len]);
-            }
-
-            @memset(self.storage, 0);
-            self.allocator.free(self.storage);
-            self.storage = new_storage;
-            self.gap_end = new_cap - suffix_len;
+        const suffix_len = self.storage.len - self.gap_end;
+        if (self.gap_start > 0) {
+            @memcpy(new_storage[0..self.gap_start], self.storage[0..self.gap_start]);
+        }
+        if (suffix_len > 0) {
+            @memcpy(new_storage[new_cap - suffix_len .. new_cap], self.storage[self.gap_end..self.storage.len]);
         }
 
+        @memset(self.storage, 0);
+        self.allocator.free(self.storage);
+        self.storage = new_storage;
+        self.gap_end = new_cap - suffix_len;
+    }
+
+    pub fn insert(self: *GapBuffer, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+        try self.ensureGapCapacity(bytes.len);
         @memcpy(self.storage[self.gap_start .. self.gap_start + bytes.len], bytes);
         self.gap_start += bytes.len;
     }

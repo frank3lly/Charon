@@ -321,6 +321,15 @@ fn renderFuzzerTelemetry(writer: anytype, width: u16, info: TelemetryInfo, print
     // Right-side: Active Pane & navigation hint
     const pane_name = info.fuzzer_pane_name;
     const right_str_len = 1 + 5 + pane_name.len + 1 + 2 + 10;
+
+    // Diagnostic or status message (e.g. marker error when stale/invalid)
+    if (info.status_message) |msg| {
+        if (width > printed_cols.* + msg.len + 4 + right_str_len) {
+            try writer.print(" {s}{s} ", .{ Theme.FG_WARNING ++ Theme.BOLD, msg });
+            try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+            printed_cols.* += 1 + msg.len + 1 + 1;
+        }
+    }
     if (width > printed_cols.* + right_str_len) {
         const spacer = width - printed_cols.* - right_str_len;
         for (0..spacer) |_| {

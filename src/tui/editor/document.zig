@@ -48,6 +48,13 @@ pub const Document = struct {
         self.scratch_line_starts.deinit();
     }
 
+    pub fn ensureCapacity(self: *Document, additional_bytes: usize) !void {
+        try self.buffer.ensureGapCapacity(additional_bytes);
+        const total_len = self.buffer.len() + additional_bytes;
+        try self.line_starts.ensureTotalCapacity(total_len + 1);
+        try self.scratch_line_starts.ensureTotalCapacity(total_len + 1);
+    }
+
     pub fn rebuildLineIndex(self: *Document) !void {
         self.scratch_line_starts.clearRetainingCapacity();
 
