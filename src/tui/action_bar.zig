@@ -106,6 +106,8 @@ pub fn renderActionBarWithContext(
         var label_buf: [32]u8 = undefined;
         const label_str = if (entry.id == .intercept_toggle) blk: {
             break :blk if (ctx.held_queue_len > 0 or ctx.has_held_request) "Intercept: on" else "Intercept: off";
+        } else if (entry.id == .fuzzer_mark_position) blk: {
+            break :blk "Positions";
         } else if (entry.name.len > 0 and entry.name.len <= label_buf.len) blk: {
             @memcpy(label_buf[0..entry.name.len], entry.name);
             label_buf[0] = std.ascii.toUpper(label_buf[0]);
@@ -113,7 +115,7 @@ pub fn renderActionBarWithContext(
         } else entry.name;
 
         const shortcut_str = entry.shortcut orelse "";
-        const is_destructive = (entry.id == .intercept_drop or entry.id == .sessions_clear);
+        const is_destructive = (entry.id == .intercept_drop or entry.id == .sessions_clear or entry.id == .fuzzer_cancel);
         const item_len = 1 + label_str.len + (if (shortcut_str.len > 0) 1 + shortcut_str.len else 0) + 1 + 1;
         if (printed_cols + item_len <= width) {
             const label_fg = if (is_destructive) Theme.FG_DANGER else Theme.FG_TEXT;

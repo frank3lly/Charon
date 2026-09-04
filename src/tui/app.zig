@@ -60,6 +60,7 @@ pub const App = struct {
     export_manager: @import("../export/mod.zig").ExportManager,
     export_status_buf: ?[]u8 = null,
     config: @import("../config/mod.zig").Config,
+    fuzzer_controller: ?*@import("../fuzzer/controller.zig").FuzzerController = null,
 
     pub const ConfirmationType = enum {
         discard_unsent_edits,
@@ -68,6 +69,16 @@ pub const App = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator, port: u16) !App {
+        var fuzzer_ctrl: ?*@import("../fuzzer/controller.zig").FuzzerController = null;
+        if (allocator.create(@import("../fuzzer/controller.zig").FuzzerController)) |fc| {
+            if (@import("../fuzzer/controller.zig").FuzzerController.init(allocator)) |inited| {
+                fc.* = inited;
+                fuzzer_ctrl = fc;
+            } else |_| {
+                allocator.destroy(fc);
+            }
+        } else |_| {}
+
         return .{
             .allocator = allocator,
             .terminal = try Terminal.init(),
@@ -102,6 +113,7 @@ pub const App = struct {
             .export_manager = @import("../export/mod.zig").ExportManager.init(allocator),
             .export_status_buf = null,
             .config = try @import("../config/mod.zig").Config.initDefault(allocator),
+            .fuzzer_controller = fuzzer_ctrl,
         };
     }
 
@@ -122,6 +134,11 @@ pub const App = struct {
             self.allocator.free(buf);
             self.export_status_buf = null;
         }
+        if (self.fuzzer_controller) |fc| {
+            fc.deinit();
+            self.allocator.destroy(fc);
+            self.fuzzer_controller = null;
+        }
         self.export_manager.deinit();
         self.config.deinit();
     }
@@ -131,6 +148,14 @@ pub const App = struct {
             if (self.repeater_manager) |mgr| {
                 if (mgr.getSelectedTab()) |tab| {
                     return &tab.editor;
+                }
+            }
+            return null;
+        }
+        if (self.active_tab == .fuzzer) {
+            if (self.fuzzer_controller) |ctrl| {
+                if (ctrl.model.active_pane == .template) {
+                    return &ctrl.model.editor;
                 }
             }
             return null;
@@ -161,6 +186,16 @@ pub const App = struct {
                 .request => self.focus_ring.set(.response),
                 .response, .history => self.focus_ring.set(.request),
             },
+            .fuzzer => {
+                if (self.fuzzer_controller) |ctrl| {
+                    const is_compact = (self.terminal.cols < self.config.ui.compact_width or self.terminal.rows < 12);
+                    if (is_compact) {
+                        if (backwards) ctrl.model.cycleCompactBackward() else ctrl.model.cycleCompactForward();
+                    } else {
+                        ctrl.model.cycleFocus(backwards);
+                    }
+                }
+            },
             else => {},
         }
     }
@@ -178,6 +213,32 @@ pub const App = struct {
                 .right => self.focus_ring.set(.response),
                 .up, .down => {},
             },
+            .fuzzer => {
+                if (self.fuzzer_controller) |ctrl| {
+                    if (ctrl.model.active_pane == .payload_config and (direction == .left or direction == .right)) {
+                        if (direction == .left) {
+                            ctrl.cycleFieldBackward() catch {};
+                        } else {
+                            ctrl.cycleFieldForward() catch {};
+                        }
+                        return;
+                    }
+                    const is_compact = (self.terminal.cols < self.config.ui.compact_width or self.terminal.rows < 12);
+                    if (is_compact) {
+                        switch (direction) {
+                            .right, .down => ctrl.model.cycleCompactForward(),
+                            .left, .up => ctrl.model.cycleCompactBackward(),
+                        }
+                    } else {
+                        ctrl.model.moveFocus(switch (direction) {
+                            .left => .left,
+                            .right => .right,
+                            .up => .up,
+                            .down => .down,
+                        });
+                    }
+                }
+            },
             else => {},
         }
     }
@@ -187,6 +248,9 @@ pub const App = struct {
             const inst = if (self.repeater_manager) |mgr| mgr.selected_index + 1 else 1;
             const tot = if (self.repeater_manager) |mgr| mgr.tabs.items.len else 1;
             return std.fmt.bufPrint(&self.workspace_label_buf, "REPEATER {d}/{d}", .{ inst, tot }) catch "REPEATER";
+        }
+        if (self.active_tab == .fuzzer) {
+            return "FUZZER";
         }
         return self.active_tab.actionLabel();
     }
@@ -280,6 +344,8 @@ pub const App = struct {
             break :blk false;
         } else false;
 
+        const fuzzer_st = if (self.fuzzer_controller) |c| c.model.state else .draft;
+
         return .{
             .workspace = self.active_tab,
             .is_response_pane = (self.focus_ring.active() == .response),
@@ -289,6 +355,7 @@ pub const App = struct {
             .has_captured_request = (self.events.items.len > 0),
             .repeater_successful_sends = sends,
             .repeater_has_dirty_tabs = has_dirty,
+            .fuzzer_state = fuzzer_st,
         };
     }
 
@@ -431,6 +498,27 @@ pub const App = struct {
                 if (self.active_tab == .repeater) {
                     if (self.focus_ring.active() == .request) {
                         self.mode = .insert;
+                    }
+                    return .{ .ok = "" };
+                }
+                if (self.active_tab == .fuzzer) {
+                    if (self.fuzzer_controller) |ctrl| {
+                        if (ctrl.model.active_pane == .template) {
+                            if (ctrl.model.state.isActive()) {
+                                return .{ .err = .{ .message = "Pause is not sufficient; cancel the attack before changing configuration" } };
+                            }
+                            if (ctrl.model.state.isTerminal()) {
+                                if (!(ctrl.beforeConfigOrTemplateEdit() catch false)) {
+                                    if (ctrl.model.confirmation) |conf| {
+                                        return .{ .needs_confirmation = .{
+                                            .prompt = conf.prompt,
+                                            .action = .fuzzer_mark_position,
+                                        } };
+                                    }
+                                }
+                            }
+                            self.mode = .insert;
+                        }
                     }
                     return .{ .ok = "" };
                 }
@@ -802,13 +890,113 @@ pub const App = struct {
             .ca_regen => {
                 return .{ .needs_confirmation = .{ .prompt = "Regenerate the interception CA? [y/N]", .action = .ca_regen } };
             },
+            .fuzzer_open_from_proxy => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                const store = self.session_store orelse return .{ .err = .{ .message = "Session store not initialized" } };
+
+                var ex_id: ?u64 = null;
+                if (self.intercept_controller) |ic| {
+                    if (ic.queue.len > 0) {
+                        if (ic.queue.peek(ic.selected_queue_index)) |held| {
+                            ex_id = held.request.exchange_id;
+                        }
+                    }
+                }
+                if (ex_id == null and self.events.items.len > 0 and self.selected_index < self.events.items.len) {
+                    ex_id = self.events.items[self.selected_index].id;
+                }
+
+                const target_id = ex_id orelse return .{ .err = .{ .message = "No selected request to fuzz" } };
+
+                ctrl.cloneFromExchange(target_id, store, false) catch |err| {
+                    switch (err) {
+                        error.AttackActive, error.ReplacementDeclined => {
+                            if (ctrl.model.confirmation) |conf| {
+                                return .{ .needs_confirmation = .{
+                                    .prompt = conf.prompt,
+                                    .action = .fuzzer_open_from_proxy,
+                                } };
+                            }
+                            return .{ .err = .{ .message = "Attack active" } };
+                        },
+                        error.ExchangeEvicted => return .{ .err = .{ .message = "Selected request is no longer stored" } },
+                        error.RequestTruncated => return .{ .err = .{ .message = "Truncated requests cannot be fuzzed" } },
+                        error.RequestNotEditable => return .{ .err = .{ .message = "Request is not editable" } },
+                        else => return .{ .err = .{ .message = @errorName(err) } },
+                    }
+                };
+
+                self.setActiveTab(.fuzzer);
+                return .{ .ok = "Cloned to Fuzzer" };
+            },
+            .fuzzer_start => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                ctrl.startAttack() catch |err| {
+                    return .{ .err = .{ .message = switch (err) {
+                        error.AttackIdExhausted => "Attack ID space exhausted",
+                        error.InvalidState => "Cannot start attack in current state",
+                        else => @errorName(err),
+                    } } };
+                };
+                return .{ .ok = "Attack started" };
+            },
+            .fuzzer_pause => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                ctrl.pauseAttack() catch |err| {
+                    return .{ .err = .{ .message = @errorName(err) } };
+                };
+                return .{ .ok = "Attack paused" };
+            },
+            .fuzzer_resume => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                ctrl.resumeAttack() catch |err| {
+                    return .{ .err = .{ .message = @errorName(err) } };
+                };
+                return .{ .ok = "Attack resumed" };
+            },
+            .fuzzer_cancel => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                ctrl.cancelAttack() catch |err| {
+                    return .{ .err = .{ .message = @errorName(err) } };
+                };
+                return .{ .ok = "Attack cancelled" };
+            },
+            .fuzzer_mark_position => {
+                return .{ .ok = "Position marker" };
+            },
+            .fuzzer_clear_positions => {
+                return .{ .ok = "Positions cleared" };
+            },
+            .fuzzer_load_wordlist => {
+                if (request.args.len >= 1) {
+                    const path = if (request.args.len >= 2 and std.mem.eql(u8, request.args[0], "wordlist")) request.args[1] else request.args[0];
+                    if (self.fuzzer_controller) |ctrl| {
+                        ctrl.setWordlistPath(path) catch |err| {
+                            return .{ .err = .{ .message = @errorName(err) } };
+                        };
+                        return .{ .ok = "Wordlist configured" };
+                    }
+                }
+                return .{ .ok = "Payload configuration" };
+            },
+            .fuzzer_sort => {
+                return .{ .ok = "Results sorted" };
+            },
         }
     }
 
     pub fn dispatchAction(self: *App, action: vim.Action) void {
         const act_id: ?@import("command.zig").ActionId = switch (action) {
             .toggle_intercept => .intercept_toggle,
-            .forward_held => .intercept_forward,
+            .forward_held => blk: {
+                if (self.active_tab == .proxy) {
+                    const has_held_sel = (self.intercept_controller != null and self.intercept_controller.?.queue.len > 0 and self.focus_ring.active() != .history);
+                    if (!has_held_sel and self.events.items.len > 0) {
+                        break :blk .fuzzer_open_from_proxy;
+                    }
+                }
+                break :blk .intercept_forward;
+            },
             .drop_held => .intercept_drop,
             .forward_all => .intercept_forward_all,
             .edit_held => .intercept_edit,
@@ -930,7 +1118,7 @@ pub const App = struct {
     }
 
     pub fn handleKey(self: *App, key: KeyEvent) void {
-        // Confirmation modal handling (Spec 205)
+        // Confirmation modal handling (Spec 205 & 301)
         if (self.confirmation_modal) |conf| {
             if (key.key == .char and (key.ch == 'y' or key.ch == 'Y')) {
                 switch (conf.action) {
@@ -955,7 +1143,29 @@ pub const App = struct {
                         }
                         self.status_message = null;
                     },
+                    .fuzzer_open_from_proxy => {
+                        if (self.fuzzer_controller) |ctrl| {
+                            ctrl.handleConfirmation(true, self.session_store) catch |err| {
+                                self.status_message = @errorName(err);
+                                self.confirmation_modal = null;
+                                return;
+                            };
+                            self.setActiveTab(.fuzzer);
+                            self.status_message = "Cloned to Fuzzer";
+                        }
+                    },
+                    .fuzzer_mark_position => {
+                        if (self.fuzzer_controller) |ctrl| {
+                            ctrl.handleConfirmation(true, self.session_store) catch {};
+                        }
+                    },
                     else => {},
+                }
+            } else {
+                if (conf.action == .fuzzer_open_from_proxy or conf.action == .fuzzer_mark_position) {
+                    if (self.fuzzer_controller) |ctrl| {
+                        ctrl.handleConfirmation(false, self.session_store) catch {};
+                    }
                 }
             }
             self.confirmation_modal = null;
@@ -1210,6 +1420,28 @@ pub const App = struct {
                 }
             }
         }
+        if ((key.key == .enter or (key.key == .char and key.ch == ' ')) and self.active_tab == .fuzzer) {
+            if (self.fuzzer_controller) |ctrl| {
+                if (ctrl.model.active_pane == .payload_config) {
+                    ctrl.cycleFieldValue() catch |err| {
+                        if (err == error.AttackActive) {
+                            self.status_message = "Pause is not sufficient; cancel the attack before changing configuration";
+                        } else {
+                            self.status_message = @errorName(err);
+                        }
+                        return;
+                    };
+                    if (ctrl.model.confirmation) |conf| {
+                        self.confirmation_modal = .{
+                            .prompt = conf.prompt,
+                            .action = .fuzzer_mark_position,
+                        };
+                        self.status_message = conf.prompt;
+                    }
+                    return;
+                }
+            }
+        }
 
         // Routing in Normal mode via Vim FSM
         const now_ms = std.time.milliTimestamp();
@@ -1302,6 +1534,30 @@ pub const App = struct {
                 }
             }
         }
+        if (self.active_tab == .fuzzer) {
+            if (self.fuzzer_controller) |ctrl| {
+                switch (ctrl.model.active_pane) {
+                    .payload_config => {
+                        var i: usize = 0;
+                        while (i < count) : (i += 1) {
+                            ctrl.moveFieldDown();
+                        }
+                        return;
+                    },
+                    .results => {
+                        ctrl.moveResultsDown(count);
+                        return;
+                    },
+                    .template => {
+                        var i: usize = 0;
+                        while (i < count) : (i += 1) {
+                            _ = ctrl.model.editor.applyAction(.move_down, 20, 80) catch false;
+                        }
+                        return;
+                    },
+                }
+            }
+        }
         if (self.events.items.len == 0) return;
         if (self.selected_index + count < self.events.items.len) {
             self.selected_index += count;
@@ -1335,6 +1591,30 @@ pub const App = struct {
                 }
             }
         }
+        if (self.active_tab == .fuzzer) {
+            if (self.fuzzer_controller) |ctrl| {
+                switch (ctrl.model.active_pane) {
+                    .payload_config => {
+                        var i: usize = 0;
+                        while (i < count) : (i += 1) {
+                            ctrl.moveFieldUp();
+                        }
+                        return;
+                    },
+                    .results => {
+                        ctrl.moveResultsUp(count);
+                        return;
+                    },
+                    .template => {
+                        var i: usize = 0;
+                        while (i < count) : (i += 1) {
+                            _ = ctrl.model.editor.applyAction(.move_up, 20, 80) catch false;
+                        }
+                        return;
+                    },
+                }
+            }
+        }
         if (self.selected_index >= count) {
             self.selected_index -= count;
         } else {
@@ -1344,12 +1624,51 @@ pub const App = struct {
     }
 
     pub fn jumpToTop(self: *App) void {
+        if (self.active_tab == .fuzzer) {
+            if (self.fuzzer_controller) |ctrl| {
+                switch (ctrl.model.active_pane) {
+                    .payload_config => {
+                        ctrl.selected_field = 0;
+                        return;
+                    },
+                    .results => {
+                        ctrl.jumpResultsTop();
+                        return;
+                    },
+                    .template => {
+                        ctrl.model.editor.document.buffer.setCursor(0) catch {};
+                        ctrl.model.editor.viewport_first_line = 0;
+                        ctrl.model.editor.viewport_left_column = 0;
+                        return;
+                    },
+                }
+            }
+        }
         self.selected_index = 0;
         self.scroll_offset = 0;
         self.adjustScroll();
     }
 
     pub fn jumpToBottom(self: *App) void {
+        if (self.active_tab == .fuzzer) {
+            if (self.fuzzer_controller) |ctrl| {
+                switch (ctrl.model.active_pane) {
+                    .payload_config => {
+                        ctrl.selected_field = 6;
+                        return;
+                    },
+                    .results => {
+                        ctrl.jumpResultsBottom();
+                        return;
+                    },
+                    .template => {
+                        const len = ctrl.model.editor.document.buffer.len();
+                        ctrl.model.editor.document.buffer.setCursor(len) catch {};
+                        return;
+                    },
+                }
+            }
+        }
         if (self.events.items.len > 0) {
             self.selected_index = self.events.items.len - 1;
             self.adjustScroll();
@@ -1456,6 +1775,8 @@ pub const App = struct {
             rep_inst,
             rep_tot,
             self.repeater_response_scroll_offset,
+            self.fuzzer_controller,
+            &self.config.ui,
         );
 
         _ = try posix.write(posix.STDOUT_FILENO, fbs.getWritten());

@@ -116,6 +116,8 @@ pub fn renderFrame(
         1,
         1,
         0,
+        null,
+        null,
     );
 }
 
@@ -145,6 +147,8 @@ pub fn renderFullFrame(
     repeater_instance: usize,
     repeater_total: usize,
     response_scroll_offset: usize,
+    fuzzer_controller: ?*const @import("../fuzzer/controller.zig").FuzzerController,
+    ui_config: ?*const @import("../config/model.zig").UiConfig,
 ) !void {
     // Hide cursor during render, then move to top-left
     try writer.writeAll("\x1b[?25l" ++ ANSI.CURSOR_HOME);
@@ -189,6 +193,14 @@ pub fn renderFullFrame(
         } else {
             try renderPlaceholderWorkspace(writer, workspace_rect, active_tab);
         }
+    } else if (active_tab == .fuzzer) {
+        if (fuzzer_controller) |ctrl| {
+            const def_cfg = @import("../config/model.zig").UiConfig{ .theme = "" };
+            const cfg = ui_config orelse &def_cfg;
+            try @import("views/fuzzer.zig").renderFuzzerWorkspace(writer, workspace_rect, ctrl, cfg);
+        } else {
+            try renderPlaceholderWorkspace(writer, workspace_rect, active_tab);
+        }
     } else if (active_tab != .proxy) {
         try renderPlaceholderWorkspace(writer, workspace_rect, active_tab);
     } else if (is_compact) {
@@ -224,7 +236,17 @@ pub fn renderFullFrame(
         .match_total = match_total,
         .search_query = search_query,
     };
-    if (events.len > 0 and selected_idx < events.len) {
+    if (active_tab == .fuzzer and fuzzer_controller != null) {
+        const ctrl = fuzzer_controller.?;
+        tele_info.is_fuzzer = true;
+        tele_info.fuzzer_state_label = ctrl.model.state.label();
+        tele_info.fuzzer_is_wait = (ctrl.model.state == .preparing_baseline or ctrl.model.state == .running or ctrl.model.state == .cancelling);
+        tele_info.fuzzer_completed = ctrl.model.results.committed_snapshot;
+        tele_info.fuzzer_total = ctrl.model.results.committed_snapshot;
+        tele_info.fuzzer_active_workers = ctrl.model.concurrency;
+        tele_info.fuzzer_rate = 0;
+        tele_info.fuzzer_pane_name = ctrl.model.active_pane.name();
+    } else if (events.len > 0 and selected_idx < events.len) {
         const ev = &events[selected_idx];
         tele_info.status_code = ev.status;
         tele_info.size_bytes = ev.res_body_len;

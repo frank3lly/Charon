@@ -65,6 +65,30 @@ fn availRepeaterDiff(ctx: ActionContext) bool {
     return ctx.workspace == .repeater and ctx.repeater_successful_sends >= 2;
 }
 
+fn availFuzzer(ctx: ActionContext) bool {
+    return ctx.workspace == .fuzzer;
+}
+
+fn availFuzzerIdle(ctx: ActionContext) bool {
+    return ctx.workspace == .fuzzer and (ctx.fuzzer_state == .draft or ctx.fuzzer_state == .completed or ctx.fuzzer_state == .cancelled or ctx.fuzzer_state == .failed);
+}
+
+fn availFuzzerStart(ctx: ActionContext) bool {
+    return ctx.workspace == .fuzzer and (ctx.fuzzer_state == .draft or ctx.fuzzer_state == .completed or ctx.fuzzer_state == .cancelled or ctx.fuzzer_state == .failed);
+}
+
+fn availFuzzerPause(ctx: ActionContext) bool {
+    return ctx.workspace == .fuzzer and ctx.fuzzer_state == .running;
+}
+
+fn availFuzzerResume(ctx: ActionContext) bool {
+    return ctx.workspace == .fuzzer and ctx.fuzzer_state == .paused;
+}
+
+fn availFuzzerCancel(ctx: ActionContext) bool {
+    return ctx.workspace == .fuzzer and (ctx.fuzzer_state == .preparing_baseline or ctx.fuzzer_state == .running or ctx.fuzzer_state == .paused or ctx.fuzzer_state == .cancelling);
+}
+
 pub const REGISTRY = [_]RegistryEntry{
     // Contextual Proxy commands (sigil '/')
     .{
@@ -146,6 +170,16 @@ pub const REGISTRY = [_]RegistryEntry{
         .arity = .{ .exact = 0 },
         .is_available = availCapturedSelected,
         .shortcut = "[r]",
+    },
+    .{
+        .id = .fuzzer_open_from_proxy,
+        .sigil = '/',
+        .name = "fuzzer",
+        .usage = "/fuzzer",
+        .summary = "clone to Fuzzer",
+        .arity = .{ .exact = 0 },
+        .is_available = availCapturedSelected,
+        .shortcut = "[f]",
     },
     .{
         .id = .proxy_find,
@@ -237,6 +271,88 @@ pub const REGISTRY = [_]RegistryEntry{
         .summary = "toggle future redirect preference only",
         .arity = .{ .exact = 0 },
         .is_available = availRepeater,
+        .shortcut = null,
+    },
+
+    // Contextual Fuzzer commands (sigil '/')
+    .{
+        .id = .fuzzer_start,
+        .sigil = '/',
+        .name = "start",
+        .usage = "/start",
+        .summary = "start attack",
+        .arity = .{ .exact = 0 },
+        .is_available = availFuzzerStart,
+        .shortcut = "[/start]",
+    },
+    .{
+        .id = .fuzzer_pause,
+        .sigil = '/',
+        .name = "pause",
+        .usage = "/pause",
+        .summary = "pause active attack",
+        .arity = .{ .exact = 0 },
+        .is_available = availFuzzerPause,
+        .shortcut = "[/pause]",
+    },
+    .{
+        .id = .fuzzer_resume,
+        .sigil = '/',
+        .name = "resume",
+        .usage = "/resume",
+        .summary = "resume paused attack",
+        .arity = .{ .exact = 0 },
+        .is_available = availFuzzerResume,
+        .shortcut = "[/resume]",
+    },
+    .{
+        .id = .fuzzer_cancel,
+        .sigil = '/',
+        .name = "cancel",
+        .usage = "/cancel",
+        .summary = "cancel attack",
+        .arity = .{ .exact = 0 },
+        .is_available = availFuzzerCancel,
+        .shortcut = "[/cancel]",
+    },
+    .{
+        .id = .fuzzer_mark_position,
+        .sigil = '/',
+        .name = "position",
+        .usage = "/position",
+        .summary = "mark payload position",
+        .arity = .{ .range = .{ .min = 0, .max = 1 } },
+        .is_available = availFuzzerIdle,
+        .shortcut = "[/position]",
+    },
+    .{
+        .id = .fuzzer_clear_positions,
+        .sigil = '/',
+        .name = "positions clear",
+        .usage = "/positions clear",
+        .summary = "clear all payload positions",
+        .arity = .{ .exact = 0 },
+        .is_available = availFuzzerIdle,
+        .shortcut = null,
+    },
+    .{
+        .id = .fuzzer_load_wordlist,
+        .sigil = '/',
+        .name = "payloads",
+        .usage = "/payloads [wordlist <path>]",
+        .summary = "configure payload source",
+        .arity = .{ .range = .{ .min = 0, .max = 2 } },
+        .is_available = availFuzzerIdle,
+        .shortcut = "[/payloads]",
+    },
+    .{
+        .id = .fuzzer_sort,
+        .sigil = '/',
+        .name = "sort",
+        .usage = "/sort <column> [asc|desc]",
+        .summary = "sort results table",
+        .arity = .{ .range = .{ .min = 1, .max = 2 } },
+        .is_available = availFuzzer,
         .shortcut = null,
     },
 
@@ -412,6 +528,50 @@ pub const REGISTRY = [_]RegistryEntry{
         .arity = .{ .exact = 0 },
         .is_available = availAlways,
         .shortcut = null,
+    },
+    .{
+        .id = .fuzzer_start,
+        .sigil = ':',
+        .name = "attack start",
+        .usage = ":attack start",
+        .summary = "start fuzzer attack",
+        .arity = .{ .exact = 0 },
+        .is_available = availFuzzerStart,
+        .shortcut = null,
+        .is_alias = true,
+    },
+    .{
+        .id = .fuzzer_pause,
+        .sigil = ':',
+        .name = "attack pause",
+        .usage = ":attack pause",
+        .summary = "pause fuzzer attack",
+        .arity = .{ .exact = 0 },
+        .is_available = availFuzzerPause,
+        .shortcut = null,
+        .is_alias = true,
+    },
+    .{
+        .id = .fuzzer_resume,
+        .sigil = ':',
+        .name = "attack resume",
+        .usage = ":attack resume",
+        .summary = "resume fuzzer attack",
+        .arity = .{ .exact = 0 },
+        .is_available = availFuzzerResume,
+        .shortcut = null,
+        .is_alias = true,
+    },
+    .{
+        .id = .fuzzer_cancel,
+        .sigil = ':',
+        .name = "attack cancel",
+        .usage = ":attack cancel",
+        .summary = "cancel fuzzer attack",
+        .arity = .{ .exact = 0 },
+        .is_available = availFuzzerCancel,
+        .shortcut = null,
+        .is_alias = true,
     },
 };
 

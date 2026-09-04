@@ -43,6 +43,17 @@ pub const ActionId = enum {
     help,
     ca_install,
     ca_regen,
+
+    // Fuzzer actions (Spec 301 Section 7)
+    fuzzer_open_from_proxy,
+    fuzzer_mark_position,
+    fuzzer_clear_positions,
+    fuzzer_load_wordlist,
+    fuzzer_start,
+    fuzzer_pause,
+    fuzzer_resume,
+    fuzzer_cancel,
+    fuzzer_sort,
 };
 
 pub const ActionRequest = struct {
@@ -59,6 +70,7 @@ pub const ActionContext = struct {
     has_captured_request: bool = false,
     repeater_successful_sends: usize = 0,
     repeater_has_dirty_tabs: bool = false,
+    fuzzer_state: @import("../fuzzer/model.zig").AttackState = .draft,
 };
 
 pub const Confirmation = struct {

@@ -151,6 +151,8 @@ pub const KeyAccumulator = struct {
 
 pub fn mapSingleChar(ch: u8) Action {
     return switch (ch) {
+        'h' => .focus_left,
+        'l' => .focus_right,
         'j' => .move_down,
         'k' => .move_up,
         'G' => .jump_bottom,

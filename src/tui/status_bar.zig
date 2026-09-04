@@ -33,6 +33,16 @@ pub const TelemetryInfo = struct {
     // Export telemetry (Spec 206 Section 8)
     is_exporting: bool = false,
     export_count: usize = 0,
+
+    // Fuzzer telemetry (Spec 301 Section 7)
+    is_fuzzer: bool = false,
+    fuzzer_state_label: []const u8 = "Draft",
+    fuzzer_is_wait: bool = false,
+    fuzzer_completed: u64 = 0,
+    fuzzer_total: u64 = 0,
+    fuzzer_active_workers: u8 = 10,
+    fuzzer_rate: u64 = 0,
+    fuzzer_pane_name: []const u8 = "Template",
 };
 
 pub fn formatSize(buf: []u8, bytes: u64) []const u8 {
@@ -53,7 +63,11 @@ pub fn renderTelemetryBar(writer: anytype, width: u16, info: TelemetryInfo) !voi
     try writer.writeAll(Theme.SURFACE_ACTIVE);
 
     // 1. Mode pill
-    if (info.is_exporting) {
+    if (info.is_fuzzer and info.fuzzer_is_wait) {
+        const pill = "  WAIT  ";
+        try writer.writeAll(Theme.FG_INFO ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+        printed_cols += pill.len;
+    } else if (info.is_exporting) {
         var wait_buf: [48]u8 = undefined;
         const pill = std.fmt.bufPrint(&wait_buf, " WAIT Exporting {d} exchanges ", .{info.export_count}) catch " WAIT Exporting ";
         try writer.writeAll(Theme.FG_INFO ++ Theme.BG ++ Theme.BOLD);
@@ -121,6 +135,11 @@ pub fn renderTelemetryBar(writer: anytype, width: u16, info: TelemetryInfo) !voi
     }
     try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
     printed_cols += 1;
+
+    if (info.is_fuzzer) {
+        try renderFuzzerTelemetry(writer, width, info, &printed_cols);
+        return;
+    }
 
     // 2. Workspace name
     try writer.print(" {s}Workspace {s}{s} ", .{ Theme.FG_MUTED, Theme.FG_TEXT_STRONG, info.workspace_name });
@@ -257,3 +276,64 @@ pub fn renderTelemetryBar(writer: anytype, width: u16, info: TelemetryInfo) !voi
         try writer.writeAll(Theme.RESET);
     }
 }
+
+fn renderFuzzerTelemetry(writer: anytype, width: u16, info: TelemetryInfo, printed_cols: *usize) !void {
+    // 2. Workspace: Fuzzer
+    try writer.print(" {s}Workspace {s}Fuzzer ", .{ Theme.FG_MUTED, Theme.FG_TEXT_STRONG });
+    try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+    printed_cols.* += 1 + 10 + 6 + 1 + 1;
+
+    // 3. State
+    if (width > printed_cols.* + info.fuzzer_state_label.len + 4) {
+        const state_fg = if (info.fuzzer_is_wait) Theme.FG_INFO else Theme.FG_TEXT_STRONG;
+        try writer.print(" {s}{s} ", .{ state_fg, info.fuzzer_state_label });
+        try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+        printed_cols.* += 1 + info.fuzzer_state_label.len + 1 + 1;
+    }
+
+    // 4. Completed / total
+    var prog_buf: [32]u8 = undefined;
+    const prog_str = std.fmt.bufPrint(&prog_buf, "{d}/{d}", .{ info.fuzzer_completed, info.fuzzer_total }) catch "0/0";
+    if (width > printed_cols.* + prog_str.len + 4) {
+        try writer.print(" {s}{s} ", .{ Theme.FG_TEXT_STRONG, prog_str });
+        try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+        printed_cols.* += 1 + prog_str.len + 1 + 1;
+    }
+
+    // 5. Active workers
+    var act_buf: [32]u8 = undefined;
+    const act_str = std.fmt.bufPrint(&act_buf, "active {d}", .{info.fuzzer_active_workers}) catch "active 0";
+    if (width > printed_cols.* + act_str.len + 4) {
+        try writer.print(" {s}{s} ", .{ Theme.FG_MUTED, act_str });
+        try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+        printed_cols.* += 1 + act_str.len + 1 + 1;
+    }
+
+    // 6. Rate
+    var rate_buf: [32]u8 = undefined;
+    const rate_str = std.fmt.bufPrint(&rate_buf, "rate {d}/s", .{info.fuzzer_rate}) catch "rate 0/s";
+    if (width > printed_cols.* + rate_str.len + 4) {
+        try writer.print(" {s}{s} ", .{ Theme.FG_MUTED, rate_str });
+        try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+        printed_cols.* += 1 + rate_str.len + 1 + 1;
+    }
+
+    // Right-side: Active Pane & navigation hint
+    const pane_name = info.fuzzer_pane_name;
+    const right_str_len = 1 + 5 + pane_name.len + 1 + 2 + 10;
+    if (width > printed_cols.* + right_str_len) {
+        const spacer = width - printed_cols.* - right_str_len;
+        for (0..spacer) |_| {
+            try writer.writeByte(' ');
+        }
+        try writer.print(" {s}Pane {s}{s} ", .{ Theme.FG_MUTED, Theme.FG_TEXT_STRONG, pane_name });
+        try writer.writeAll(Theme.FG_BORDER ++ "│ " ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+        try writer.writeAll(Theme.FG_MUTED ++ "Ctrl-w h/l" ++ Theme.RESET);
+    } else if (width > printed_cols.*) {
+        for (0..(width - printed_cols.*)) |_| {
+            try writer.writeByte(' ');
+        }
+        try writer.writeAll(Theme.RESET);
+    }
+}
+
