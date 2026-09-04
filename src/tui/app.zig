@@ -295,6 +295,11 @@ pub const App = struct {
             self.export_status_buf = self.allocator.dupe(u8, oc.message) catch null;
             self.status_message = self.export_status_buf;
         }
+        if (self.fuzzer_controller) |ctrl| {
+            if (ctrl.pollIndexing()) |err| {
+                self.status_message = @errorName(err);
+            }
+        }
     }
 
     pub fn upsertEvent(self: *App, event: Event) !void {
@@ -817,6 +822,55 @@ pub const App = struct {
                         return .{ .err = .{ .message = "export.default_format must be 'har' or 'jsonl'" } };
                     }
                     return .{ .ok = "Default export format updated" };
+                } else if (std.mem.startsWith(u8, key, "fuzzer.")) {
+                    if (self.fuzzer_controller) |ctrl| {
+                        if (ctrl.model.state.isActive()) {
+                            return .{ .err = .{ .message = "Cannot change configuration during active attack" } };
+                        }
+                    }
+                    const field_name = key[7..];
+                    if (std.mem.eql(u8, field_name, "payload_kind")) {
+                        if (!std.mem.eql(u8, val, "wordlist") and !std.mem.eql(u8, val, "numeric") and !std.mem.eql(u8, val, "charset")) {
+                            return .{ .err = .{ .message = "payload_kind must be 'wordlist', 'numeric', or 'charset'" } };
+                        }
+                        self.allocator.free(self.config.fuzzer.payload_kind);
+                        self.config.fuzzer.payload_kind = self.allocator.dupe(u8, val) catch return .{ .err = .{ .message = "Out of memory" } };
+                        return .{ .ok = "Fuzzer payload_kind updated" };
+                    } else if (std.mem.eql(u8, field_name, "wordlist_path")) {
+                        self.allocator.free(self.config.fuzzer.wordlist_path);
+                        self.config.fuzzer.wordlist_path = self.allocator.dupe(u8, val) catch return .{ .err = .{ .message = "Out of memory" } };
+                        return .{ .ok = "Fuzzer wordlist_path updated" };
+                    } else if (std.mem.eql(u8, field_name, "numeric_start")) {
+                        const n = std.fmt.parseInt(i64, val, 10) catch return .{ .err = .{ .message = "Invalid integer for numeric_start" } };
+                        self.config.fuzzer.numeric_start = n;
+                        return .{ .ok = "Fuzzer numeric_start updated" };
+                    } else if (std.mem.eql(u8, field_name, "numeric_end")) {
+                        const n = std.fmt.parseInt(i64, val, 10) catch return .{ .err = .{ .message = "Invalid integer for numeric_end" } };
+                        self.config.fuzzer.numeric_end = n;
+                        return .{ .ok = "Fuzzer numeric_end updated" };
+                    } else if (std.mem.eql(u8, field_name, "numeric_step")) {
+                        const n = std.fmt.parseInt(i64, val, 10) catch return .{ .err = .{ .message = "Invalid integer for numeric_step" } };
+                        if (n == 0) return .{ .err = .{ .message = "numeric_step must be non-zero" } };
+                        self.config.fuzzer.numeric_step = n;
+                        return .{ .ok = "Fuzzer numeric_step updated" };
+                    } else if (std.mem.eql(u8, field_name, "charset")) {
+                        if (val.len == 0) return .{ .err = .{ .message = "charset cannot be empty" } };
+                        self.allocator.free(self.config.fuzzer.charset);
+                        self.config.fuzzer.charset = self.allocator.dupe(u8, val) catch return .{ .err = .{ .message = "Out of memory" } };
+                        return .{ .ok = "Fuzzer charset updated" };
+                    } else if (std.mem.eql(u8, field_name, "min_length")) {
+                        const n = std.fmt.parseInt(u8, val, 10) catch return .{ .err = .{ .message = "Invalid min_length (1..12)" } };
+                        if (n < 1 or n > 12) return .{ .err = .{ .message = "min_length must be between 1 and 12" } };
+                        self.config.fuzzer.min_length = n;
+                        return .{ .ok = "Fuzzer min_length updated" };
+                    } else if (std.mem.eql(u8, field_name, "max_length")) {
+                        const n = std.fmt.parseInt(u8, val, 10) catch return .{ .err = .{ .message = "Invalid max_length (1..12)" } };
+                        if (n < 1 or n > 12) return .{ .err = .{ .message = "max_length must be between 1 and 12" } };
+                        self.config.fuzzer.max_length = n;
+                        return .{ .ok = "Fuzzer max_length updated" };
+                    } else {
+                        return .{ .err = .{ .message = "Unknown fuzzer config key" } };
+                    }
                 } else {
                     return .{ .err = .{ .message = "Unknown config key" } };
                 }
@@ -1015,16 +1069,49 @@ pub const App = struct {
                 return .{ .ok = msg };
             },
             .fuzzer_load_wordlist => {
-                if (request.args.len >= 1) {
-                    const path = if (request.args.len >= 2 and std.mem.eql(u8, request.args[0], "wordlist")) request.args[1] else request.args[0];
-                    if (self.fuzzer_controller) |ctrl| {
-                        ctrl.setWordlistPath(path) catch |err| {
-                            return .{ .err = .{ .message = @errorName(err) } };
-                        };
-                        return .{ .ok = "Wordlist configured" };
-                    }
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                if (ctrl.model.state.isActive()) {
+                    return .{ .err = .{ .message = "Cannot configure payloads during active attack" } };
                 }
-                return .{ .ok = "Payload configuration" };
+
+                if (request.args.len == 0) {
+                    return .{ .ok = "Payload configuration" };
+                }
+
+                const subcmd = request.args[0];
+                if (std.mem.eql(u8, subcmd, "wordlist")) {
+                    if (request.args.len < 2) return .{ .err = .{ .message = "Usage: /payloads wordlist <path>" } };
+                    const path = request.args[1];
+                    ctrl.startIndexingWordlist(path) catch |err| {
+                        return .{ .err = .{ .message = @errorName(err) } };
+                    };
+                    return .{ .ok = "Indexing wordlist..." };
+                } else if (std.mem.eql(u8, subcmd, "range")) {
+                    if (request.args.len < 4) return .{ .err = .{ .message = "Usage: /payloads range <start> <end> <step>" } };
+                    const start = std.fmt.parseInt(i64, request.args[1], 10) catch return .{ .err = .{ .message = "Invalid start integer" } };
+                    const end = std.fmt.parseInt(i64, request.args[2], 10) catch return .{ .err = .{ .message = "Invalid end integer" } };
+                    const step = std.fmt.parseInt(i64, request.args[3], 10) catch return .{ .err = .{ .message = "Invalid step integer" } };
+                    ctrl.setNumericRange(start, end, step) catch |err| {
+                        return .{ .err = .{ .message = @errorName(err) } };
+                    };
+                    return .{ .ok = "Numeric range configured" };
+                } else if (std.mem.eql(u8, subcmd, "charset")) {
+                    if (request.args.len < 4) return .{ .err = .{ .message = "Usage: /payloads charset <symbols> <min> <max>" } };
+                    const symbols = request.args[1];
+                    const min_len = std.fmt.parseInt(u8, request.args[2], 10) catch return .{ .err = .{ .message = "Invalid min length" } };
+                    const max_len = std.fmt.parseInt(u8, request.args[3], 10) catch return .{ .err = .{ .message = "Invalid max length" } };
+                    ctrl.setCharset(symbols, min_len, max_len) catch |err| {
+                        return .{ .err = .{ .message = @errorName(err) } };
+                    };
+                    return .{ .ok = "Charset configured" };
+                } else {
+                    // Fallback for path argument without "wordlist" keyword
+                    const path = subcmd;
+                    ctrl.startIndexingWordlist(path) catch |err| {
+                        return .{ .err = .{ .message = @errorName(err) } };
+                    };
+                    return .{ .ok = "Indexing wordlist..." };
+                }
             },
             .fuzzer_sort => {
                 return .{ .ok = "Results sorted" };

@@ -48,6 +48,49 @@ test "Config: default values match Spec 207 Section 5" {
     try std.testing.expectEqual(config_mod.model.ExportFormat.har, cfg.export_config.default_format);
     try std.testing.expectEqual(@as(usize, 0), cfg.scope.include.len);
     try std.testing.expectEqual(@as(usize, 0), cfg.scope.exclude.len);
+    try std.testing.expectEqualStrings("wordlist", cfg.fuzzer.payload_kind);
+    try std.testing.expectEqualStrings("", cfg.fuzzer.wordlist_path);
+    try std.testing.expectEqual(@as(i64, 0), cfg.fuzzer.numeric_start);
+    try std.testing.expectEqual(@as(i64, 100), cfg.fuzzer.numeric_end);
+    try std.testing.expectEqual(@as(i64, 1), cfg.fuzzer.numeric_step);
+    try std.testing.expectEqualStrings("abcdefghijklmnopqrstuvwxyz0123456789", cfg.fuzzer.charset);
+    try std.testing.expectEqual(@as(u8, 1), cfg.fuzzer.min_length);
+    try std.testing.expectEqual(@as(u8, 4), cfg.fuzzer.max_length);
+}
+
+test "Config: TOML parser handles [fuzzer] table and signed integers" {
+    const allocator = std.testing.allocator;
+    const doc =
+        \\# Fuzzer config
+        \\[fuzzer]
+        \\payload_kind = "numeric"
+        \\numeric_start = -50
+        \\numeric_end = 50
+        \\numeric_step = 5
+        \\charset = "0123456789ABCDEF"
+        \\min_length = 2
+        \\max_length = 8
+    ;
+
+    const res = toml.parseToml(allocator, doc);
+    switch (res) {
+        .ok => |*cfg| {
+            var c = cfg.*;
+            defer c.deinit();
+            try std.testing.expectEqualStrings("numeric", c.fuzzer.payload_kind);
+            try std.testing.expectEqual(@as(i64, -50), c.fuzzer.numeric_start);
+            try std.testing.expectEqual(@as(i64, 50), c.fuzzer.numeric_end);
+            try std.testing.expectEqual(@as(i64, 5), c.fuzzer.numeric_step);
+            try std.testing.expectEqualStrings("0123456789ABCDEF", c.fuzzer.charset);
+            try std.testing.expectEqual(@as(u8, 2), c.fuzzer.min_length);
+            try std.testing.expectEqual(@as(u8, 8), c.fuzzer.max_length);
+            try std.testing.expect(validate.validateConfig(&c, false) == null);
+        },
+        .err => |e| {
+            std.debug.print("Parse error: {d}:{d} {s}\n", .{ e.line, e.col, e.message });
+            return error.TestUnexpectedResult;
+        },
+    }
 }
 
 test "Config: TOML parser handles basic strings, escapes, and surrogates" {

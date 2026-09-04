@@ -15,6 +15,73 @@ const SessionStore = @import("../session/store.zig").SessionStore;
 pub const template_mod = @import("template.zig");
 pub const position_mod = @import("position.zig");
 pub const substitute_mod = @import("substitute.zig");
+pub const payload_mod = @import("payload/mod.zig");
+
+pub const WordlistIndexer = struct {
+    allocator: std.mem.Allocator,
+    thread: ?std.Thread = null,
+    cancel_signal: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    progress: payload_mod.IndexProgress = .{},
+    path: []u8,
+    result_source: ?payload_mod.WordlistSource = null,
+    err: ?payload_mod.PayloadError = null,
+    is_done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    pub fn start(allocator: std.mem.Allocator, path: []const u8) !*WordlistIndexer {
+        const indexer = try allocator.create(WordlistIndexer);
+        errdefer allocator.destroy(indexer);
+
+        const duped_path = try allocator.dupe(u8, path);
+        errdefer allocator.free(duped_path);
+
+        indexer.* = .{
+            .allocator = allocator,
+            .thread = null,
+            .cancel_signal = std.atomic.Value(bool).init(false),
+            .progress = .{},
+            .path = duped_path,
+            .result_source = null,
+            .err = null,
+            .is_done = std.atomic.Value(bool).init(false),
+        };
+
+        indexer.thread = try std.Thread.spawn(.{}, workerRun, .{indexer});
+        return indexer;
+    }
+
+    fn workerRun(self: *WordlistIndexer) void {
+        const res = payload_mod.WordlistSource.init(
+            self.allocator,
+            self.path,
+            null,
+            &self.cancel_signal,
+            &self.progress,
+        );
+        if (res) |src| {
+            self.result_source = src;
+        } else |err| {
+            self.err = err;
+        }
+        self.is_done.store(true, .release);
+    }
+
+    pub fn cancel(self: *WordlistIndexer) void {
+        self.cancel_signal.store(true, .release);
+    }
+
+    pub fn deinit(self: *WordlistIndexer) void {
+        if (self.thread) |th| {
+            th.join();
+            self.thread = null;
+        }
+        if (self.result_source) |*src| {
+            src.deinit(self.allocator);
+            self.result_source = null;
+        }
+        self.allocator.free(self.path);
+        self.allocator.destroy(self);
+    }
+};
 
 pub const ConfigField = enum(u3) {
     attack_type = 0,
@@ -43,6 +110,7 @@ pub const FuzzerController = struct {
     model: FuzzerModel,
     selected_field: u3 = 0,
     next_attack_id: AttackId = 1,
+    indexing_task: ?*WordlistIndexer = null,
 
     pub fn init(allocator: std.mem.Allocator) !FuzzerController {
         const model = try FuzzerModel.init(allocator);
@@ -51,10 +119,16 @@ pub const FuzzerController = struct {
             .model = model,
             .selected_field = 0,
             .next_attack_id = 1,
+            .indexing_task = null,
         };
     }
 
     pub fn deinit(self: *FuzzerController) void {
+        if (self.indexing_task) |it| {
+            it.cancel();
+            it.deinit();
+            self.indexing_task = null;
+        }
         self.model.deinit();
     }
 
@@ -195,12 +269,12 @@ pub const FuzzerController = struct {
                 self.model.config_dirty = true;
             },
             1 => {
-                self.model.payload_kind = switch (self.model.payload_kind) {
+                const next_kind: PayloadKind = switch (self.model.payload_kind) {
                     .wordlist => .numeric_range,
                     .numeric_range => .charset,
                     .charset => .wordlist,
                 };
-                self.model.config_dirty = true;
+                self.syncPayloadKind(next_kind);
             },
             else => {},
         }
@@ -221,15 +295,37 @@ pub const FuzzerController = struct {
                 self.model.config_dirty = true;
             },
             1 => {
-                self.model.payload_kind = switch (self.model.payload_kind) {
+                const prev_kind: PayloadKind = switch (self.model.payload_kind) {
                     .wordlist => .charset,
                     .numeric_range => .wordlist,
                     .charset => .numeric_range,
                 };
-                self.model.config_dirty = true;
+                self.syncPayloadKind(prev_kind);
             },
             else => {},
         }
+    }
+
+    fn syncPayloadKind(self: *FuzzerController, kind: PayloadKind) void {
+        if (self.model.payload_kind == kind) return;
+        self.model.payload_config.deinit(self.model.allocator);
+        self.model.payload_kind = kind;
+        switch (kind) {
+            .wordlist => {
+                self.model.payload_config = .{ .wordlist = .{} };
+            },
+            .numeric_range => {
+                self.model.payload_config = .{
+                    .numeric_range = payload_mod.NumericSource.init(0, 100, 1) catch unreachable,
+                };
+            },
+            .charset => {
+                self.model.payload_config = .{
+                    .charset = payload_mod.CharsetSource.init(self.model.allocator, "abcdefghijklmnopqrstuvwxyz0123456789", 1, 4) catch unreachable,
+                };
+            },
+        }
+        self.model.config_dirty = true;
     }
 
     pub fn setConcurrency(self: *FuzzerController, count: u8) FuzzerWorkspaceError!void {
@@ -261,16 +357,146 @@ pub const FuzzerController = struct {
     }
 
     pub fn setWordlistPath(self: *FuzzerController, path: []const u8) FuzzerWorkspaceError!void {
+        return self.setWordlist(path, null);
+    }
+
+    pub fn setWordlist(self: *FuzzerController, path: []const u8, indexed: ?payload_mod.WordlistSource) FuzzerWorkspaceError!void {
         if (self.model.state.isActive()) return error.AttackActive;
         if (self.model.state.isTerminal()) {
             if (!try self.beforeConfigOrTemplateEdit()) return;
         }
         const duped = try self.model.allocator.dupe(u8, path);
-        if (self.model.payload_config.wordlist.path) |p| {
-            self.model.allocator.free(p);
-        }
-        self.model.payload_config.wordlist.path = duped;
+        errdefer self.model.allocator.free(duped);
+
+        self.model.payload_config.deinit(self.model.allocator);
+        self.model.payload_kind = .wordlist;
+        self.model.payload_config = .{
+            .wordlist = .{
+                .path = duped,
+                .indexed = indexed,
+            },
+        };
         self.model.config_dirty = true;
+    }
+
+    pub fn setNumericRange(self: *FuzzerController, start: i64, end: i64, step: i64) FuzzerWorkspaceError!void {
+        if (self.model.state.isActive()) return error.AttackActive;
+        if (self.model.state.isTerminal()) {
+            if (!try self.beforeConfigOrTemplateEdit()) return;
+        }
+        const source = try payload_mod.NumericSource.init(start, end, step);
+        self.model.payload_config.deinit(self.model.allocator);
+        self.model.payload_kind = .numeric_range;
+        self.model.payload_config = .{ .numeric_range = source };
+        self.model.config_dirty = true;
+    }
+
+    pub fn setCharset(self: *FuzzerController, symbols: []const u8, min_length: u8, max_length: u8) FuzzerWorkspaceError!void {
+        if (self.model.state.isActive()) return error.AttackActive;
+        if (self.model.state.isTerminal()) {
+            if (!try self.beforeConfigOrTemplateEdit()) return;
+        }
+        const source = try payload_mod.CharsetSource.init(self.model.allocator, symbols, min_length, max_length);
+        self.model.payload_config.deinit(self.model.allocator);
+        self.model.payload_kind = .charset;
+        self.model.payload_config = .{ .charset = source };
+        self.model.config_dirty = true;
+    }
+
+    pub fn startIndexingWordlist(self: *FuzzerController, path: []const u8) FuzzerWorkspaceError!void {
+        if (self.model.state.isActive()) return error.AttackActive;
+        if (self.model.state.isTerminal()) {
+            if (!try self.beforeConfigOrTemplateEdit()) return;
+        }
+        if (self.indexing_task) |it| {
+            it.cancel();
+            it.deinit();
+            self.indexing_task = null;
+        }
+        self.indexing_task = try WordlistIndexer.start(self.model.allocator, path);
+    }
+
+    pub fn loadWordlistSync(self: *FuzzerController, path: []const u8) FuzzerWorkspaceError!void {
+        if (self.model.state.isActive()) return error.AttackActive;
+        if (self.model.state.isTerminal()) {
+            if (!try self.beforeConfigOrTemplateEdit()) return;
+        }
+        if (self.indexing_task) |it| {
+            it.cancel();
+            it.deinit();
+            self.indexing_task = null;
+        }
+        var progress = payload_mod.IndexProgress{};
+        const src = try payload_mod.WordlistSource.init(self.model.allocator, path, null, null, &progress);
+        try self.setWordlist(path, src);
+    }
+
+    pub fn cancelIndexing(self: *FuzzerController) void {
+        if (self.indexing_task) |it| {
+            it.cancel();
+            it.deinit();
+            self.indexing_task = null;
+        }
+    }
+
+    pub fn isIndexing(self: *const FuzzerController) bool {
+        if (self.indexing_task) |it| {
+            return !it.is_done.load(.acquire);
+        }
+        return false;
+    }
+
+    pub fn getIndexingLineCount(self: *const FuzzerController) u64 {
+        if (self.indexing_task) |it| {
+            return it.progress.line_count.load(.acquire);
+        }
+        return 0;
+    }
+
+    pub fn pollIndexing(self: *FuzzerController) ?payload_mod.PayloadError {
+        const it = self.indexing_task orelse return null;
+        if (!it.is_done.load(.acquire)) return null;
+
+        if (it.thread) |th| {
+            th.join();
+            it.thread = null;
+        }
+
+        if (it.err) |err| {
+            const returned_err = err;
+            it.deinit();
+            self.indexing_task = null;
+            return returned_err;
+        }
+
+        if (it.result_source) |src| {
+            it.result_source = null;
+            self.setWordlist(it.path, src) catch {};
+        }
+
+        it.deinit();
+        self.indexing_task = null;
+        return null;
+    }
+
+    pub fn getPayloadSource(self: *const FuzzerController, allocator: std.mem.Allocator) !payload_mod.PayloadSource {
+        return switch (self.model.payload_kind) {
+            .wordlist => {
+                if (self.model.payload_config != .wordlist) return error.EmptyPayloadSource;
+                if (self.model.payload_config.wordlist.indexed) |*idx| {
+                    return .{ .wordlist = try idx.cloneFrozen(allocator) };
+                }
+                return error.EmptyPayloadSource;
+            },
+            .numeric_range => {
+                if (self.model.payload_config != .numeric_range) return error.EmptyPayloadSource;
+                return .{ .numeric = try self.model.payload_config.numeric_range.cloneFrozen(allocator) };
+            },
+            .charset => {
+                if (self.model.payload_config != .charset) return error.EmptyPayloadSource;
+                return .{ .charset = try self.model.payload_config.charset.cloneFrozen(allocator) };
+            },
+        };
     }
 
     pub fn recompileTemplate(self: *FuzzerController, require_positions: bool) FuzzerWorkspaceError!void {

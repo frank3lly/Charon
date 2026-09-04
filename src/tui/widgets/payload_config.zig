@@ -58,7 +58,7 @@ pub fn render(
             2 => switch (model.payload_config) {
                 .wordlist => |wl| if (wl.path) |p| p else "(not set)",
                 .numeric_range => |nr| std.fmt.bufPrint(&val_buf, "{d}..{d} (step {d})", .{ nr.start, nr.end, nr.step }) catch "0..100",
-                .charset => |cs| std.fmt.bufPrint(&val_buf, "{s} ({d}..{d})", .{ cs.charset, cs.min_len, cs.max_len }) catch "a-z",
+                .charset => |cs| std.fmt.bufPrint(&val_buf, "{s} ({d}..{d})", .{ cs.symbols_utf8, cs.min_length, cs.max_length }) catch "a-z",
             },
             3 => std.fmt.bufPrint(&val_buf, "{d} workers", .{model.concurrency}) catch "10",
             4 => std.fmt.bufPrint(&val_buf, "{d} ms", .{model.delay_ms}) catch "0 ms",

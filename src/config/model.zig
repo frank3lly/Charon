@@ -207,6 +207,36 @@ pub const ScopeConfig = struct {
     }
 };
 
+pub const FuzzerConfig = struct {
+    payload_kind: []u8,
+    wordlist_path: []u8,
+    numeric_start: i64 = 0,
+    numeric_end: i64 = 100,
+    numeric_step: i64 = 1,
+    charset: []u8,
+    min_length: u8 = 1,
+    max_length: u8 = 4,
+
+    pub fn clone(self: *const FuzzerConfig, allocator: std.mem.Allocator) !FuzzerConfig {
+        return .{
+            .payload_kind = try allocator.dupe(u8, self.payload_kind),
+            .wordlist_path = try allocator.dupe(u8, self.wordlist_path),
+            .numeric_start = self.numeric_start,
+            .numeric_end = self.numeric_end,
+            .numeric_step = self.numeric_step,
+            .charset = try allocator.dupe(u8, self.charset),
+            .min_length = self.min_length,
+            .max_length = self.max_length,
+        };
+    }
+
+    pub fn deinit(self: *FuzzerConfig, allocator: std.mem.Allocator) void {
+        allocator.free(self.payload_kind);
+        allocator.free(self.wordlist_path);
+        allocator.free(self.charset);
+    }
+};
+
 pub const Config = struct {
     allocator: std.mem.Allocator,
     proxy: ProxyConfig,
@@ -217,6 +247,7 @@ pub const Config = struct {
     ui: UiConfig,
     export_config: ExportConfig,
     scope: ScopeConfig,
+    fuzzer: FuzzerConfig,
 
     pub fn initDefault(allocator: std.mem.Allocator) !Config {
         const host = try allocator.dupe(u8, "127.0.0.1");
@@ -230,6 +261,15 @@ pub const Config = struct {
 
         const theme = try allocator.dupe(u8, "default");
         errdefer allocator.free(theme);
+
+        const payload_kind = try allocator.dupe(u8, "wordlist");
+        errdefer allocator.free(payload_kind);
+
+        const wordlist_path = try allocator.dupe(u8, "");
+        errdefer allocator.free(wordlist_path);
+
+        const charset = try allocator.dupe(u8, "abcdefghijklmnopqrstuvwxyz0123456789");
+        errdefer allocator.free(charset);
 
         return Config{
             .allocator = allocator,
@@ -264,6 +304,16 @@ pub const Config = struct {
                 .include = try allocator.alloc([]u8, 0),
                 .exclude = try allocator.alloc([]u8, 0),
             },
+            .fuzzer = .{
+                .payload_kind = payload_kind,
+                .wordlist_path = wordlist_path,
+                .numeric_start = 0,
+                .numeric_end = 100,
+                .numeric_step = 1,
+                .charset = charset,
+                .min_length = 1,
+                .max_length = 4,
+            },
         };
     }
 
@@ -278,6 +328,7 @@ pub const Config = struct {
             .ui = try self.ui.clone(allocator),
             .export_config = self.export_config,
             .scope = try self.scope.clone(allocator),
+            .fuzzer = try self.fuzzer.clone(allocator),
         };
     }
 
@@ -287,5 +338,6 @@ pub const Config = struct {
         self.intercept.deinit(self.allocator);
         self.ui.deinit(self.allocator);
         self.scope.deinit(self.allocator);
+        self.fuzzer.deinit(self.allocator);
     }
 };

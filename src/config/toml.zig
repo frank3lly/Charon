@@ -26,6 +26,7 @@ const TableType = enum {
     ui_colors,
     export_table,
     scope,
+    fuzzer,
 };
 
 pub fn parseToml(allocator: std.mem.Allocator, source: []const u8) ParseResult {
@@ -179,6 +180,8 @@ const Parser = struct {
                         self.current_table = .export_table;
                     } else if (std.mem.eql(u8, header_name, "scope")) {
                         self.current_table = .scope;
+                    } else if (std.mem.eql(u8, header_name, "fuzzer")) {
+                        self.current_table = .fuzzer;
                     } else {
                         return self.fail(line_no, idx + 2, "Unknown table header");
                     }
@@ -412,6 +415,33 @@ const Parser = struct {
                     return self.fail(line_no, 1, "Unknown key in [scope]");
                 }
             },
+            .fuzzer => {
+                if (std.mem.eql(u8, key, "payload_kind")) {
+                    const s = try self.parseString(line, val_idx, line_no);
+                    self.allocator.free(self.config.fuzzer.payload_kind);
+                    self.config.fuzzer.payload_kind = s;
+                } else if (std.mem.eql(u8, key, "wordlist_path")) {
+                    const s = try self.parseString(line, val_idx, line_no);
+                    self.allocator.free(self.config.fuzzer.wordlist_path);
+                    self.config.fuzzer.wordlist_path = s;
+                } else if (std.mem.eql(u8, key, "numeric_start")) {
+                    self.config.fuzzer.numeric_start = try self.parseI64(line, val_idx, line_no);
+                } else if (std.mem.eql(u8, key, "numeric_end")) {
+                    self.config.fuzzer.numeric_end = try self.parseI64(line, val_idx, line_no);
+                } else if (std.mem.eql(u8, key, "numeric_step")) {
+                    self.config.fuzzer.numeric_step = try self.parseI64(line, val_idx, line_no);
+                } else if (std.mem.eql(u8, key, "charset")) {
+                    const s = try self.parseString(line, val_idx, line_no);
+                    self.allocator.free(self.config.fuzzer.charset);
+                    self.config.fuzzer.charset = s;
+                } else if (std.mem.eql(u8, key, "min_length")) {
+                    self.config.fuzzer.min_length = try self.parseU8(line, val_idx, line_no);
+                } else if (std.mem.eql(u8, key, "max_length")) {
+                    self.config.fuzzer.max_length = try self.parseU8(line, val_idx, line_no);
+                } else {
+                    return self.fail(line_no, 1, "Unknown key in [fuzzer]");
+                }
+            },
         }
     }
 
@@ -567,6 +597,27 @@ const Parser = struct {
 
         try self.checkNoTrailing(line, end, line_no);
         return std.fmt.parseInt(u64, line[idx..end], 10) catch {
+            return self.fail(line_no, idx + 1, "Integer overflow");
+        };
+    }
+
+    fn parseI64(self: *Parser, line: []const u8, start_idx: usize, line_no: usize) !i64 {
+        var idx = start_idx;
+        while (idx < line.len and (line[idx] == ' ' or line[idx] == '\t')) : (idx += 1) {}
+        if (idx >= line.len) return self.fail(line_no, idx + 1, "Expected integer");
+
+        var end = idx;
+        if (end < line.len and (line[end] == '+' or line[end] == '-')) {
+            end += 1;
+        }
+        const digit_start = end;
+        while (end < line.len and std.ascii.isDigit(line[end])) : (end += 1) {}
+        if (end == digit_start) {
+            return self.fail(line_no, idx + 1, "Expected integer");
+        }
+
+        try self.checkNoTrailing(line, end, line_no);
+        return std.fmt.parseInt(i64, line[idx..end], 10) catch {
             return self.fail(line_no, idx + 1, "Integer overflow");
         };
     }

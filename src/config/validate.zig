@@ -165,5 +165,40 @@ pub fn validateConfig(config: *const Config, check_fs_files: bool) ?ValidationEr
         }
     }
 
+    // 18. Fuzzer config
+    if (!std.mem.eql(u8, config.fuzzer.payload_kind, "wordlist") and
+        !std.mem.eql(u8, config.fuzzer.payload_kind, "numeric") and
+        !std.mem.eql(u8, config.fuzzer.payload_kind, "charset"))
+    {
+        return .{ .key = "fuzzer.payload_kind", .message = "Payload kind must be 'wordlist', 'numeric', or 'charset'" };
+    }
+
+    if (config.fuzzer.wordlist_path.len > 4096) {
+        return .{ .key = "fuzzer.wordlist_path", .message = "Path exceeds 4096 bytes" };
+    }
+    for (config.fuzzer.wordlist_path) |c| {
+        if (c == 0) return .{ .key = "fuzzer.wordlist_path", .message = "Path contains embedded NUL" };
+    }
+
+    if (config.fuzzer.numeric_step == 0) {
+        return .{ .key = "fuzzer.numeric_step", .message = "Numeric step must be non-zero" };
+    }
+    if (config.fuzzer.numeric_step > 0 and config.fuzzer.numeric_start > config.fuzzer.numeric_end) {
+        return .{ .key = "fuzzer.numeric_start", .message = "Numeric start cannot exceed end with positive step" };
+    }
+    if (config.fuzzer.numeric_step < 0 and config.fuzzer.numeric_start < config.fuzzer.numeric_end) {
+        return .{ .key = "fuzzer.numeric_start", .message = "Numeric start cannot be less than end with negative step" };
+    }
+
+    if (config.fuzzer.min_length < 1 or config.fuzzer.min_length > 12) {
+        return .{ .key = "fuzzer.min_length", .message = "Min length must be between 1 and 12" };
+    }
+    if (config.fuzzer.max_length < config.fuzzer.min_length or config.fuzzer.max_length > 12) {
+        return .{ .key = "fuzzer.max_length", .message = "Max length must be between min_length and 12" };
+    }
+    if (config.fuzzer.charset.len == 0) {
+        return .{ .key = "fuzzer.charset", .message = "Charset cannot be empty" };
+    }
+
     return null;
 }

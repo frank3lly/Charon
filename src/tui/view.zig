@@ -241,6 +241,8 @@ pub fn renderFullFrame(
         tele_info.is_fuzzer = true;
         tele_info.fuzzer_state_label = ctrl.model.state.label();
         tele_info.fuzzer_is_wait = (ctrl.model.state == .preparing_baseline or ctrl.model.state == .running or ctrl.model.state == .cancelling);
+        tele_info.fuzzer_is_indexing = ctrl.isIndexing();
+        tele_info.fuzzer_indexing_lines = ctrl.getIndexingLineCount();
         tele_info.fuzzer_completed = ctrl.model.results.committed_snapshot;
         tele_info.fuzzer_total = ctrl.model.results.committed_snapshot;
         tele_info.fuzzer_active_workers = ctrl.model.concurrency;

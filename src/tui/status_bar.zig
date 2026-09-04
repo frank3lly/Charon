@@ -34,10 +34,12 @@ pub const TelemetryInfo = struct {
     is_exporting: bool = false,
     export_count: usize = 0,
 
-    // Fuzzer telemetry (Spec 301 Section 7)
+    // Fuzzer telemetry (Spec 301 Section 7, Spec 304 Section 8)
     is_fuzzer: bool = false,
     fuzzer_state_label: []const u8 = "Draft",
     fuzzer_is_wait: bool = false,
+    fuzzer_is_indexing: bool = false,
+    fuzzer_indexing_lines: u64 = 0,
     fuzzer_completed: u64 = 0,
     fuzzer_total: u64 = 0,
     fuzzer_active_workers: u8 = 10,
@@ -63,7 +65,14 @@ pub fn renderTelemetryBar(writer: anytype, width: u16, info: TelemetryInfo) !voi
     try writer.writeAll(Theme.SURFACE_ACTIVE);
 
     // 1. Mode pill
-    if (info.is_fuzzer and info.fuzzer_is_wait) {
+    if (info.is_fuzzer and info.fuzzer_is_indexing) {
+        var wait_buf: [64]u8 = undefined;
+        const pill = std.fmt.bufPrint(&wait_buf, " WAIT Indexing wordlist: {d} lines ", .{info.fuzzer_indexing_lines}) catch " WAIT Indexing wordlist ";
+        try writer.writeAll(Theme.FG_INFO ++ Theme.BG ++ Theme.BOLD);
+        try writer.writeAll(pill);
+        try writer.writeAll(Theme.RESET ++ Theme.SURFACE_ACTIVE);
+        printed_cols += pill.len;
+    } else if (info.is_fuzzer and info.fuzzer_is_wait) {
         const pill = "  WAIT  ";
         try writer.writeAll(Theme.FG_INFO ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
         printed_cols += pill.len;

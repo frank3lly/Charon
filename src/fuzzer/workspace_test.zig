@@ -475,3 +475,111 @@ test "AC11: Leak-free deinitialization from every AttackState" {
         ctrl.deinit();
     }
 }
+
+// =============================================================================
+// Spec 304: Controller payload sources and asynchronous candidate indexing
+// =============================================================================
+test "Spec 304: Controller payload source setters and getPayloadSource" {
+    var ctrl = try FuzzerController.init(testing.allocator);
+    defer ctrl.deinit();
+
+    var scratch = controller.payload_mod.PayloadScratch{};
+
+    // 1. Numeric range
+    try ctrl.setNumericRange(10, 20, 2);
+    try testing.expectEqual(model.PayloadKind.numeric_range, ctrl.model.payload_kind);
+    {
+        var src = try ctrl.getPayloadSource(testing.allocator);
+        defer src.deinit(testing.allocator);
+        try testing.expectEqual(@as(u64, 6), src.count());
+        try testing.expectEqualStrings("10", (try src.readAt(0, &scratch)).bytes);
+        try testing.expectEqualStrings("20", (try src.readAt(5, &scratch)).bytes);
+    }
+
+    // 2. Charset
+    try ctrl.setCharset("0123456789ABCDEF", 1, 2);
+    try testing.expectEqual(model.PayloadKind.charset, ctrl.model.payload_kind);
+    {
+        var src = try ctrl.getPayloadSource(testing.allocator);
+        defer src.deinit(testing.allocator);
+        // 16^1 + 16^2 = 16 + 256 = 272
+        try testing.expectEqual(@as(u64, 272), src.count());
+        try testing.expectEqualStrings("0", (try src.readAt(0, &scratch)).bytes);
+        try testing.expectEqualStrings("F", (try src.readAt(15, &scratch)).bytes);
+        try testing.expectEqualStrings("00", (try src.readAt(16, &scratch)).bytes);
+        try testing.expectEqualStrings("FF", (try src.readAt(271, &scratch)).bytes);
+    }
+
+    // 3. Wordlist (async indexing and polling)
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const file_name = "words.txt";
+    try tmp_dir.dir.writeFile(.{ .sub_path = file_name, .data = "admin\nroot\nguest\n" });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs_path = try tmp_dir.dir.realpath(file_name, &path_buf);
+
+    try ctrl.startIndexingWordlist(abs_path);
+
+    // Wait until done and poll
+    while (ctrl.isIndexing()) {
+        std.time.sleep(1 * std.time.ns_per_ms);
+    }
+    const poll_err = ctrl.pollIndexing();
+    try testing.expect(poll_err == null);
+
+    try testing.expectEqual(model.PayloadKind.wordlist, ctrl.model.payload_kind);
+    {
+        var src = try ctrl.getPayloadSource(testing.allocator);
+        defer src.deinit(testing.allocator);
+        try testing.expectEqual(@as(u64, 3), src.count());
+        try testing.expectEqualStrings("admin", (try src.readAt(0, &scratch)).bytes);
+        try testing.expectEqualStrings("root", (try src.readAt(1, &scratch)).bytes);
+        try testing.expectEqualStrings("guest", (try src.readAt(2, &scratch)).bytes);
+    }
+}
+
+test "Spec 304: App commands /payloads and :set fuzzer" {
+    var app = try App.init(testing.allocator, 8080);
+    defer app.deinit();
+
+    const fuzzer_ctrl = app.fuzzer_controller orelse return error.TestUnexpectedResult;
+
+    // 1. /payloads range
+    const range_args = [_][]const u8{ "range", "5", "25", "5" };
+    const res1 = app.executeAction(.{
+        .id = .fuzzer_load_wordlist,
+        .args = &range_args,
+    });
+    try testing.expect(res1 == .ok);
+    try testing.expectEqual(model.PayloadKind.numeric_range, fuzzer_ctrl.model.payload_kind);
+
+    // 2. /payloads charset
+    const charset_args = [_][]const u8{ "charset", "xyz", "1", "3" };
+    const res2 = app.executeAction(.{
+        .id = .fuzzer_load_wordlist,
+        .args = &charset_args,
+    });
+    try testing.expect(res2 == .ok);
+    try testing.expectEqual(model.PayloadKind.charset, fuzzer_ctrl.model.payload_kind);
+
+    // 3. :set fuzzer.numeric_start -100
+    const set_args1 = [_][]const u8{ "fuzzer.numeric_start", "-100" };
+    const res3 = app.executeAction(.{
+        .id = .config_set,
+        .args = &set_args1,
+    });
+    try testing.expect(res3 == .ok);
+    try testing.expectEqual(@as(i64, -100), app.config.fuzzer.numeric_start);
+
+    // 4. :set rejected during active attack
+    fuzzer_ctrl.model.state = .running;
+    const set_args2 = [_][]const u8{ "fuzzer.numeric_end", "200" };
+    const res4 = app.executeAction(.{
+        .id = .config_set,
+        .args = &set_args2,
+    });
+    try testing.expect(res4 == .err);
+    fuzzer_ctrl.model.state = .draft;
+}

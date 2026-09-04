@@ -278,3 +278,46 @@ test "spec 205: command history eviction at 100 limit" {
     try std.testing.expectEqualStrings(":cmd 1", hist.entries[0].text());
     try std.testing.expectEqualStrings(":cmd 100", hist.entries[99].text());
 }
+
+test "spec 304: /payloads command arity and subcommands" {
+    var scratch: [512]u8 = undefined;
+    const ctx = ActionContext{
+        .workspace = .fuzzer,
+        .fuzzer_state = .draft,
+    };
+
+    // 0 args
+    const res_zero = command.parseCommand("/payloads", ctx, &scratch);
+    try std.testing.expect(res_zero == .ok);
+    try std.testing.expectEqual(ActionId.fuzzer_load_wordlist, res_zero.ok.id);
+    try std.testing.expectEqual(@as(usize, 0), res_zero.ok.args.len);
+
+    // wordlist
+    const res_wl = command.parseCommand("/payloads wordlist /tmp/test.txt", ctx, &scratch);
+    try std.testing.expect(res_wl == .ok);
+    try std.testing.expectEqual(ActionId.fuzzer_load_wordlist, res_wl.ok.id);
+    try std.testing.expectEqual(@as(usize, 2), res_wl.ok.args.len);
+    try std.testing.expectEqualStrings("wordlist", res_wl.ok.args[0]);
+    try std.testing.expectEqualStrings("/tmp/test.txt", res_wl.ok.args[1]);
+
+    // range
+    const res_rng = command.parseCommand("/payloads range 1 100 2", ctx, &scratch);
+    try std.testing.expect(res_rng == .ok);
+    try std.testing.expectEqual(ActionId.fuzzer_load_wordlist, res_rng.ok.id);
+    try std.testing.expectEqual(@as(usize, 4), res_rng.ok.args.len);
+    try std.testing.expectEqualStrings("range", res_rng.ok.args[0]);
+    try std.testing.expectEqualStrings("1", res_rng.ok.args[1]);
+    try std.testing.expectEqualStrings("100", res_rng.ok.args[2]);
+    try std.testing.expectEqualStrings("2", res_rng.ok.args[3]);
+
+    // charset
+    const res_cs = command.parseCommand("/payloads charset abc 1 3", ctx, &scratch);
+    try std.testing.expect(res_cs == .ok);
+    try std.testing.expectEqual(ActionId.fuzzer_load_wordlist, res_cs.ok.id);
+    try std.testing.expectEqual(@as(usize, 4), res_cs.ok.args.len);
+    try std.testing.expectEqualStrings("charset", res_cs.ok.args[0]);
+    try std.testing.expectEqualStrings("abc", res_cs.ok.args[1]);
+    try std.testing.expectEqualStrings("1", res_cs.ok.args[2]);
+    try std.testing.expectEqualStrings("3", res_cs.ok.args[3]);
+}
+

@@ -68,20 +68,6 @@ pub const AttackState = enum {
     }
 };
 
-pub const PayloadKind = enum {
-    wordlist,
-    numeric_range,
-    charset,
-
-    pub fn label(self: PayloadKind) []const u8 {
-        return switch (self) {
-            .wordlist => "Wordlist",
-            .numeric_range => "Numeric Range",
-            .charset => "Character Set",
-        };
-    }
-};
-
 pub const position = @import("position.zig");
 pub const template = @import("template.zig");
 pub const Position = position.Position;
@@ -93,6 +79,12 @@ pub const payload_mod = @import("payload/mod.zig");
 pub const plan_mod = @import("plan.zig");
 pub const PayloadError = payload_mod.PayloadError;
 pub const AttackError = plan_mod.AttackError;
+pub const PayloadKind = payload_mod.PayloadKind;
+pub const WordlistConfig = payload_mod.WordlistConfig;
+pub const NumericSource = payload_mod.NumericSource;
+pub const CharsetSource = payload_mod.CharsetSource;
+pub const PayloadConfig = payload_mod.PayloadConfig;
+pub const PayloadSource = payload_mod.PayloadSource;
 
 pub const ResultError = error{
     ResultSpoolCorrupt,
@@ -120,38 +112,6 @@ pub const FuzzerWorkspaceError = error{
     OutOfBounds,
 } || TemplateError || PayloadError || AttackError || ResultError ||
     std.mem.Allocator.Error;
-
-pub const WordlistConfig = struct {
-    path: ?[]u8 = null,
-};
-
-pub const NumericSource = struct {
-    start: i64 = 0,
-    end: i64 = 100,
-    step: i64 = 1,
-};
-
-pub const CharsetSource = struct {
-    charset: []const u8 = "abcdefghijklmnopqrstuvwxyz",
-    min_len: usize = 1,
-    max_len: usize = 3,
-};
-
-pub const PayloadConfig = union(PayloadKind) {
-    wordlist: WordlistConfig,
-    numeric_range: NumericSource,
-    charset: CharsetSource,
-
-    pub fn deinit(self: *PayloadConfig, allocator: std.mem.Allocator) void {
-        switch (self.*) {
-            .wordlist => |*wl| {
-                if (wl.path) |p| allocator.free(p);
-                wl.path = null;
-            },
-            else => {},
-        }
-    }
-};
 
 pub const AttackRuntime = @import("attack_runtime.zig").AttackRuntime;
 
