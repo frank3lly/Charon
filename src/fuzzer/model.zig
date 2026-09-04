@@ -89,33 +89,10 @@ pub const CompiledTemplate = template.CompiledTemplate;
 pub const TemplateError = template.TemplateError;
 pub const TemplateDiagnostic = template.TemplateDiagnostic;
 
-pub const PayloadError = error{
-    EmptySource,
-    InvalidUtf8,
-    ContainsNul,
-    PayloadTooLong,
-    TooManyPayloads,
-    FileTooLarge,
-    FileChanged,
-    InvalidRange,
-    RangeOverflow,
-    EmptyCharset,
-    DuplicateCharacter,
-    InvalidLength,
-    UnsupportedFileType,
-    IndexCorrupt,
-};
-
-pub const AttackError = error{
-    InvalidState,
-    NoPositions,
-    EmptyPayloadSource,
-    TooManyRequests,
-    CountOverflow,
-    WorkerSpawnFailed,
-    QueueClosed,
-    AttackIdExhausted,
-};
+pub const payload_mod = @import("payload/mod.zig");
+pub const plan_mod = @import("plan.zig");
+pub const PayloadError = payload_mod.PayloadError;
+pub const AttackError = plan_mod.AttackError;
 
 pub const ResultError = error{
     ResultSpoolCorrupt,
@@ -176,10 +153,7 @@ pub const PayloadConfig = union(PayloadKind) {
     }
 };
 
-pub const AttackRuntime = struct {
-    // Stage 303 will populate runtime
-    state: AttackState = .draft,
-};
+pub const AttackRuntime = @import("attack_runtime.zig").AttackRuntime;
 
 pub const SortKey = enum {
     ordinal,
@@ -313,7 +287,7 @@ pub const FuzzerModel = struct {
             self.confirmation = null;
         }
         if (self.runtime) |rt| {
-            self.allocator.destroy(rt);
+            rt.destroy();
             self.runtime = null;
         }
     }

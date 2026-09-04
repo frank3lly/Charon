@@ -413,16 +413,25 @@ pub const FuzzerController = struct {
 
     pub fn pauseAttack(self: *FuzzerController) FuzzerWorkspaceError!void {
         if (self.model.state != .running) return error.InvalidState;
+        if (self.model.runtime) |rt| {
+            rt.pause() catch return error.InvalidState;
+        }
         self.model.state = .paused;
     }
 
     pub fn resumeAttack(self: *FuzzerController) FuzzerWorkspaceError!void {
         if (self.model.state != .paused) return error.InvalidState;
+        if (self.model.runtime) |rt| {
+            rt.@"resume"() catch return error.InvalidState;
+        }
         self.model.state = .running;
     }
 
     pub fn cancelAttack(self: *FuzzerController) FuzzerWorkspaceError!void {
         if (!self.model.state.isActive()) return error.InvalidState;
+        if (self.model.runtime) |rt| {
+            rt.cancel();
+        }
         self.model.state = .cancelled;
     }
 

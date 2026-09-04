@@ -27,6 +27,37 @@ pub const Confirmation = model.Confirmation;
 pub const FuzzerController = controller.FuzzerController;
 pub const ConfigField = controller.ConfigField;
 
+pub const payload = @import("payload/mod.zig");
+pub const plan = @import("plan.zig");
+pub const job_queue = @import("job_queue.zig");
+pub const rate_limiter = @import("rate_limiter.zig");
+pub const result_ring = @import("result_ring.zig");
+pub const worker = @import("worker.zig");
+pub const dispatcher = @import("dispatcher.zig");
+pub const attack_runtime = @import("attack_runtime.zig");
+
+pub const AttackPlan = plan.AttackPlan;
+pub const createPlan = plan.createPlan;
+pub const PreparedTarget = plan.PreparedTarget;
+pub const WorkerErrorCode = plan.WorkerErrorCode;
+pub const Job = job_queue.Job;
+pub const JobQueue = job_queue.JobQueue;
+pub const RateLimiter = rate_limiter.RateLimiter;
+pub const ControlState = rate_limiter.ControlState;
+pub const Phase = rate_limiter.Phase;
+pub const WakePipe = result_ring.WakePipe;
+pub const ResultRing = result_ring.ResultRing;
+pub const ResultOutcome = result_ring.ResultOutcome;
+pub const ResultEnvelope = result_ring.ResultEnvelope;
+pub const BaselineHttp = result_ring.BaselineHttp;
+pub const BaselineEnvelope = result_ring.BaselineEnvelope;
+pub const WorkerFatal = result_ring.WorkerFatal;
+pub const WorkerMessage = result_ring.WorkerMessage;
+pub const Worker = worker.Worker;
+pub const ResultSpool = dispatcher.ResultSpool;
+pub const AttackRuntime = attack_runtime.AttackRuntime;
+pub const Counters = attack_runtime.Counters;
+
 test {
     std.testing.refAllDecls(@This());
     _ = model;
@@ -34,7 +65,16 @@ test {
     _ = position;
     _ = template;
     _ = substitute;
+    _ = payload;
+    _ = plan;
+    _ = job_queue;
+    _ = rate_limiter;
+    _ = result_ring;
+    _ = worker;
+    _ = dispatcher;
+    _ = attack_runtime;
     _ = @import("workspace_test.zig");
     _ = @import("position_test.zig");
+    _ = @import("attack_test.zig");
 }
 
