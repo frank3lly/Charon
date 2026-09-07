@@ -120,7 +120,7 @@ pub fn renderTelemetryBar(writer: anytype, width: u16, info: TelemetryInfo) !voi
             },
             .search => {
                 const pill = " SEARCH ";
-                try writer.writeAll("\x1b[48;2;115;169;223m" ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+                try writer.writeAll(Theme.INFO_BG ++ Theme.BG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
                 printed_cols += pill.len;
             },
             .wait => {

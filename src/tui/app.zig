@@ -67,6 +67,7 @@ pub const App = struct {
     export_manager: @import("../export/mod.zig").ExportManager,
     export_status_buf: ?[]u8 = null,
     config: @import("../config/mod.zig").Config,
+    theme_manager: @import("theme.zig").ThemeManager,
     fuzzer_controller: ?*@import("../fuzzer/controller.zig").FuzzerController = null,
     clipboard_output_queue: clipboard.OutputQueue,
     proxy_request_viewer: selection.Viewer,
@@ -102,6 +103,14 @@ pub const App = struct {
         var rep_res_v = try selection.Viewer.init(allocator, "");
         errdefer rep_res_v.deinit();
 
+        var cfg = try @import("../config/mod.zig").Config.initDefault(allocator);
+        errdefer cfg.deinit();
+
+        const theme_mod = @import("theme.zig");
+        const theme_mode = theme_mod.ColorMode.fromString(cfg.ui.color_mode) orelse .auto;
+        var theme_mgr = try theme_mod.ThemeManager.init(allocator, cfg.ui.theme, theme_mode);
+        errdefer theme_mgr.deinit(allocator);
+
         return .{
             .allocator = allocator,
             .terminal = try Terminal.init(),
@@ -135,7 +144,8 @@ pub const App = struct {
             .confirmation_prompt = null,
             .export_manager = @import("../export/mod.zig").ExportManager.init(allocator),
             .export_status_buf = null,
-            .config = try @import("../config/mod.zig").Config.initDefault(allocator),
+            .config = cfg,
+            .theme_manager = theme_mgr,
             .fuzzer_controller = fuzzer_ctrl,
             .clipboard_output_queue = clip_q,
             .proxy_request_viewer = proxy_req_v,
@@ -175,6 +185,7 @@ pub const App = struct {
         self.proxy_response_viewer.deinit();
         self.repeater_response_viewer.deinit();
         self.export_manager.deinit();
+        self.theme_manager.deinit(self.allocator);
         self.config.deinit();
     }
 
@@ -1115,6 +1126,33 @@ pub const App = struct {
                     return .{ .err = .{ .message = "CA path changes require restart" } };
                 }
 
+                if (std.mem.eql(u8, key, "ui.color_mode")) {
+                    const mode = @import("theme.zig").ColorMode.fromString(val) orelse {
+                        return .{ .err = .{ .message = "Invalid color_mode (expected auto, truecolor, ansi256, ansi16, mono)" } };
+                    };
+                    self.theme_manager.setColorMode(mode);
+                    self.allocator.free(self.config.ui.color_mode);
+                    self.config.ui.color_mode = self.allocator.dupe(u8, val) catch return .{ .err = .{ .message = "Out of memory" } };
+                    const msg = std.fmt.bufPrint(&self.diag_msg_buf, "Theme: {s} ({s})", .{
+                        self.theme_manager.active_theme.name,
+                        @tagName(self.theme_manager.active_mode),
+                    }) catch return .{ .err = .{ .message = "Buffer overflow" } };
+                    return .{ .ok = msg };
+                }
+
+                if (std.mem.eql(u8, key, "ui.theme")) {
+                    self.theme_manager.setTheme(val) catch {
+                        return .{ .err = .{ .message = "Unknown theme" } };
+                    };
+                    self.allocator.free(self.config.ui.theme);
+                    self.config.ui.theme = self.allocator.dupe(u8, self.theme_manager.active_theme.name) catch return .{ .err = .{ .message = "Out of memory" } };
+                    const msg = std.fmt.bufPrint(&self.diag_msg_buf, "Theme: {s} ({s})", .{
+                        self.theme_manager.active_theme.name,
+                        @tagName(self.theme_manager.active_mode),
+                    }) catch return .{ .err = .{ .message = "Buffer overflow" } };
+                    return .{ .ok = msg };
+                }
+
                 if (std.mem.startsWith(u8, key, "ui.colors.")) {
                     const token_name = key[10..];
                     if (val.len != 7 or val[0] != '#') {
@@ -1269,12 +1307,20 @@ pub const App = struct {
                 return .{ .ok = "Proxy port updated" };
             },
             .theme_select => {
-                if (request.args.len == 0 or std.mem.eql(u8, request.args[0], "default")) {
-                    self.config.ui.colors = @import("../config/mod.zig").UiColorsConfig{};
-                    return .{ .ok = "Default theme restored" };
-                } else {
-                    return .{ .err = .{ .message = "Unknown theme" } };
+                if (request.args.len == 0) {
+                    return .{ .err = .{ .message = "Usage: :theme <name>" } };
                 }
+                const name = request.args[0];
+                self.theme_manager.setTheme(name) catch {
+                    return .{ .err = .{ .message = "Unknown theme" } };
+                };
+                self.allocator.free(self.config.ui.theme);
+                self.config.ui.theme = self.allocator.dupe(u8, self.theme_manager.active_theme.name) catch return .{ .err = .{ .message = "Out of memory" } };
+                const msg = std.fmt.bufPrint(&self.diag_msg_buf, "Theme: {s} ({s})", .{
+                    self.theme_manager.active_theme.name,
+                    @tagName(self.theme_manager.active_mode),
+                }) catch return .{ .err = .{ .message = "Buffer overflow" } };
+                return .{ .ok = msg };
             },
             .export_har => {
                 if (request.args.len == 0) return .{ .err = .{ .message = "Usage: :export har <path>" } };

@@ -303,3 +303,131 @@ test "Config: reload capacity checks and CA path immutability" {
         },
     }
 }
+
+test "Config: Stage-200 migration aliases and duplicate detection" {
+    const allocator = std.testing.allocator;
+
+    // 1. Valid migration aliases in [ui.colors]
+    const valid_doc =
+        \\[ui]
+        \\theme = "dark"
+        \\color_mode = "ansi256"
+        \\
+        \\[ui.colors]
+        \\surface = "#112233"
+        \\accent_strong = "#445566"
+        \\muted = "#778899"
+        \\danger = "#aabbcc"
+        \\selection = "#ddeeff"
+    ;
+    const res = toml.parseToml(allocator, valid_doc);
+    switch (res) {
+        .ok => |*cfg| {
+            var c = cfg.*;
+            defer c.deinit();
+            try std.testing.expectEqualStrings("#112233", &c.ui.colors.surface);
+            try std.testing.expectEqualStrings("#112233", &c.ui.colors.panel);
+            try std.testing.expectEqualStrings("#445566", &c.ui.colors.accent_strong);
+            try std.testing.expectEqualStrings("#445566", &c.ui.colors.border_focus);
+            try std.testing.expectEqualStrings("#778899", &c.ui.colors.muted);
+            try std.testing.expectEqualStrings("#778899", &c.ui.colors.text_muted);
+            try std.testing.expectEqualStrings("#aabbcc", &c.ui.colors.danger);
+            try std.testing.expectEqualStrings("#aabbcc", &c.ui.colors.error_color);
+            try std.testing.expectEqualStrings("#ddeeff", &c.ui.colors.selection);
+            try std.testing.expectEqualStrings("#ddeeff", &c.ui.colors.selection_bg);
+            try std.testing.expect(validate.validateConfig(&c, false) == null);
+        },
+        .err => return error.TestUnexpectedResult,
+    }
+
+    // 2. Duplicate old and new alias collision: panel and surface
+    const dup_doc =
+        \\[ui.colors]
+        \\panel = "#111111"
+        \\surface = "#222222"
+    ;
+    const dup_res = toml.parseToml(allocator, dup_doc);
+    switch (dup_res) {
+        .ok => |*c| {
+            var cand = c.*;
+            cand.deinit();
+            return error.TestUnexpectedResult;
+        },
+        .err => |e| {
+            try std.testing.expect(std.mem.containsAtLeast(u8, e.message, 1, "Duplicate color key"));
+        },
+    }
+}
+
+test "Config: Custom themes parsing and validation" {
+    const allocator = std.testing.allocator;
+
+    const doc =
+        \\[ui]
+        \\theme = "ocean"
+        \\color_mode = "truecolor"
+        \\
+        \\[ui.themes.ocean]
+        \\extends = "dark"
+        \\
+        \\[ui.themes.ocean.colors]
+        \\bg = "#001018"
+        \\accent = "#22aacc"
+    ;
+
+    const res = toml.parseToml(allocator, doc);
+    switch (res) {
+        .ok => |*cfg| {
+            var c = cfg.*;
+            defer c.deinit();
+            try std.testing.expectEqualStrings("ocean", c.ui.theme);
+            try std.testing.expectEqualStrings("truecolor", c.ui.color_mode);
+            try std.testing.expectEqual(@as(usize, 1), c.ui.custom_themes.len);
+            try std.testing.expectEqualStrings("ocean", c.ui.custom_themes[0].name);
+            try std.testing.expectEqualStrings("dark", c.ui.custom_themes[0].extends);
+            try std.testing.expectEqualStrings("#001018", &c.ui.custom_themes[0].colors[0].?);
+            try std.testing.expect(validate.validateConfig(&c, false) == null);
+        },
+        .err => return error.TestUnexpectedResult,
+    }
+
+    // Validation failures:
+    var default_cfg = try Config.initDefault(allocator);
+    defer default_cfg.deinit();
+
+    // 1. Reserved theme name
+    var reserved_ct = [1]config_mod.model.CustomThemeConfig{.{
+        .name = @constCast("gruvbox"),
+        .extends = @constCast("dark"),
+    }};
+    default_cfg.ui.custom_themes = &reserved_ct;
+    try std.testing.expect(validate.validateConfig(&default_cfg, false) != null);
+
+    // 2. Invalid theme name (uppercase / special char)
+    var invalid_name_ct = [1]config_mod.model.CustomThemeConfig{.{
+        .name = @constCast("OceanTheme"),
+        .extends = @constCast("dark"),
+    }};
+    default_cfg.ui.custom_themes = &invalid_name_ct;
+    try std.testing.expect(validate.validateConfig(&default_cfg, false) != null);
+
+    // 3. Invalid extends (custom-to-custom or unknown)
+    var invalid_ext_ct = [1]config_mod.model.CustomThemeConfig{.{
+        .name = @constCast("ocean"),
+        .extends = @constCast("nord"),
+    }};
+    default_cfg.ui.custom_themes = &invalid_ext_ct;
+    try std.testing.expect(validate.validateConfig(&default_cfg, false) != null);
+
+    // 4. Invalid hex color
+    var invalid_hex_ct = [1]config_mod.model.CustomThemeConfig{.{
+        .name = @constCast("ocean"),
+        .extends = @constCast("dark"),
+        .colors = [_]?[7]u8{ "#0011ZZ".* } ++ [_]?[7]u8{null} ** 21,
+    }};
+    default_cfg.ui.custom_themes = &invalid_hex_ct;
+    try std.testing.expect(validate.validateConfig(&default_cfg, false) != null);
+
+    // Reset custom themes
+    default_cfg.ui.custom_themes = &.{};
+}

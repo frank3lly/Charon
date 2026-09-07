@@ -2,6 +2,9 @@ const std = @import("std");
 const model = @import("model.zig");
 const Config = model.Config;
 const InterceptRuleConfig = model.InterceptRuleConfig;
+const CustomThemeConfig = model.CustomThemeConfig;
+const theme_mod = @import("../tui/theme.zig");
+const Role = theme_mod.Role;
 
 pub const TomlError = struct {
     line: usize,
@@ -14,6 +17,12 @@ pub const ParseResult = union(enum) {
     err: TomlError,
 };
 
+const CustomThemeBuilder = struct {
+    name: []u8,
+    extends: ?[]u8 = null,
+    colors: [22]?[7]u8 = [_]?[7]u8{null} ** 22,
+};
+
 const TableType = enum {
     none,
     proxy,
@@ -24,6 +33,8 @@ const TableType = enum {
     repeater,
     ui,
     ui_colors,
+    ui_theme,
+    ui_theme_colors,
     export_table,
     scope,
     fuzzer,
@@ -44,6 +55,22 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8) ParseResult {
     return .{ .ok = p.config };
 }
 
+fn mapLegacyColorKey(key: []const u8) ?Role {
+    if (std.mem.eql(u8, key, "panel") or std.mem.eql(u8, key, "surface")) return .surface;
+    if (std.mem.eql(u8, key, "border_focus") or std.mem.eql(u8, key, "accent_strong")) return .accent_strong;
+    if (std.mem.eql(u8, key, "text_muted") or std.mem.eql(u8, key, "muted")) return .muted;
+    if (std.mem.eql(u8, key, "error") or std.mem.eql(u8, key, "error_color") or std.mem.eql(u8, key, "danger")) return .danger;
+    if (std.mem.eql(u8, key, "selection_bg") or std.mem.eql(u8, key, "selection")) return .selection;
+    if (std.mem.eql(u8, key, "bg")) return .bg;
+    if (std.mem.eql(u8, key, "border")) return .border;
+    if (std.mem.eql(u8, key, "text")) return .text;
+    if (std.mem.eql(u8, key, "accent")) return .accent;
+    if (std.mem.eql(u8, key, "success")) return .success;
+    if (std.mem.eql(u8, key, "warning")) return .warning;
+    if (std.mem.eql(u8, key, "selection_text")) return .selection_text;
+    return Role.fromString(key);
+}
+
 const Parser = struct {
     allocator: std.mem.Allocator,
     config: Config,
@@ -51,6 +78,9 @@ const Parser = struct {
     current_table: TableType = .none,
     current_rule: ?InterceptRuleConfig = null,
     rules_list: std.ArrayList(InterceptRuleConfig),
+    custom_theme_builders: std.ArrayList(CustomThemeBuilder),
+    current_custom_theme_idx: usize = 0,
+    seen_ui_colors_mask: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator) Parser {
         return .{
@@ -60,6 +90,9 @@ const Parser = struct {
             .current_table = .none,
             .current_rule = null,
             .rules_list = std.ArrayList(InterceptRuleConfig).init(allocator),
+            .custom_theme_builders = std.ArrayList(CustomThemeBuilder).init(allocator),
+            .current_custom_theme_idx = 0,
+            .seen_ui_colors_mask = 0,
         };
     }
 
@@ -68,6 +101,25 @@ const Parser = struct {
         if (self.current_rule) |*cr| cr.deinit(self.allocator);
         for (self.rules_list.items) |*r| r.deinit(self.allocator);
         self.rules_list.deinit();
+        for (self.custom_theme_builders.items) |*b| {
+            self.allocator.free(b.name);
+            if (b.extends) |ext| self.allocator.free(ext);
+        }
+        self.custom_theme_builders.deinit();
+    }
+
+    fn getOrCreateThemeBuilder(self: *Parser, name: []const u8) !usize {
+        for (self.custom_theme_builders.items, 0..) |*b, i| {
+            if (std.mem.eql(u8, b.name, name)) return i;
+        }
+        const owned_name = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned_name);
+        try self.custom_theme_builders.append(.{
+            .name = owned_name,
+            .extends = null,
+            .colors = [_]?[7]u8{null} ** 22,
+        });
+        return self.custom_theme_builders.items.len - 1;
     }
 
     fn fail(self: *Parser, line: usize, col: usize, msg: []const u8) error{ ParseFailed, OutOfMemory } {
@@ -177,6 +229,25 @@ const Parser = struct {
                         self.current_table = .ui;
                     } else if (std.mem.eql(u8, header_name, "ui.colors")) {
                         self.current_table = .ui_colors;
+                        self.seen_ui_colors_mask = 0;
+                    } else if (std.mem.startsWith(u8, header_name, "ui.themes.")) {
+                        const sub = header_name["ui.themes.".len ..];
+                        if (std.mem.endsWith(u8, sub, ".colors")) {
+                            const th_name = sub[0 .. sub.len - ".colors".len];
+                            if (th_name.len == 0 or std.mem.indexOfScalar(u8, th_name, '.') != null) {
+                                return self.fail(line_no, idx + 2, "Unknown table header");
+                            }
+                            const builder_idx = try self.getOrCreateThemeBuilder(th_name);
+                            self.current_table = .ui_theme_colors;
+                            self.current_custom_theme_idx = builder_idx;
+                        } else {
+                            if (sub.len == 0 or std.mem.indexOfScalar(u8, sub, '.') != null) {
+                                return self.fail(line_no, idx + 2, "Unknown table header");
+                            }
+                            const builder_idx = try self.getOrCreateThemeBuilder(sub);
+                            self.current_table = .ui_theme;
+                            self.current_custom_theme_idx = builder_idx;
+                        }
                     } else if (std.mem.eql(u8, header_name, "export")) {
                         self.current_table = .export_table;
                     } else if (std.mem.eql(u8, header_name, "scope")) {
@@ -232,6 +303,26 @@ const Parser = struct {
             self.allocator.free(self.config.intercept.rules);
             self.config.intercept.rules = try self.rules_list.toOwnedSlice();
         }
+
+        if (self.custom_theme_builders.items.len > 0) {
+            var ct_list = std.ArrayList(CustomThemeConfig).init(self.allocator);
+            errdefer {
+                for (ct_list.items) |*ct| ct.deinit(self.allocator);
+                ct_list.deinit();
+            }
+            for (self.custom_theme_builders.items) |*b| {
+                const ext = if (b.extends) |e| e else try self.allocator.dupe(u8, "");
+                try ct_list.append(.{
+                    .name = b.name,
+                    .extends = ext,
+                    .colors = b.colors,
+                });
+            }
+            self.custom_theme_builders.clearRetainingCapacity();
+            self.allocator.free(self.config.ui.custom_themes);
+            self.config.ui.custom_themes = try ct_list.toOwnedSlice();
+        }
+        self.custom_theme_builders.deinit();
     }
 
     fn checkNoTrailing(self: *Parser, line: []const u8, start_idx: usize, line_no: usize) !void {
@@ -341,6 +432,10 @@ const Parser = struct {
                     const s = try self.parseString(line, val_idx, line_no);
                     self.allocator.free(self.config.ui.theme);
                     self.config.ui.theme = s;
+                } else if (std.mem.eql(u8, key, "color_mode")) {
+                    const s = try self.parseString(line, val_idx, line_no);
+                    self.allocator.free(self.config.ui.color_mode);
+                    self.config.ui.color_mode = s;
                 } else if (std.mem.eql(u8, key, "compact_width")) {
                     self.config.ui.compact_width = try self.parseU16(line, val_idx, line_no);
                 } else if (std.mem.eql(u8, key, "minimum_width")) {
@@ -357,36 +452,89 @@ const Parser = struct {
                 if (s.len != 7 or s[0] != '#') {
                     return self.fail(line_no, val_idx + 1, "Color must be #RRGGBB hex");
                 }
+                for (s[1..7]) |c| {
+                    if (!std.ascii.isHex(c)) {
+                        return self.fail(line_no, val_idx + 1, "Color must contain valid hexadecimal characters");
+                    }
+                }
                 var hex_buf: [7]u8 = undefined;
                 @memcpy(&hex_buf, s[0..7]);
 
-                if (std.mem.eql(u8, key, "bg")) {
-                    self.config.ui.colors.bg = hex_buf;
-                } else if (std.mem.eql(u8, key, "panel")) {
-                    self.config.ui.colors.panel = hex_buf;
-                } else if (std.mem.eql(u8, key, "border")) {
-                    self.config.ui.colors.border = hex_buf;
-                } else if (std.mem.eql(u8, key, "border_focus")) {
-                    self.config.ui.colors.border_focus = hex_buf;
-                } else if (std.mem.eql(u8, key, "text")) {
-                    self.config.ui.colors.text = hex_buf;
-                } else if (std.mem.eql(u8, key, "text_muted")) {
-                    self.config.ui.colors.text_muted = hex_buf;
-                } else if (std.mem.eql(u8, key, "accent")) {
-                    self.config.ui.colors.accent = hex_buf;
-                } else if (std.mem.eql(u8, key, "success")) {
-                    self.config.ui.colors.success = hex_buf;
-                } else if (std.mem.eql(u8, key, "warning")) {
-                    self.config.ui.colors.warning = hex_buf;
-                } else if (std.mem.eql(u8, key, "error")) {
-                    self.config.ui.colors.error_color = hex_buf;
-                } else if (std.mem.eql(u8, key, "selection_bg")) {
-                    self.config.ui.colors.selection_bg = hex_buf;
-                } else if (std.mem.eql(u8, key, "selection_text")) {
-                    self.config.ui.colors.selection_text = hex_buf;
-                } else {
+                const mapped = mapLegacyColorKey(key) orelse {
                     return self.fail(line_no, 1, "Unknown key in [ui.colors]");
+                };
+
+                const role_bit = @as(u32, 1) << @intCast(@intFromEnum(mapped));
+                if ((self.seen_ui_colors_mask & role_bit) != 0) {
+                    return self.fail(line_no, 1, "Duplicate color key (alias conflict)");
                 }
+                self.seen_ui_colors_mask |= role_bit;
+
+                switch (mapped) {
+                    .surface => {
+                        self.config.ui.colors.surface = hex_buf;
+                        self.config.ui.colors.panel = hex_buf;
+                    },
+                    .accent_strong => {
+                        self.config.ui.colors.accent_strong = hex_buf;
+                        self.config.ui.colors.border_focus = hex_buf;
+                    },
+                    .muted => {
+                        self.config.ui.colors.muted = hex_buf;
+                        self.config.ui.colors.text_muted = hex_buf;
+                    },
+                    .danger => {
+                        self.config.ui.colors.danger = hex_buf;
+                        self.config.ui.colors.error_color = hex_buf;
+                    },
+                    .selection => {
+                        self.config.ui.colors.selection = hex_buf;
+                        self.config.ui.colors.selection_bg = hex_buf;
+                    },
+                    .bg => self.config.ui.colors.bg = hex_buf,
+                    .border => self.config.ui.colors.border = hex_buf,
+                    .text => self.config.ui.colors.text = hex_buf,
+                    .accent => self.config.ui.colors.accent = hex_buf,
+                    .success => self.config.ui.colors.success = hex_buf,
+                    .warning => self.config.ui.colors.warning = hex_buf,
+                    .selection_text => self.config.ui.colors.selection_text = hex_buf,
+                    else => {},
+                }
+            },
+            .ui_theme => {
+                const builder = &self.custom_theme_builders.items[self.current_custom_theme_idx];
+                if (std.mem.eql(u8, key, "extends")) {
+                    const s = try self.parseString(line, val_idx, line_no);
+                    if (builder.extends) |prev| self.allocator.free(prev);
+                    builder.extends = s;
+                } else {
+                    return self.fail(line_no, 1, "Unknown key in [ui.themes.<name>]");
+                }
+            },
+            .ui_theme_colors => {
+                const builder = &self.custom_theme_builders.items[self.current_custom_theme_idx];
+                const s = try self.parseString(line, val_idx, line_no);
+                defer self.allocator.free(s);
+                if (s.len != 7 or s[0] != '#') {
+                    return self.fail(line_no, val_idx + 1, "Color must be #RRGGBB hex");
+                }
+                for (s[1..7]) |c| {
+                    if (!std.ascii.isHex(c)) {
+                        return self.fail(line_no, val_idx + 1, "Color must contain valid hexadecimal characters");
+                    }
+                }
+                var hex_buf: [7]u8 = undefined;
+                @memcpy(&hex_buf, s[0..7]);
+
+                const role = Role.fromString(key) orelse {
+                    return self.fail(line_no, 1, "Unknown color token in theme colors");
+                };
+
+                const role_idx = @intFromEnum(role);
+                if (builder.colors[role_idx] != null) {
+                    return self.fail(line_no, 1, "Duplicate color token in theme colors");
+                }
+                builder.colors[role_idx] = hex_buf;
             },
             .export_table => {
                 if (std.mem.eql(u8, key, "default_format")) {

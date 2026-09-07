@@ -1,11 +1,28 @@
 const std = @import("std");
 const model = @import("model.zig");
 const Config = model.Config;
+const theme_mod = @import("../tui/theme.zig");
+const builtin = theme_mod.builtin;
+const Role = theme_mod.Role;
+const Rgb = theme_mod.Rgb;
+const ColorMode = theme_mod.ColorMode;
 
 pub const ValidationError = struct {
     key: []const u8,
     message: []const u8,
 };
+
+pub fn isValidThemeName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 32) return false;
+    if (name[0] < 'a' or name[0] > 'z') return false;
+    for (name[1..]) |c| {
+        const is_lower = (c >= 'a' and c <= 'z');
+        const is_digit = (c >= '0' and c <= '9');
+        const is_punct = (c == '_' or c == '-');
+        if (!is_lower and !is_digit and !is_punct) return false;
+    }
+    return true;
+}
 
 pub fn validateColor(key_name: []const u8, hex_str: []const u8) ?ValidationError {
     if (hex_str.len != 7 or hex_str[0] != '#') {
@@ -95,12 +112,60 @@ pub fn validateConfig(config: *const Config, check_fs_files: bool) ?ValidationEr
         return .{ .key = "ui.minimum_height", .message = "Minimum height must be in range 12..100" };
     }
 
-    // 13. ui.theme: exactly default
-    if (!std.mem.eql(u8, config.ui.theme, "default")) {
-        return .{ .key = "ui.theme", .message = "Only 'default' theme is supported in Stage 200" };
+    // 13. ui.custom_themes: max 16, valid grammar, reserved names, valid extends, valid hex colors, buildable candidate
+    if (config.ui.custom_themes.len > 16) {
+        return .{ .key = "ui.themes", .message = "Maximum 16 custom themes exceeded" };
+    }
+    for (config.ui.custom_themes, 0..) |ct, i| {
+        if (!isValidThemeName(ct.name)) {
+            return .{ .key = "ui.themes", .message = "Theme name must match [a-z][a-z0-9_-]{0,31}" };
+        }
+        if (builtin.isReservedName(ct.name)) {
+            return .{ .key = "ui.themes", .message = "Theme name is reserved" };
+        }
+        for (config.ui.custom_themes[0..i]) |prev| {
+            if (std.mem.eql(u8, prev.name, ct.name)) {
+                return .{ .key = "ui.themes", .message = "Duplicate custom theme name" };
+            }
+        }
+        if (ct.extends.len == 0) {
+            return .{ .key = "ui.themes", .message = "Custom theme must specify 'extends'" };
+        }
+        const base_theme = builtin.getBuiltin(ct.extends) orelse {
+            return .{ .key = "ui.themes", .message = "Custom theme extends must be a built-in theme or default" };
+        };
+        var candidate = base_theme;
+        candidate.name = ct.name;
+        for (ct.colors, 0..) |c_opt, r_idx| {
+            if (c_opt) |c| {
+                if (validateColor("ui.themes", &c)) |err| return err;
+                const rgb = Rgb.fromHex(&c) catch return .{ .key = "ui.themes", .message = "Invalid hex color" };
+                const role: Role = @enumFromInt(r_idx);
+                candidate.setRgb(role, rgb);
+            }
+        }
     }
 
-    // 14. ui.colors
+    // 14. ui.theme: built-in or matches custom theme
+    var theme_found = (builtin.getBuiltin(config.ui.theme) != null);
+    if (!theme_found) {
+        for (config.ui.custom_themes) |ct| {
+            if (std.mem.eql(u8, ct.name, config.ui.theme)) {
+                theme_found = true;
+                break;
+            }
+        }
+    }
+    if (!theme_found) {
+        return .{ .key = "ui.theme", .message = "Unknown theme" };
+    }
+
+    // 15. ui.color_mode: auto, truecolor, ansi256, ansi16, mono
+    if (ColorMode.fromString(config.ui.color_mode) == null) {
+        return .{ .key = "ui.color_mode", .message = "Invalid color_mode (expected auto, truecolor, ansi256, ansi16, mono)" };
+    }
+
+    // 16. ui.colors
     const colors = config.ui.colors;
     if (validateColor("ui.colors.bg", &colors.bg)) |err| return err;
     if (validateColor("ui.colors.panel", &colors.panel)) |err| return err;

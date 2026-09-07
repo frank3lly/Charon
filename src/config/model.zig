@@ -129,38 +129,78 @@ pub const RepeaterConfig = struct {
 
 pub const UiColorsConfig = struct {
     bg: [7]u8 = "#101218".*,
+    surface: [7]u8 = "#171a22".*,
     panel: [7]u8 = "#171a22".*,
     border: [7]u8 = "#3a4050".*,
+    accent_strong: [7]u8 = "#d19a66".*,
     border_focus: [7]u8 = "#d19a66".*,
     text: [7]u8 = "#d8dee9".*,
+    muted: [7]u8 = "#7f8799".*,
     text_muted: [7]u8 = "#7f8799".*,
     accent: [7]u8 = "#d19a66".*,
     success: [7]u8 = "#98c379".*,
     warning: [7]u8 = "#e5c07b".*,
+    danger: [7]u8 = "#e06c75".*,
     error_color: [7]u8 = "#e06c75".*,
+    selection: [7]u8 = "#2b303b".*,
     selection_bg: [7]u8 = "#2b303b".*,
     selection_text: [7]u8 = "#ffffff".*,
 };
 
+pub const CustomThemeConfig = struct {
+    name: []u8,
+    extends: []u8,
+    colors: [22]?[7]u8 = [_]?[7]u8{null} ** 22,
+
+    pub fn clone(self: *const CustomThemeConfig, allocator: std.mem.Allocator) !CustomThemeConfig {
+        return .{
+            .name = try allocator.dupe(u8, self.name),
+            .extends = try allocator.dupe(u8, self.extends),
+            .colors = self.colors,
+        };
+    }
+
+    pub fn deinit(self: *CustomThemeConfig, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+        allocator.free(self.extends);
+    }
+};
+
 pub const UiConfig = struct {
     theme: []u8,
+    color_mode: []u8 = @constCast("auto"),
     compact_width: u16 = 100,
     minimum_width: u16 = 60,
     minimum_height: u16 = 18,
     colors: UiColorsConfig = .{},
+    custom_themes: []CustomThemeConfig = &.{},
 
     pub fn clone(self: *const UiConfig, allocator: std.mem.Allocator) !UiConfig {
+        var ct_list = std.ArrayList(CustomThemeConfig).init(allocator);
+        errdefer {
+            for (ct_list.items) |*ct| ct.deinit(allocator);
+            ct_list.deinit();
+        }
+        for (self.custom_themes) |*ct| {
+            try ct_list.append(try ct.clone(allocator));
+        }
+
         return .{
             .theme = try allocator.dupe(u8, self.theme),
+            .color_mode = try allocator.dupe(u8, self.color_mode),
             .compact_width = self.compact_width,
             .minimum_width = self.minimum_width,
             .minimum_height = self.minimum_height,
             .colors = self.colors,
+            .custom_themes = try ct_list.toOwnedSlice(),
         };
     }
 
     pub fn deinit(self: *UiConfig, allocator: std.mem.Allocator) void {
         allocator.free(self.theme);
+        allocator.free(self.color_mode);
+        for (self.custom_themes) |*ct| ct.deinit(allocator);
+        allocator.free(self.custom_themes);
     }
 };
 
@@ -281,6 +321,12 @@ pub const Config = struct {
         const theme = try allocator.dupe(u8, "default");
         errdefer allocator.free(theme);
 
+        const color_mode = try allocator.dupe(u8, "auto");
+        errdefer allocator.free(color_mode);
+
+        const custom_themes = try allocator.alloc(CustomThemeConfig, 0);
+        errdefer allocator.free(custom_themes);
+
         const payload_kind = try allocator.dupe(u8, "wordlist");
         errdefer allocator.free(payload_kind);
 
@@ -316,10 +362,12 @@ pub const Config = struct {
             .repeater = .{},
             .ui = .{
                 .theme = theme,
+                .color_mode = color_mode,
                 .compact_width = 100,
                 .minimum_width = 60,
                 .minimum_height = 18,
                 .colors = .{},
+                .custom_themes = custom_themes,
             },
             .export_config = .{},
             .scope = .{
