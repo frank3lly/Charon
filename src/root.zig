@@ -13,6 +13,7 @@ pub const repeater = @import("repeater/mod.zig");
 pub const export_mod = @import("export/mod.zig");
 pub const config = @import("config/mod.zig");
 pub const fuzzer = @import("fuzzer/mod.zig");
+pub const highlight = @import("highlight/mod.zig");
 
 test "all tests" {
     std.testing.refAllDecls(@This());
@@ -34,4 +35,6 @@ test "all tests" {
     _ = @import("fuzzer/workspace_test.zig");
     _ = @import("fuzzer/position_test.zig");
     _ = @import("fuzzer/attack_test.zig");
+    _ = highlight;
+    _ = @import("highlight/tests.zig");
 }

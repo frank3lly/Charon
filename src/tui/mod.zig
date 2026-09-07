@@ -17,6 +17,7 @@ pub const editor = @import("editor/mod.zig");
 pub const command = @import("command.zig");
 pub const selection = @import("selection.zig");
 pub const clipboard = @import("clipboard.zig");
+pub const highlight = @import("../highlight/mod.zig");
 
 pub const Key = terminal.Key;
 pub const KeyEvent = terminal.KeyEvent;

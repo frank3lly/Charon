@@ -168,12 +168,16 @@ pub fn renderEditorLineForFuzzer(
         }
 
         const b = ed.document.buffer.byteAt(offset).?;
+        const maybe_span = ed.highlight_cache.findSpanAt(offset);
         if (is_cursor) {
             try writer.writeAll(Theme.INVERT ++ Theme.FG_ACCENT_STRONG);
         } else if (is_visual) {
             try writer.writeAll(Theme.SELECTION_BG ++ Theme.FG_TEXT_STRONG);
         } else if (in_pos) {
             try writer.writeAll(Theme.SELECTION_BG ++ Theme.FG_TEXT);
+        } else if (maybe_span) |sp| {
+            try writer.writeAll(Theme.SURFACE);
+            try writer.writeAll(@import("../../highlight/mod.zig").styleForKind(sp.kind));
         } else {
             try writer.writeAll(Theme.SURFACE ++ Theme.FG_TEXT);
         }

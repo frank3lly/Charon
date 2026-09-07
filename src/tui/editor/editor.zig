@@ -163,6 +163,7 @@ pub const Editor = struct {
     selection: ?VisualSelection = null,
     visual_anchor: ?usize = null,
     visual_mode: ?VisualMode = null,
+    highlight_cache: @import("../../highlight/mod.zig").HighlightCache,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -175,7 +176,7 @@ pub const Editor = struct {
         // Cursor initially at byte 0
         try doc.buffer.setCursor(0);
 
-        return Editor{
+        var ed = Editor{
             .allocator = allocator,
             .document = doc,
             .viewport_first_line = 0,
@@ -186,11 +187,19 @@ pub const Editor = struct {
             .selection = null,
             .visual_anchor = null,
             .visual_mode = null,
+            .highlight_cache = @import("../../highlight/mod.zig").HighlightCache.init(),
         };
+        ed.highlight_cache.update(allocator, &ed.document, .http);
+        return ed;
     }
 
     pub fn deinit(self: *Editor) void {
+        self.highlight_cache.deinit(self.allocator);
         self.document.deinit();
+    }
+
+    pub fn updateHighlight(self: *Editor) void {
+        self.highlight_cache.update(self.allocator, &self.document, .http);
     }
 
     pub fn startVisual(self: *Editor, mode_or_kind: anytype) void {
@@ -582,6 +591,11 @@ pub const Editor = struct {
                 }
             },
             else => {},
+        }
+
+        if (self.dirty) {
+            self.highlight_cache.markDirtyFrom(self.currentLine());
+            self.highlight_cache.update(self.allocator, &self.document, .http);
         }
 
         return true;

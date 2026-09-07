@@ -367,14 +367,47 @@ fn renderEditorLine(
         const b = ed.document.buffer.byteAt(offset).?;
         const is_cursor = is_cursor_line and (offset == cursor_offset);
         const is_visual = if (visual_range) |vr| (offset >= vr.start and offset < vr.end) else false;
+        const maybe_span = ed.highlight_cache.findSpanAt(offset);
 
+        var is_invalid_utf8 = false;
+        var seq_len: usize = 1;
+        var u8_buf: [4]u8 = undefined;
+
+        if (b >= 0x80) {
+            const expected_len = std.unicode.utf8ByteSequenceLength(b) catch 0;
+            if (expected_len == 0 or offset + expected_len > ed.document.buffer.len()) {
+                is_invalid_utf8 = true;
+                seq_len = 1;
+            } else {
+                ed.document.buffer.copyRange(u8_buf[0..expected_len], offset, offset + expected_len) catch {};
+                if (std.unicode.utf8ValidateSlice(u8_buf[0..expected_len])) {
+                    seq_len = expected_len;
+                } else {
+                    is_invalid_utf8 = true;
+                    seq_len = 1;
+                }
+            }
+        }
+
+        // Style Precedence: syntax, search, payload marker, Visual selection, cursor
         if (is_cursor) {
             try writer.writeAll(Theme.INVERT ++ Theme.FG_ACCENT_STRONG);
         } else if (is_visual) {
             try writer.writeAll(Theme.SELECTION_BG ++ Theme.FG_TEXT_STRONG);
+        } else if (is_invalid_utf8) {
+            try writer.writeAll(Theme.FG_DANGER ++ Theme.UNDERLINE);
+        } else if (maybe_span) |sp| {
+            try writer.writeAll(@import("../highlight/mod.zig").styleForKind(sp.kind));
         }
 
-        if (b == '\t') {
+        if (is_invalid_utf8) {
+            if (printed_line + 4 <= max_width) {
+                try writer.print("\\x{X:0>2}", .{b});
+                printed_line += 4;
+            }
+            visual_col += 4;
+            offset += 1;
+        } else if (b == '\t') {
             const next_vcol = (visual_col + 4) / 4 * 4;
             const spaces = next_vcol - visual_col;
             for (0..spaces) |_| {
@@ -406,18 +439,13 @@ fn renderEditorLine(
             }
             offset += 1;
         } else {
-            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 1;
-            var u8_buf: [4]u8 = undefined;
-            ed.document.buffer.copyRange(u8_buf[0..seq_len], offset, offset + seq_len) catch {};
             try writer.writeAll(u8_buf[0..seq_len]);
             printed_line += 1;
             visual_col += 1;
             offset += seq_len;
         }
 
-        if (is_cursor or is_visual) {
-            try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
-        }
+        try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
     }
 
     if (is_cursor_line and cursor_offset >= lr.content_end and printed_line < max_width) {

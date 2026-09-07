@@ -122,10 +122,11 @@ pub const Viewer = struct {
     viewport_first_line: usize = 0,
     viewport_left_column: usize = 0,
     allocator: std.mem.Allocator,
+    highlight_cache: @import("../highlight/mod.zig").HighlightCache,
 
     pub fn init(allocator: std.mem.Allocator, initial: []const u8) !Viewer {
         const doc = try Document.init(allocator, initial, @max(initial.len, 1024));
-        return .{
+        var v = Viewer{
             .document = doc,
             .selection = null,
             .cursor_offset = 0,
@@ -133,10 +134,14 @@ pub const Viewer = struct {
             .viewport_first_line = 0,
             .viewport_left_column = 0,
             .allocator = allocator,
+            .highlight_cache = @import("../highlight/mod.zig").HighlightCache.init(),
         };
+        v.highlight_cache.update(allocator, &v.document, null);
+        return v;
     }
 
     pub fn deinit(self: *Viewer) void {
+        self.highlight_cache.deinit(self.allocator);
         self.document.deinit();
     }
 
@@ -150,6 +155,11 @@ pub const Viewer = struct {
         self.document.deinit();
         self.document = try Document.init(self.allocator, bytes, @max(bytes.len, 1024));
         self.document.revision = next_rev;
+        self.highlight_cache.update(self.allocator, &self.document, null);
+    }
+
+    pub fn setSyntax(self: *Viewer, syn: @import("../highlight/mod.zig").Syntax) void {
+        self.highlight_cache.update(self.allocator, &self.document, syn);
     }
 
     pub fn startVisual(self: *Viewer, kind: VisualKind) void {
