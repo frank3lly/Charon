@@ -45,6 +45,9 @@ pub const TelemetryInfo = struct {
     fuzzer_active_workers: u8 = 10,
     fuzzer_rate: u64 = 0,
     fuzzer_pane_name: []const u8 = "Template",
+
+    // Visual mode telemetry (Spec 306 Section 9)
+    visual_byte_count: ?usize = null,
 };
 
 pub fn formatSize(buf: []u8, bytes: u64) []const u8 {
@@ -136,8 +139,25 @@ pub fn renderTelemetryBar(writer: anytype, width: u16, info: TelemetryInfo) !voi
                 printed_cols += pill.len;
             },
             .visual => {
-                const pill = " VISUAL ";
-                try writer.writeAll(Theme.SELECTION_BG ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ pill ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+                var pill_buf: [32]u8 = undefined;
+                const pill = if (info.visual_byte_count) |bc|
+                    (std.fmt.bufPrint(&pill_buf, " VISUAL {d}B ", .{bc}) catch " VISUAL ")
+                else
+                    " VISUAL ";
+                try writer.writeAll(Theme.SELECTION_BG ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD);
+                try writer.writeAll(pill);
+                try writer.writeAll(Theme.RESET ++ Theme.SURFACE_ACTIVE);
+                printed_cols += pill.len;
+            },
+            .visual_line => {
+                var pill_buf: [32]u8 = undefined;
+                const pill = if (info.visual_byte_count) |bc|
+                    (std.fmt.bufPrint(&pill_buf, " V-LINE {d}B ", .{bc}) catch " V-LINE ")
+                else
+                    " V-LINE ";
+                try writer.writeAll(Theme.SELECTION_BG ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD);
+                try writer.writeAll(pill);
+                try writer.writeAll(Theme.RESET ++ Theme.SURFACE_ACTIVE);
                 printed_cols += pill.len;
             },
         }

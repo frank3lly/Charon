@@ -43,6 +43,7 @@ pub const ActionId = enum {
     help,
     ca_install,
     ca_regen,
+    yank,
 
     // Fuzzer actions (Spec 301 Section 7)
     fuzzer_open_from_proxy,

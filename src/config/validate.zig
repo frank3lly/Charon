@@ -200,5 +200,13 @@ pub fn validateConfig(config: *const Config, check_fs_files: bool) ?ValidationEr
         return .{ .key = "fuzzer.charset", .message = "Charset cannot be empty" };
     }
 
+    // 19. Clipboard config
+    if (!std.mem.eql(u8, config.clipboard.method, "osc52")) {
+        return .{ .key = "clipboard.method", .message = "Only 'osc52' method is supported in Stage 300" };
+    }
+    if (config.clipboard.max_bytes < 1 or config.clipboard.max_bytes > 102400) {
+        return .{ .key = "clipboard.max_bytes", .message = "Max bytes must be in range 1..102400" };
+    }
+
     return null;
 }

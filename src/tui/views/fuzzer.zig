@@ -205,6 +205,16 @@ pub fn renderEditorLineForFuzzer(
         printed_line += 1;
     }
 
+    const is_line_mode = (ed.selection != null and ed.selection.?.kind == .line);
+    const line_is_selected = if (visual_range) |vr| (lr.start < vr.end and lr.next_start > vr.start) else false;
+    if (is_line_mode and line_is_selected and printed_line < max_width) {
+        try writer.writeAll(Theme.SELECTION_BG);
+        while (printed_line < max_width) : (printed_line += 1) {
+            try writer.writeByte(' ');
+        }
+        try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
+    }
+
     try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
     return printed_line;
 }

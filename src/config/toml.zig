@@ -27,6 +27,7 @@ const TableType = enum {
     export_table,
     scope,
     fuzzer,
+    clipboard,
 };
 
 pub fn parseToml(allocator: std.mem.Allocator, source: []const u8) ParseResult {
@@ -182,6 +183,8 @@ const Parser = struct {
                         self.current_table = .scope;
                     } else if (std.mem.eql(u8, header_name, "fuzzer")) {
                         self.current_table = .fuzzer;
+                    } else if (std.mem.eql(u8, header_name, "clipboard")) {
+                        self.current_table = .clipboard;
                     } else {
                         return self.fail(line_no, idx + 2, "Unknown table header");
                     }
@@ -440,6 +443,19 @@ const Parser = struct {
                     self.config.fuzzer.max_length = try self.parseU8(line, val_idx, line_no);
                 } else {
                     return self.fail(line_no, 1, "Unknown key in [fuzzer]");
+                }
+            },
+            .clipboard => {
+                if (std.mem.eql(u8, key, "enabled")) {
+                    self.config.clipboard.enabled = try self.parseBool(line, val_idx, line_no);
+                } else if (std.mem.eql(u8, key, "method")) {
+                    const s = try self.parseString(line, val_idx, line_no);
+                    self.allocator.free(self.config.clipboard.method);
+                    self.config.clipboard.method = s;
+                } else if (std.mem.eql(u8, key, "max_bytes")) {
+                    self.config.clipboard.max_bytes = @intCast(try self.parseU64(line, val_idx, line_no));
+                } else {
+                    return self.fail(line_no, 1, "Unknown key in [clipboard]");
                 }
             },
         }

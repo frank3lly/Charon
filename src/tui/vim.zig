@@ -11,6 +11,7 @@ pub const Mode = enum {
     intercept,
     insert,
     visual,
+    visual_line,
 };
 
 pub const Action = union(enum) {
@@ -52,6 +53,14 @@ pub const Action = union(enum) {
     toggle_history,
     next_repeater_instance,
     previous_repeater_instance,
+    yank_document,
+    enter_visual_char,
+    enter_visual_line,
+    move_word_forward,
+    move_word_backward,
+    move_line_start,
+    move_first_non_whitespace,
+    move_line_end,
 };
 
 pub const EditAction = @import("editor/editor.zig").EditAction;
@@ -156,6 +165,13 @@ pub fn mapSingleChar(ch: u8) Action {
         'j' => .move_down,
         'k' => .move_up,
         'G' => .jump_bottom,
+        'w' => .move_word_forward,
+        'b' => .move_word_backward,
+        '0' => .move_line_start,
+        '^' => .move_first_non_whitespace,
+        '$' => .move_line_end,
+        'v' => .enter_visual_char,
+        'V' => .enter_visual_line,
         'n' => .next_held,
         'N' => .search_prev,
         'p' => .previous_held,
@@ -207,7 +223,7 @@ pub fn handleKey(mode: Mode, key: KeyEvent, accum: *KeyAccumulator, current_ms: 
 
         if (accum.len == 1) {
             switch (accum.sequence[0]) {
-                'g', '\x17', ']', '[' => return .none, // Wait for second key
+                'g', '\x17', ']', '[', 'y' => return .none, // Wait for second key
                 else => {
                     const act = mapSingleChar(accum.sequence[0]);
                     accum.clear();
@@ -220,6 +236,15 @@ pub fn handleKey(mode: Mode, key: KeyEvent, accum: *KeyAccumulator, current_ms: 
             if (std.mem.eql(u8, accum.sequence[0..2], "gg")) {
                 accum.clear();
                 return .jump_top;
+            }
+            if (std.mem.eql(u8, accum.sequence[0..2], "yy")) {
+                accum.clear();
+                return .yank_document;
+            }
+            if (accum.sequence[0] == 'y') {
+                const second = accum.sequence[1];
+                accum.clear();
+                return mapSingleChar(second);
             }
             if (accum.sequence[0] == '\x17') { // Ctrl-W
                 const act: Action = switch (accum.sequence[1]) {

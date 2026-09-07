@@ -20,6 +20,13 @@ const SearchState = search.SearchState;
 const Terminal = terminal_mod.Terminal;
 const KeyEvent = terminal_mod.KeyEvent;
 const renderFullFrame = view_mod.renderFullFrame;
+const selection = @import("selection.zig");
+const clipboard = @import("clipboard.zig");
+const editor_mod = @import("editor/mod.zig");
+const Editor = editor_mod.Editor;
+const Viewer = selection.Viewer;
+const VisualKind = selection.VisualKind;
+const VisualSelection = selection.VisualSelection;
 
 pub const App = struct {
     allocator: std.mem.Allocator,
@@ -61,6 +68,14 @@ pub const App = struct {
     export_status_buf: ?[]u8 = null,
     config: @import("../config/mod.zig").Config,
     fuzzer_controller: ?*@import("../fuzzer/controller.zig").FuzzerController = null,
+    clipboard_output_queue: clipboard.OutputQueue,
+    proxy_request_viewer: selection.Viewer,
+    proxy_response_viewer: selection.Viewer,
+    repeater_response_viewer: selection.Viewer,
+    loaded_proxy_req_ex_id: ?u64 = null,
+    loaded_proxy_res_ex_id: ?u64 = null,
+    loaded_rep_res_id: ?u32 = null,
+    loaded_rep_res_gen: u32 = 0,
 
     pub const ConfirmationType = enum {
         discard_unsent_edits,
@@ -78,6 +93,14 @@ pub const App = struct {
                 allocator.destroy(fc);
             }
         } else |_| {}
+
+        const clip_q = clipboard.OutputQueue.init(allocator);
+        var proxy_req_v = try selection.Viewer.init(allocator, "");
+        errdefer proxy_req_v.deinit();
+        var proxy_res_v = try selection.Viewer.init(allocator, "");
+        errdefer proxy_res_v.deinit();
+        var rep_res_v = try selection.Viewer.init(allocator, "");
+        errdefer rep_res_v.deinit();
 
         return .{
             .allocator = allocator,
@@ -114,6 +137,14 @@ pub const App = struct {
             .export_status_buf = null,
             .config = try @import("../config/mod.zig").Config.initDefault(allocator),
             .fuzzer_controller = fuzzer_ctrl,
+            .clipboard_output_queue = clip_q,
+            .proxy_request_viewer = proxy_req_v,
+            .proxy_response_viewer = proxy_res_v,
+            .repeater_response_viewer = rep_res_v,
+            .loaded_proxy_req_ex_id = null,
+            .loaded_proxy_res_ex_id = null,
+            .loaded_rep_res_id = null,
+            .loaded_rep_res_gen = 0,
         };
     }
 
@@ -139,6 +170,10 @@ pub const App = struct {
             self.allocator.destroy(fc);
             self.fuzzer_controller = null;
         }
+        self.clipboard_output_queue.deinit();
+        self.proxy_request_viewer.deinit();
+        self.proxy_response_viewer.deinit();
+        self.repeater_response_viewer.deinit();
         self.export_manager.deinit();
         self.config.deinit();
     }
@@ -168,6 +203,326 @@ pub const App = struct {
             }
         }
         return null;
+    }
+
+    pub const ActiveTextPane = union(enum) {
+        editor: *Editor,
+        viewer: *Viewer,
+
+        pub fn startVisual(self: ActiveTextPane, kind: VisualKind) void {
+            switch (self) {
+                .editor => |ed| ed.startVisual(kind),
+                .viewer => |v| v.startVisual(kind),
+            }
+        }
+
+        pub fn clearVisual(self: ActiveTextPane) void {
+            switch (self) {
+                .editor => |ed| ed.clearVisual(),
+                .viewer => |v| v.clearVisual(),
+            }
+        }
+
+        pub fn isVisualActive(self: ActiveTextPane) bool {
+            return switch (self) {
+                .editor => |ed| ed.isVisualActive(),
+                .viewer => |v| v.isVisualActive(),
+            };
+        }
+
+        pub fn setVisualKind(self: ActiveTextPane, kind: VisualKind) void {
+            switch (self) {
+                .editor => |ed| if (ed.selection) |*s| {
+                    s.kind = kind;
+                },
+                .viewer => |v| if (v.selection) |*s| {
+                    s.kind = kind;
+                },
+            }
+        }
+
+        pub fn getVisualRange(self: ActiveTextPane) ?selection.Range {
+            return switch (self) {
+                .editor => |ed| ed.getVisualRange(),
+                .viewer => |v| v.getVisualRange(),
+            };
+        }
+
+        pub fn getSelection(self: ActiveTextPane) ?VisualSelection {
+            return switch (self) {
+                .editor => |ed| ed.selection,
+                .viewer => |v| v.selection,
+            };
+        }
+
+        pub fn getDocument(self: ActiveTextPane) *const editor_mod.Document {
+            return switch (self) {
+                .editor => |ed| &ed.document,
+                .viewer => |v| &v.document,
+            };
+        }
+
+        pub fn applyAction(
+            self: ActiveTextPane,
+            action: @import("editor/editor.zig").EditAction,
+            vp_lines: usize,
+            vp_cols: usize,
+        ) void {
+            switch (self) {
+                .editor => |ed| {
+                    _ = ed.applyAction(action, vp_lines, vp_cols) catch false;
+                },
+                .viewer => |v| {
+                    v.applyAction(action, vp_lines, vp_cols);
+                },
+            }
+        }
+    };
+
+    pub fn getActiveTextPane(self: *App) ?ActiveTextPane {
+        switch (self.active_tab) {
+            .repeater => {
+                if (self.repeater_manager) |mgr| {
+                    if (mgr.getSelectedTab()) |tab| {
+                        if (self.focus_ring.active() == .request) {
+                            return .{ .editor = &tab.editor };
+                        } else if (self.focus_ring.active() == .response and !tab.history_open) {
+                            if (tab.response) |*resp| {
+                                if (self.loaded_rep_res_id != tab.id or self.loaded_rep_res_gen != tab.generation) {
+                                    self.repeater_response_viewer.setContent(resp.raw) catch {};
+                                    self.loaded_rep_res_id = tab.id;
+                                    self.loaded_rep_res_gen = tab.generation;
+                                }
+                            } else {
+                                if (self.loaded_rep_res_id != tab.id or self.loaded_rep_res_gen != tab.generation) {
+                                    self.repeater_response_viewer.setContent("") catch {};
+                                    self.loaded_rep_res_id = tab.id;
+                                    self.loaded_rep_res_gen = tab.generation;
+                                }
+                            }
+                            return .{ .viewer = &self.repeater_response_viewer };
+                        }
+                    }
+                }
+                return null;
+            },
+            .fuzzer => {
+                if (self.fuzzer_controller) |ctrl| {
+                    if (ctrl.model.active_pane == .template) {
+                        return .{ .editor = &ctrl.model.editor };
+                    }
+                }
+                return null;
+            },
+            .proxy => {
+                if (self.focus_ring.active() == .request) {
+                    if (self.intercept_controller) |ctrl| {
+                        if (ctrl.queue.len > 0) {
+                            if (ctrl.queue.peek(ctrl.selected_queue_index)) |held| {
+                                if (self.held_editors.getPtr(held.request.exchange_id)) |ed| {
+                                    return .{ .editor = ed };
+                                }
+                            }
+                        }
+                    }
+                    if (self.events.items.len > 0 and self.selected_index < self.events.items.len) {
+                        const ex_id = self.events.items[self.selected_index].id;
+                        if (self.loaded_proxy_req_ex_id != ex_id) {
+                            if (self.session_store) |store| {
+                                if (store.get(ex_id)) |ex| {
+                                    self.proxy_request_viewer.setContent(ex.request_raw) catch {};
+                                    self.loaded_proxy_req_ex_id = ex_id;
+                                }
+                            }
+                        }
+                        return .{ .viewer = &self.proxy_request_viewer };
+                    }
+                } else if (self.focus_ring.active() == .response) {
+                    if (self.events.items.len > 0 and self.selected_index < self.events.items.len) {
+                        const ex_id = self.events.items[self.selected_index].id;
+                        if (self.loaded_proxy_res_ex_id != ex_id) {
+                            if (self.session_store) |store| {
+                                if (store.get(ex_id)) |ex| {
+                                    if (ex.response_raw) |raw| {
+                                        self.proxy_response_viewer.setContent(raw) catch {};
+                                    } else {
+                                        self.proxy_response_viewer.setContent("") catch {};
+                                    }
+                                    self.loaded_proxy_res_ex_id = ex_id;
+                                }
+                            }
+                        }
+                        return .{ .viewer = &self.proxy_response_viewer };
+                    }
+                }
+                return null;
+            },
+            else => return null,
+        }
+    }
+
+    pub fn yankVisualSelection(self: *App, pane: ActiveTextPane) @import("command.zig").CommandResult {
+        const sel = pane.getSelection() orelse return .{ .err = .{ .message = "No visual selection" } };
+        const doc = pane.getDocument();
+        if (sel.document_revision != doc.revision) {
+            pane.clearVisual();
+            self.mode = .normal;
+            self.status_message = "Stale selection";
+            return .{ .err = .{ .message = "Stale selection" } };
+        }
+        const rng = sel.normalizedRange(doc) catch |err| {
+            pane.clearVisual();
+            self.mode = .normal;
+            self.status_message = @errorName(err);
+            return .{ .err = .{ .message = @errorName(err) } };
+        };
+        const count = rng.end - rng.start;
+        if (count == 0) {
+            self.status_message = "Selection is empty";
+            return .{ .err = .{ .message = "Selection is empty" } };
+        }
+        if (count > self.config.clipboard.max_bytes) {
+            self.status_message = "Selection exceeds clipboard limit (102400 bytes)";
+            return .{ .err = .{ .message = "Selection exceeds clipboard limit (102400 bytes)" } };
+        }
+        const out_buf = self.allocator.alloc(u8, count) catch return .{ .err = .{ .message = "Out of memory" } };
+        defer self.allocator.free(out_buf);
+        doc.buffer.copyRange(out_buf, rng.start, rng.end) catch |err| {
+            self.status_message = @errorName(err);
+            return .{ .err = .{ .message = @errorName(err) } };
+        };
+
+        const res = clipboard.yank(
+            self.allocator,
+            out_buf,
+            &self.config.clipboard,
+            null,
+            &self.clipboard_output_queue,
+            posix.STDOUT_FILENO,
+        ) catch |err| switch (err) {
+            error.SelectionTooLarge => {
+                self.status_message = "Selection exceeds clipboard limit (102400 bytes)";
+                return .{ .err = .{ .message = "Selection exceeds clipboard limit (102400 bytes)" } };
+            },
+            error.ClipboardDisabled => {
+                pane.clearVisual();
+                self.mode = .normal;
+                self.status_message = "Clipboard is disabled";
+                return .{ .err = .{ .message = "Clipboard is disabled" } };
+            },
+            error.ClipboardUnsupported => {
+                pane.clearVisual();
+                self.mode = .normal;
+                self.status_message = "Clipboard unsupported in this terminal";
+                return .{ .err = .{ .message = "Clipboard unsupported in this terminal" } };
+            },
+            else => {
+                pane.clearVisual();
+                self.mode = .normal;
+                self.status_message = @errorName(err);
+                return .{ .err = .{ .message = @errorName(err) } };
+            },
+        };
+
+        pane.clearVisual();
+        self.mode = .normal;
+
+        const msg = switch (res) {
+            .immediate => std.fmt.bufPrint(&self.diag_msg_buf, "Yanked {d} bytes", .{count}) catch "Yanked",
+            .queued => std.fmt.bufPrint(&self.diag_msg_buf, "Yank queued: {d} bytes", .{count}) catch "Yank queued",
+        };
+        self.status_message = msg;
+        return .{ .ok = msg };
+    }
+
+    pub fn yankDocument(self: *App, pane: ActiveTextPane) @import("command.zig").CommandResult {
+        const doc = pane.getDocument();
+        const count = doc.buffer.len();
+        if (count == 0) {
+            self.status_message = "Document is empty";
+            return .{ .err = .{ .message = "Document is empty" } };
+        }
+        if (count > self.config.clipboard.max_bytes) {
+            self.status_message = "Selection exceeds clipboard limit (102400 bytes)";
+            return .{ .err = .{ .message = "Selection exceeds clipboard limit (102400 bytes)" } };
+        }
+        const out_buf = self.allocator.alloc(u8, count) catch return .{ .err = .{ .message = "Out of memory" } };
+        defer self.allocator.free(out_buf);
+        doc.buffer.copyRange(out_buf, 0, count) catch |err| {
+            self.status_message = @errorName(err);
+            return .{ .err = .{ .message = @errorName(err) } };
+        };
+
+        const res = clipboard.yank(
+            self.allocator,
+            out_buf,
+            &self.config.clipboard,
+            null,
+            &self.clipboard_output_queue,
+            posix.STDOUT_FILENO,
+        ) catch |err| switch (err) {
+            error.SelectionTooLarge => {
+                self.status_message = "Selection exceeds clipboard limit (102400 bytes)";
+                return .{ .err = .{ .message = "Selection exceeds clipboard limit (102400 bytes)" } };
+            },
+            error.ClipboardDisabled => {
+                self.status_message = "Clipboard is disabled";
+                return .{ .err = .{ .message = "Clipboard is disabled" } };
+            },
+            error.ClipboardUnsupported => {
+                self.status_message = "Clipboard unsupported in this terminal";
+                return .{ .err = .{ .message = "Clipboard unsupported in this terminal" } };
+            },
+            else => {
+                self.status_message = @errorName(err);
+                return .{ .err = .{ .message = @errorName(err) } };
+            },
+        };
+
+        const msg = switch (res) {
+            .immediate => std.fmt.bufPrint(&self.diag_msg_buf, "Yanked {d} bytes", .{count}) catch "Yanked",
+            .queued => std.fmt.bufPrint(&self.diag_msg_buf, "Yank queued: {d} bytes", .{count}) catch "Yank queued",
+        };
+        self.status_message = msg;
+        return .{ .ok = msg };
+    }
+
+    fn yankFuzzerResult(self: *App) @import("command.zig").CommandResult {
+        const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+        const cp = ctrl.model.results.current_page orelse return .{ .err = .{ .message = "No result selected" } };
+        const sel = ctrl.model.results.selected_view_row;
+        if (sel < cp.first_row or sel >= cp.first_row + cp.rows.len) {
+            return .{ .err = .{ .message = "No result selected" } };
+        }
+        const row = &cp.rows[sel - cp.first_row];
+        const preview = row.payloadPreview();
+        if (preview.len == 0) {
+            return .{ .err = .{ .message = "Payload is empty" } };
+        }
+        const res = clipboard.yank(
+            self.allocator,
+            preview,
+            &self.config.clipboard,
+            null,
+            &self.clipboard_output_queue,
+            posix.STDOUT_FILENO,
+        ) catch |err| switch (err) {
+            error.SelectionTooLarge => return .{ .err = .{ .message = "Selection exceeds clipboard limit (102400 bytes)" } },
+            error.ClipboardDisabled => return .{ .err = .{ .message = "Clipboard is disabled" } },
+            error.ClipboardUnsupported => return .{ .err = .{ .message = "Clipboard unsupported in this terminal" } },
+            else => return .{ .err = .{ .message = @errorName(err) } },
+        };
+
+        const is_truncated = (row.payload_length > row.payload_display_len);
+        var msg_buf: [80]u8 = undefined;
+        const msg = if (is_truncated)
+            (std.fmt.bufPrint(&msg_buf, "Yanked payload preview (truncated: {d}/{d} bytes)", .{ row.payload_display_len, row.payload_length }) catch "Yanked payload preview (truncated)")
+        else switch (res) {
+            .immediate => (std.fmt.bufPrint(&msg_buf, "Yanked {d} bytes", .{preview.len}) catch "Yanked"),
+            .queued => (std.fmt.bufPrint(&msg_buf, "Yank queued: {d} bytes", .{preview.len}) catch "Yank queued"),
+        };
+        self.status_message = std.fmt.bufPrint(&self.diag_msg_buf, "{s}", .{msg}) catch "Yanked";
+        return .{ .ok = self.status_message.? };
     }
 
     // Switch workspaces while keeping focus on a pane that actually exists in
@@ -387,6 +742,22 @@ pub const App = struct {
                 self.setActiveTab(.settings);
                 return .{ .ok = "" };
             },
+            .yank => {
+                if (self.getActiveTextPane()) |pane| {
+                    if (pane.isVisualActive()) {
+                        return self.yankVisualSelection(pane);
+                    }
+                    return self.yankDocument(pane);
+                }
+                if (self.active_tab == .fuzzer) {
+                    if (self.fuzzer_controller) |ctrl| {
+                        if (ctrl.model.active_pane == .results) {
+                            return self.yankFuzzerResult();
+                        }
+                    }
+                }
+                return .{ .err = .{ .message = "Yank requires a text pane" } };
+            },
             .focus_next_pane => {
                 self.cycleFocus(false);
                 return .{ .ok = "" };
@@ -540,7 +911,6 @@ pub const App = struct {
                         self.mode = .insert;
                         return .{ .ok = "" };
                     } else {
-                        const editor_mod = @import("editor/mod.zig");
                         editor_mod.checkEligibility(held_ptr.request.raw) catch |err| {
                             return .{ .err = .{ .message = editor_mod.getEligibilityErrorMessage(err) } };
                         };
@@ -1379,12 +1749,12 @@ pub const App = struct {
             }
         }
 
-        // Visual mode handling (Spec 302 Section 6)
-        if (self.mode == .visual) {
-            const active_ed = self.getActiveEditor();
-            if (active_ed) |ed| {
+        // Visual mode handling (Spec 306 Section 4 & 7)
+        if (self.mode == .visual or self.mode == .visual_line) {
+            const active_pane_opt = self.getActiveTextPane();
+            if (active_pane_opt) |pane| {
                 if (key.key == .escape) {
-                    ed.clearVisual();
+                    pane.clearVisual();
                     self.mode = .normal;
                     self.status_message = null;
                     return;
@@ -1402,9 +1772,28 @@ pub const App = struct {
                         return;
                     }
                 }
-                if (key.key == .char and (key.ch == 'v' or key.ch == 'V')) {
-                    ed.clearVisual();
-                    self.mode = .normal;
+                if (key.key == .char and key.ch == 'y') {
+                    _ = self.yankVisualSelection(pane);
+                    return;
+                }
+                if (key.key == .char and key.ch == 'v') {
+                    if (self.mode == .visual) {
+                        pane.clearVisual();
+                        self.mode = .normal;
+                    } else {
+                        pane.setVisualKind(.character);
+                        self.mode = .visual;
+                    }
+                    return;
+                }
+                if (key.key == .char and key.ch == 'V') {
+                    if (self.mode == .visual_line) {
+                        pane.clearVisual();
+                        self.mode = .normal;
+                    } else {
+                        pane.setVisualKind(.line);
+                        self.mode = .visual_line;
+                    }
                     return;
                 }
                 if (key.key == .char and key.ch == ':') {
@@ -1421,6 +1810,8 @@ pub const App = struct {
                 }
                 const vp_h = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
                 const vp_w = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+
+                var is_motion = true;
                 const edit_act: ?@import("editor/editor.zig").EditAction = switch (key.key) {
                     .up => .move_up,
                     .down => .move_down,
@@ -1435,15 +1826,41 @@ pub const App = struct {
                         'j' => .move_down,
                         'k' => .move_up,
                         'l' => .move_right,
+                        'w' => .move_word_forward,
+                        'b' => .move_word_backward,
                         '0' => .move_home,
+                        '^' => .move_first_non_whitespace,
                         '$' => .move_end,
-                        else => null,
+                        'G' => .move_bottom,
+                        'g' => blk: {
+                            const now_ms = std.time.milliTimestamp();
+                            self.key_accum.push('g', now_ms);
+                            if (self.key_accum.len == 2 and std.mem.eql(u8, self.key_accum.sequence[0..2], "gg")) {
+                                self.key_accum.clear();
+                                break :blk .move_top;
+                            }
+                            return;
+                        },
+                        4 => .page_down, // Ctrl-D
+                        21 => .page_up, // Ctrl-U
+                        6 => .page_down, // Ctrl-F
+                        2 => .page_up, // Ctrl-B
+                        else => blk: {
+                            is_motion = false;
+                            break :blk null;
+                        },
                     },
-                    else => null,
+                    else => blk: {
+                        is_motion = false;
+                        break :blk null;
+                    },
                 };
                 if (edit_act) |ea| {
-                    _ = ed.applyAction(ea, vp_h, vp_w) catch false;
+                    pane.applyAction(ea, vp_h, vp_w);
                     return;
+                }
+                if (!is_motion) {
+                    self.status_message = "Unsupported in Visual mode";
                 }
                 return;
             } else {
@@ -1682,16 +2099,6 @@ pub const App = struct {
                     ctrl.model.template_dirty = true;
                     return;
                 }
-                if (key.key == .char and key.ch == 'v') {
-                    ctrl.model.editor.startVisual(.char);
-                    self.mode = .visual;
-                    return;
-                }
-                if (key.key == .char and key.ch == 'V') {
-                    ctrl.model.editor.startVisual(.line);
-                    self.mode = .visual;
-                    return;
-                }
             }
         }
 
@@ -1700,6 +2107,64 @@ pub const App = struct {
         const action = vim.handleKey(self.mode, key, &self.key_accum, now_ms);
 
         switch (action) {
+            .yank_document => {
+                if (self.getActiveTextPane()) |pane| {
+                    _ = self.yankDocument(pane);
+                } else {
+                    self.status_message = "Yank requires a text pane";
+                }
+            },
+            .enter_visual_char => {
+                if (self.getActiveTextPane()) |pane| {
+                    pane.startVisual(.character);
+                    self.mode = .visual;
+                } else {
+                    self.status_message = "Visual mode requires a text pane";
+                }
+            },
+            .enter_visual_line => {
+                if (self.getActiveTextPane()) |pane| {
+                    pane.startVisual(.line);
+                    self.mode = .visual_line;
+                } else {
+                    self.status_message = "Visual mode requires a text pane";
+                }
+            },
+            .move_word_forward => {
+                if (self.getActiveTextPane()) |pane| {
+                    const vp_h = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+                    const vp_w = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+                    pane.applyAction(.move_word_forward, vp_h, vp_w);
+                }
+            },
+            .move_word_backward => {
+                if (self.getActiveTextPane()) |pane| {
+                    const vp_h = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+                    const vp_w = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+                    pane.applyAction(.move_word_backward, vp_h, vp_w);
+                }
+            },
+            .move_line_start => {
+                if (self.getActiveTextPane()) |pane| {
+                    const vp_h = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+                    const vp_w = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+                    pane.applyAction(.move_home, vp_h, vp_w);
+                }
+            },
+            .move_first_non_whitespace => {
+                if (self.getActiveTextPane()) |pane| {
+                    const vp_h = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+                    const vp_w = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+                    pane.applyAction(.move_first_non_whitespace, vp_h, vp_w);
+                }
+            },
+            .move_line_end => {
+                if (self.getActiveTextPane()) |pane| {
+                    const vp_h = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+                    const vp_w = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+                    pane.applyAction(.move_end, vp_h, vp_w);
+                }
+            },
             .move_down => self.moveDown(1),
             .move_up => self.moveUp(1),
             .jump_top => self.jumpToTop(),
@@ -1979,6 +2444,15 @@ pub const App = struct {
             };
         }
 
+        var tele_byte_count: ?usize = null;
+        if (self.mode == .visual or self.mode == .visual_line) {
+            if (self.getActiveTextPane()) |pane| {
+                if (pane.getSelection()) |sel| {
+                    tele_byte_count = sel.selectedByteCount(pane.getDocument()) catch null;
+                }
+            }
+        }
+
         const rep_tab = if (self.repeater_manager) |mgr| mgr.getSelectedTab() else null;
         const rep_sending = if (rep_tab) |tab| (tab.state != .idle and tab.state != .complete and tab.state != .failed) else false;
         const rep_state = if (rep_tab) |tab| tab.state.toUppercase() else "";
@@ -1988,6 +2462,7 @@ pub const App = struct {
             te.repeater_send_state = rep_state;
             te.is_exporting = self.export_manager.is_busy;
             te.export_count = self.export_manager.exchange_count;
+            te.visual_byte_count = tele_byte_count;
         } else {
             tele_extra = .{
                 .is_repeater_sending = rep_sending,
@@ -1995,6 +2470,7 @@ pub const App = struct {
                 .is_exporting = self.export_manager.is_busy,
                 .export_count = self.export_manager.exchange_count,
                 .status_message = self.status_message,
+                .visual_byte_count = tele_byte_count,
             };
         }
 
@@ -2031,6 +2507,7 @@ pub const App = struct {
             &self.config.ui,
         );
 
+        _ = self.clipboard_output_queue.flush(posix.STDOUT_FILENO);
         _ = try posix.write(posix.STDOUT_FILENO, fbs.getWritten());
     }
 };

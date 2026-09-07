@@ -117,6 +117,12 @@ pub const ValidationMessage = struct {
     is_error: bool = true,
 };
 
+pub const selection_mod = @import("../selection.zig");
+pub const VisualKind = selection_mod.VisualKind;
+pub const VisualSelection = selection_mod.VisualSelection;
+pub const Range = selection_mod.Range;
+pub const SelectionError = selection_mod.SelectionError;
+
 pub const EditAction = union(enum) {
     insert_codepoint: u21,
     insert_tab,
@@ -131,6 +137,11 @@ pub const EditAction = union(enum) {
     move_down,
     move_home,
     move_end,
+    move_first_non_whitespace,
+    move_word_forward,
+    move_word_backward,
+    move_top,
+    move_bottom,
     page_up,
     page_down,
     exit_insert,
@@ -149,6 +160,7 @@ pub const Editor = struct {
     preferred_column: usize,
     dirty: bool,
     validation_error: ?ValidationMessage,
+    selection: ?VisualSelection = null,
     visual_anchor: ?usize = null,
     visual_mode: ?VisualMode = null,
 
@@ -171,6 +183,7 @@ pub const Editor = struct {
             .preferred_column = 0,
             .dirty = false,
             .validation_error = null,
+            .selection = null,
             .visual_anchor = null,
             .visual_mode = null,
         };
@@ -180,47 +193,40 @@ pub const Editor = struct {
         self.document.deinit();
     }
 
-    pub fn startVisual(self: *Editor, mode: VisualMode) void {
+    pub fn startVisual(self: *Editor, mode_or_kind: anytype) void {
+        const cur: u32 = @intCast(self.cursor());
+        const is_line = switch (mode_or_kind) {
+            .line => true,
+            else => false,
+        };
+        const kind: VisualKind = if (is_line) .line else .character;
+        self.selection = .{
+            .kind = kind,
+            .anchor = cur,
+            .cursor = cur,
+            .document_revision = self.document.revision,
+        };
         self.visual_anchor = self.cursor();
-        self.visual_mode = mode;
+        self.visual_mode = if (is_line) .line else .char;
     }
 
     pub fn clearVisual(self: *Editor) void {
+        self.selection = null;
         self.visual_anchor = null;
         self.visual_mode = null;
     }
 
     pub fn isVisualActive(self: *const Editor) bool {
-        return self.visual_anchor != null;
+        return self.selection != null or self.visual_anchor != null;
     }
 
     pub fn getVisualRange(self: *const Editor) ?struct { start: usize, end: usize } {
-        const anchor = self.visual_anchor orelse return null;
-        const cur = self.cursor();
-        const mode = self.visual_mode orelse .char;
-
-        switch (mode) {
-            .char => {
-                const start = @min(anchor, cur);
-                var end = @max(anchor, cur);
-                if (end < self.document.buffer.len()) {
-                    const b = self.document.buffer.byteAt(end).?;
-                    const char_len = std.unicode.utf8ByteSequenceLength(b) catch 1;
-                    end += char_len;
-                }
-                return .{ .start = start, .end = end };
-            },
-            .line => {
-                const line1 = self.document.lineForOffset(anchor);
-                const line2 = self.document.lineForOffset(cur);
-                const start_line = @min(line1, line2);
-                const end_line = @max(line1, line2);
-
-                const lr_start = self.document.lineRange(start_line) orelse return null;
-                const lr_end = self.document.lineRange(end_line) orelse return null;
-                return .{ .start = lr_start.start, .end = lr_end.next_start };
-            },
+        if (self.selection) |sel| {
+            if (sel.document_revision != self.document.revision) return null;
+            const r = sel.normalizedRange(&self.document) catch return null;
+            return .{ .start = r.start, .end = r.end };
         }
+        return null;
     }
 
     pub fn cursor(self: *const Editor) usize {
@@ -372,6 +378,91 @@ pub const Editor = struct {
                 self.preferred_column = self.columnForOffset(cur_line, lr.content_end);
                 self.clampViewport(viewport_height, viewport_width);
             },
+            .move_first_non_whitespace => {
+                const cur_line = self.currentLine();
+                const lr = self.document.lineRange(cur_line).?;
+                var p = lr.start;
+                while (p < lr.content_end) : (p += 1) {
+                    const b = self.document.buffer.byteAt(p).?;
+                    if (b != ' ' and b != '\t') break;
+                }
+                try self.document.buffer.setCursor(p);
+                self.preferred_column = self.columnForOffset(cur_line, p);
+                self.clampViewport(viewport_height, viewport_width);
+            },
+            .move_top => {
+                try self.document.buffer.setCursor(0);
+                self.preferred_column = 0;
+                self.clampViewport(viewport_height, viewport_width);
+            },
+            .move_bottom => {
+                const last_line = self.document.lineCount() - 1;
+                const lr = self.document.lineRange(last_line).?;
+                try self.document.buffer.setCursor(lr.start);
+                self.preferred_column = 0;
+                self.clampViewport(viewport_height, viewport_width);
+            },
+            .move_word_forward => {
+                const cur = self.cursor();
+                const doc_len = self.document.buffer.len();
+                if (cur < doc_len) {
+                    var p = cur;
+                    const first_b = self.document.buffer.byteAt(p).?;
+                    const is_ws = (first_b == ' ' or first_b == '\t' or first_b == '\r' or first_b == '\n');
+                    if (is_ws) {
+                        while (p < doc_len) {
+                            const b = self.document.buffer.byteAt(p).?;
+                            if (b == ' ' or b == '\t' or b == '\r' or b == '\n') {
+                                p += 1;
+                            } else break;
+                        }
+                    } else {
+                        const is_wc = std.ascii.isAlphanumeric(first_b) or first_b == '_';
+                        while (p < doc_len) {
+                            const b = self.document.buffer.byteAt(p).?;
+                            if (b == ' ' or b == '\t' or b == '\r' or b == '\n') break;
+                            const b_is_wc = std.ascii.isAlphanumeric(b) or b == '_';
+                            if (b_is_wc != is_wc) break;
+                            p += 1;
+                        }
+                        while (p < doc_len) {
+                            const b = self.document.buffer.byteAt(p).?;
+                            if (b == ' ' or b == '\t' or b == '\r' or b == '\n') {
+                                p += 1;
+                            } else break;
+                        }
+                    }
+                    try self.document.buffer.setCursor(p);
+                    self.preferred_column = self.currentColumn();
+                    self.clampViewport(viewport_height, viewport_width);
+                }
+            },
+            .move_word_backward => {
+                const cur = self.cursor();
+                if (cur > 0) {
+                    var p = cur;
+                    while (p > 0) {
+                        const b = self.document.buffer.byteAt(p - 1).?;
+                        if (b == ' ' or b == '\t' or b == '\r' or b == '\n') {
+                            p -= 1;
+                        } else break;
+                    }
+                    if (p > 0) {
+                        const last_b = self.document.buffer.byteAt(p - 1).?;
+                        const is_wc = std.ascii.isAlphanumeric(last_b) or last_b == '_';
+                        while (p > 0) {
+                            const b = self.document.buffer.byteAt(p - 1).?;
+                            if (b == ' ' or b == '\t' or b == '\r' or b == '\n') break;
+                            const b_is_wc = std.ascii.isAlphanumeric(b) or b == '_';
+                            if (b_is_wc != is_wc) break;
+                            p -= 1;
+                        }
+                    }
+                    try self.document.buffer.setCursor(p);
+                    self.preferred_column = self.currentColumn();
+                    self.clampViewport(viewport_height, viewport_width);
+                }
+            },
             .page_up => {
                 const step = @max(1, viewport_height -| 1);
                 const cur_line = self.currentLine();
@@ -390,6 +481,7 @@ pub const Editor = struct {
                 self.clampViewport(viewport_height, viewport_width);
             },
             .insert_codepoint => |cp| {
+                self.clearVisual();
                 // Reject NUL, C0/C1 controls, surrogates, and DEL
                 if (cp == 0 or (cp < 32 and cp != '\t' and cp != '\n' and cp != '\r') or (cp >= 0x80 and cp <= 0x9F) or (cp >= 0xD800 and cp <= 0xDFFF) or cp == 0x7F) {
                     return true;
@@ -404,6 +496,7 @@ pub const Editor = struct {
                 self.clampViewport(viewport_height, viewport_width);
             },
             .insert_tab => {
+                self.clearVisual();
                 try self.document.insertBytes("\t");
                 self.dirty = true;
                 self.validation_error = null;
@@ -411,6 +504,7 @@ pub const Editor = struct {
                 self.clampViewport(viewport_height, viewport_width);
             },
             .insert_newline => {
+                self.clearVisual();
                 try self.document.insertBytes("\r\n");
                 self.dirty = true;
                 self.validation_error = null;
@@ -418,6 +512,7 @@ pub const Editor = struct {
                 self.clampViewport(viewport_height, viewport_width);
             },
             .backspace => {
+                self.clearVisual();
                 _ = try self.document.deleteBeforeAtom();
                 self.dirty = true;
                 self.validation_error = null;
@@ -425,6 +520,7 @@ pub const Editor = struct {
                 self.clampViewport(viewport_height, viewport_width);
             },
             .delete => {
+                self.clearVisual();
                 _ = try self.document.deleteAfterAtom();
                 self.dirty = true;
                 self.validation_error = null;
@@ -432,6 +528,7 @@ pub const Editor = struct {
                 self.clampViewport(viewport_height, viewport_width);
             },
             .delete_word_before => {
+                self.clearVisual();
                 const cur = self.cursor();
                 const cur_line = self.currentLine();
                 const lr = self.document.lineRange(cur_line).?;
@@ -462,6 +559,7 @@ pub const Editor = struct {
                 }
             },
             .delete_to_line_start => {
+                self.clearVisual();
                 const cur = self.cursor();
                 const cur_line = self.currentLine();
                 const lr = self.document.lineRange(cur_line).?;
@@ -473,6 +571,17 @@ pub const Editor = struct {
                     self.clampViewport(viewport_height, viewport_width);
                 }
             },
+        }
+
+        // Update visual selection cursor on motion
+        switch (action) {
+            .move_left, .move_right, .move_up, .move_down, .move_home, .move_end, .move_first_non_whitespace, .move_word_forward, .move_word_backward, .move_top, .move_bottom, .page_up, .page_down => {
+                if (self.selection) |*sel| {
+                    sel.cursor = @intCast(self.cursor());
+                    self.visual_anchor = sel.anchor;
+                }
+            },
+            else => {},
         }
 
         return true;

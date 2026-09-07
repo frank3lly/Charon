@@ -365,6 +365,16 @@ pub const REGISTRY = [_]RegistryEntry{
         .is_available = availFuzzer,
         .shortcut = null,
     },
+    .{
+        .id = .yank,
+        .sigil = '/',
+        .name = "yank",
+        .usage = "/yank",
+        .summary = "yank selection or document to clipboard",
+        .arity = .{ .exact = 0 },
+        .is_available = availAlways,
+        .shortcut = "[y]",
+    },
 
     // Global commands (sigil ':')
     .{

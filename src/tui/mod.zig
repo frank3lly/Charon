@@ -15,6 +15,8 @@ pub const theme = @import("theme.zig");
 pub const search = @import("search.zig");
 pub const editor = @import("editor/mod.zig");
 pub const command = @import("command.zig");
+pub const selection = @import("selection.zig");
+pub const clipboard = @import("clipboard.zig");
 
 pub const Key = terminal.Key;
 pub const KeyEvent = terminal.KeyEvent;
@@ -60,9 +62,12 @@ test {
     _ = theme;
     _ = search;
     _ = editor;
+    _ = selection;
+    _ = clipboard;
     _ = @import("tui_test.zig");
     _ = @import("layout_test.zig");
     _ = @import("vim_test.zig");
     _ = @import("search_test.zig");
     _ = @import("command_tests.zig");
+    _ = @import("visual_test.zig");
 }

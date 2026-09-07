@@ -237,6 +237,24 @@ pub const FuzzerConfig = struct {
     }
 };
 
+pub const ClipboardConfig = struct {
+    enabled: bool = true,
+    method: []u8,
+    max_bytes: usize = 102400,
+
+    pub fn clone(self: *const ClipboardConfig, allocator: std.mem.Allocator) !ClipboardConfig {
+        return .{
+            .enabled = self.enabled,
+            .method = try allocator.dupe(u8, self.method),
+            .max_bytes = self.max_bytes,
+        };
+    }
+
+    pub fn deinit(self: *ClipboardConfig, allocator: std.mem.Allocator) void {
+        allocator.free(self.method);
+    }
+};
+
 pub const Config = struct {
     allocator: std.mem.Allocator,
     proxy: ProxyConfig,
@@ -248,6 +266,7 @@ pub const Config = struct {
     export_config: ExportConfig,
     scope: ScopeConfig,
     fuzzer: FuzzerConfig,
+    clipboard: ClipboardConfig,
 
     pub fn initDefault(allocator: std.mem.Allocator) !Config {
         const host = try allocator.dupe(u8, "127.0.0.1");
@@ -270,6 +289,9 @@ pub const Config = struct {
 
         const charset = try allocator.dupe(u8, "abcdefghijklmnopqrstuvwxyz0123456789");
         errdefer allocator.free(charset);
+
+        const clipboard_method = try allocator.dupe(u8, "osc52");
+        errdefer allocator.free(clipboard_method);
 
         return Config{
             .allocator = allocator,
@@ -314,6 +336,11 @@ pub const Config = struct {
                 .min_length = 1,
                 .max_length = 4,
             },
+            .clipboard = .{
+                .enabled = true,
+                .method = clipboard_method,
+                .max_bytes = 102400,
+            },
         };
     }
 
@@ -329,6 +356,7 @@ pub const Config = struct {
             .export_config = self.export_config,
             .scope = try self.scope.clone(allocator),
             .fuzzer = try self.fuzzer.clone(allocator),
+            .clipboard = try self.clipboard.clone(allocator),
         };
     }
 
@@ -339,5 +367,6 @@ pub const Config = struct {
         self.ui.deinit(self.allocator);
         self.scope.deinit(self.allocator);
         self.fuzzer.deinit(self.allocator);
+        self.clipboard.deinit(self.allocator);
     }
 };

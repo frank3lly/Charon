@@ -236,6 +236,13 @@ pub fn renderFullFrame(
         .match_total = match_total,
         .search_query = search_query,
     };
+    if (mode == .visual or mode == .visual_line) {
+        if (active_editor) |ed| {
+            if (ed.selection) |sel| {
+                tele_info.visual_byte_count = sel.selectedByteCount(&ed.document) catch null;
+            }
+        }
+    }
     if (active_tab == .fuzzer and fuzzer_controller != null) {
         const ctrl = fuzzer_controller.?;
         tele_info.is_fuzzer = true;
@@ -266,6 +273,9 @@ pub fn renderFullFrame(
         tele_info.intercept_total = it.intercept_total;
         tele_info.auto_forward_sec = it.auto_forward_sec;
         tele_info.status_message = it.status_message;
+        if (it.visual_byte_count) |vbc| {
+            tele_info.visual_byte_count = vbc;
+        }
     }
     try renderTelemetryBar(writer, cols, tele_info);
     try writer.writeAll("\r\n");
@@ -346,6 +356,9 @@ fn renderEditorLine(
     const lr = ed.document.lineRange(doc_line_idx).?;
     const cursor_offset = ed.cursor();
     const is_cursor_line = (ed.currentLine() == doc_line_idx);
+    const visual_range = ed.getVisualRange();
+    const is_line_mode = (ed.selection != null and ed.selection.?.kind == .line);
+    const line_is_selected = if (visual_range) |vr| (lr.start < vr.end and lr.next_start > vr.start) else false;
 
     var offset = lr.start;
     var visual_col: usize = 0;
@@ -353,9 +366,12 @@ fn renderEditorLine(
     while (offset < lr.content_end and printed_line < max_width) {
         const b = ed.document.buffer.byteAt(offset).?;
         const is_cursor = is_cursor_line and (offset == cursor_offset);
+        const is_visual = if (visual_range) |vr| (offset >= vr.start and offset < vr.end) else false;
 
         if (is_cursor) {
-            try writer.writeAll("\x1b[7m" ++ Theme.FG_ACCENT_STRONG);
+            try writer.writeAll(Theme.INVERT ++ Theme.FG_ACCENT_STRONG);
+        } else if (is_visual) {
+            try writer.writeAll(Theme.SELECTION_BG ++ Theme.FG_TEXT_STRONG);
         }
 
         if (b == '\t') {
@@ -399,14 +415,22 @@ fn renderEditorLine(
             offset += seq_len;
         }
 
-        if (is_cursor) {
+        if (is_cursor or is_visual) {
             try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
         }
     }
 
     if (is_cursor_line and cursor_offset >= lr.content_end and printed_line < max_width) {
-        try writer.writeAll("\x1b[7m" ++ Theme.FG_ACCENT_STRONG ++ " " ++ Theme.RESET ++ Theme.SURFACE);
+        try writer.writeAll(Theme.INVERT ++ Theme.FG_ACCENT_STRONG ++ " " ++ Theme.RESET ++ Theme.SURFACE);
         printed_line += 1;
+    }
+
+    if (is_line_mode and line_is_selected and printed_line < max_width) {
+        try writer.writeAll(Theme.SELECTION_BG);
+        while (printed_line < max_width) : (printed_line += 1) {
+            try writer.writeByte(' ');
+        }
+        try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
     }
 
     return printed_line;
