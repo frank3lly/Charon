@@ -6,6 +6,9 @@ const result_ring_mod = @import("result_ring.zig");
 const worker_mod = @import("worker.zig");
 const dispatcher_mod = @import("dispatcher.zig");
 
+const result_spool_mod = @import("result_spool.zig");
+const result_service_mod = @import("result_service.zig");
+
 pub const AttackId = plan_mod.AttackId;
 pub const AttackType = plan_mod.AttackType;
 pub const AttackError = plan_mod.AttackError;
@@ -21,7 +24,8 @@ pub const BaselineHttp = result_ring_mod.BaselineHttp;
 pub const BaselineEnvelope = result_ring_mod.BaselineEnvelope;
 pub const ResultEnvelope = result_ring_mod.ResultEnvelope;
 pub const WorkerMessage = result_ring_mod.WorkerMessage;
-pub const ResultSpool = dispatcher_mod.ResultSpool;
+pub const ResultSpool = result_spool_mod.ResultSpool;
+pub const ResultService = result_service_mod.ResultService;
 
 pub const Counters = struct {
     queued: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -45,7 +49,8 @@ pub const AttackRuntime = struct {
     result_writer_thread: ?std.Thread = null,
     writer_wakeup: WakePipe,
     counters: Counters = .{},
-    spool: ResultSpool,
+    spool: *ResultSpool,
+    result_service: *ResultService,
 
     // Baseline synchronization
     baseline_mutex: std.Thread.Mutex = .{},
@@ -67,11 +72,11 @@ pub const AttackRuntime = struct {
         const runtime = try allocator.create(AttackRuntime);
         errdefer allocator.destroy(runtime);
 
-        const spool = try ResultSpool.init(allocator, plan.attack_id, plan.total_jobs, capture_envelopes);
-        errdefer {
-            var spool_mut = spool;
-            spool_mut.deinit();
-        }
+        const spool = try ResultSpool.initFull(allocator, null, plan.attack_id, plan.total_jobs, null, capture_envelopes);
+        errdefer spool.deinit();
+
+        const result_service = try ResultService.init(allocator, plan.attack_id, spool);
+        errdefer result_service.deinit();
 
         const jobs = try JobQueue.init(allocator, plan.workers);
         errdefer {
@@ -111,6 +116,7 @@ pub const AttackRuntime = struct {
             .writer_wakeup = writer_wakeup,
             .counters = .{},
             .spool = spool,
+            .result_service = result_service,
             .baseline_mutex = .{},
             .baseline_cond = .{},
             .baseline_done = false,
@@ -301,6 +307,8 @@ pub const AttackRuntime = struct {
                 w.thread = null;
             }
         }
+        self.writer_stop.store(true, .release);
+        self.writer_wakeup.notify();
         if (self.result_writer_thread) |t| {
             t.join();
             self.result_writer_thread = null;
@@ -360,7 +368,8 @@ pub const AttackRuntime = struct {
         self.allocator.free(self.workers);
         self.writer_wakeup.deinit();
 
-        // 9. finalize/delete spool
+        // 9. finalize/delete spool and result service
+        self.result_service.deinit();
         self.spool.deinit();
 
         // 10. deinit queue, plan, payload descriptors/index, arenas, arrays

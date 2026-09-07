@@ -86,18 +86,15 @@ pub const CharsetSource = payload_mod.CharsetSource;
 pub const PayloadConfig = payload_mod.PayloadConfig;
 pub const PayloadSource = payload_mod.PayloadSource;
 
-pub const ResultError = error{
-    ResultSpoolCorrupt,
-    ResultSpoolFull,
-    DuplicateOrdinal,
-    WrongAttack,
-    InvalidRecord,
-    InvalidPage,
-    StaleGeneration,
-    SortCancelled,
-    SortFailed,
-    ChannelFull,
-};
+pub const result_mod = @import("result.zig");
+pub const result_service_mod = @import("result_service.zig");
+pub const result_sort_mod = @import("result_sort.zig");
+
+pub const ResultError = result_mod.ResultError;
+pub const DisplayResult = result_mod.DisplayResult;
+pub const OwnedPage = result_mod.OwnedPage;
+pub const SortKey = result_sort_mod.SortKey;
+pub const SortDirection = result_sort_mod.SortDirection;
 
 pub const FuzzerWorkspaceError = error{
     NoSelectedExchange,
@@ -115,42 +112,10 @@ pub const FuzzerWorkspaceError = error{
 
 pub const AttackRuntime = @import("attack_runtime.zig").AttackRuntime;
 
-pub const SortKey = enum {
-    ordinal,
-    payload,
-    status,
-    length,
-    time,
-};
-
-pub const SortDirection = enum {
-    ascending,
-    descending,
-};
-
-pub const DisplayResult = struct {
-    ordinal: u64,
-    payload: []const u8,
-    status: ?u16,
-    length: ?u64,
-    time_ms: u64,
-};
-
-pub const OwnedPage = struct {
-    attack_id: AttackId,
-    view_generation: u64,
-    first_row: u64,
-    rows: []DisplayResult,
-
-    pub fn deinit(self: *OwnedPage, allocator: std.mem.Allocator) void {
-        allocator.free(self.rows);
-    }
-};
-
 pub const ResultViewState = struct {
-    allocator: std.mem.Allocator,
+    attack_id: ?AttackId = null,
     view_generation: u64 = 0,
-    sort_key: SortKey = .ordinal,
+    sort_key: SortKey = .number,
     sort_direction: SortDirection = .ascending,
     selected_view_row: u64 = 0,
     top_view_row: u64 = 0,
@@ -159,9 +124,27 @@ pub const ResultViewState = struct {
     prefetch_page: ?OwnedPage = null,
     request_pending: bool = false,
     sort_pending: bool = false,
+    sorted_prefix_count: u64 = 0,
+    sort_progress_pct: ?u8 = null,
+    allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) ResultViewState {
-        return .{ .allocator = allocator };
+        return .{
+            .attack_id = null,
+            .view_generation = 0,
+            .sort_key = .number,
+            .sort_direction = .ascending,
+            .selected_view_row = 0,
+            .top_view_row = 0,
+            .committed_snapshot = 0,
+            .current_page = null,
+            .prefetch_page = null,
+            .request_pending = false,
+            .sort_pending = false,
+            .sorted_prefix_count = 0,
+            .sort_progress_pct = null,
+            .allocator = allocator,
+        };
     }
 
     pub fn deinit(self: *ResultViewState) void {

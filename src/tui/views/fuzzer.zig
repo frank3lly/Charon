@@ -8,6 +8,9 @@ const controller_mod = @import("../../fuzzer/controller.zig");
 const FuzzerController = controller_mod.FuzzerController;
 const payload_config_widget = @import("../widgets/payload_config.zig");
 const UiConfig = @import("../../config/model.zig").UiConfig;
+const fuzzer_results_widget = @import("../widgets/fuzzer_results.zig");
+const result_mod = @import("../../fuzzer/result.zig");
+const DisplayResult = result_mod.DisplayResult;
 
 pub const FullLayoutDimensions = struct {
     template_width: u16,
@@ -335,14 +338,13 @@ fn renderFullLayout(writer: anytype, rect: Rect, ctrl: *const FuzzerController) 
 
     // --- Bottom: Results Table ---
     var res_y: u16 = 0;
+    const col_vis = fuzzer_results_widget.computeColumnVisibility(rect.width);
     while (res_y < dims.results_height) : (res_y += 1) {
         if (res_y == 0) {
-            // Results Header: "3 Results · COMPLETE/TOTAL"
+            // Results Header: "3 Results · COMPLETE/TOTAL [sorting: X%]"
             try writer.writeAll(Theme.SURFACE_RAISED);
-            var title_buf: [64]u8 = undefined;
-            const completed = model.results.committed_snapshot;
-            const total = model.results.committed_snapshot; // Or planned total
-            const title = std.fmt.bufPrint(&title_buf, " 3 Results · {d}/{d}", .{ completed, total }) catch " 3 Results · 0/0";
+            var title_buf: [128]u8 = undefined;
+            const title = formatResultsHeader(&title_buf, model);
             const focus_badge = if (results_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
             const focus_len: usize = if (results_focused) 6 else 0;
 
@@ -356,15 +358,60 @@ fn renderFullLayout(writer: anytype, rect: Rect, ctrl: *const FuzzerController) 
             try writer.writeAll(focus_badge);
         } else if (res_y == 1) {
             // Columns
-            try writer.writeAll(Theme.SURFACE ++ Theme.FG_MUTED);
-            const hdr = "   #   │ Payload                        │ Status │ Length   │ Time   ";
-            try cells.writePadded(writer, hdr, rect.width);
+            try fuzzer_results_widget.renderHeader(writer, col_vis, rect.width, model.results.sort_key, model.results.sort_direction);
         } else {
             // Data row
-            try writer.writeAll(Theme.SURFACE);
-            try cells.spaces(writer, rect.width);
+            const row_offset = res_y - 2;
+            const target_row = model.results.top_view_row + row_offset;
+            if (target_row < model.results.committed_snapshot) {
+                if (getDisplayResult(&model.results, target_row)) |res| {
+                    const is_selected = (target_row == model.results.selected_view_row);
+                    try fuzzer_results_widget.renderRow(writer, res, is_selected, false, col_vis, rect.width);
+                } else {
+                    try writer.writeAll(Theme.SURFACE ++ Theme.FG_MUTED);
+                    if (row_offset == 0) {
+                        try cells.writePadded(writer, "  Loading results…", rect.width);
+                    } else {
+                        try cells.spaces(writer, rect.width);
+                    }
+                }
+            } else {
+                try writer.writeAll(Theme.SURFACE);
+                try cells.spaces(writer, rect.width);
+            }
         }
         try writer.writeAll(Theme.RESET ++ "\r\n");
+    }
+}
+
+fn getDisplayResult(results: *const @import("../../fuzzer/model.zig").ResultViewState, target_row: u64) ?DisplayResult {
+    if (results.current_page) |cp| {
+        if (target_row >= cp.first_row and target_row < cp.first_row + cp.rows.len) {
+            return cp.rows[@intCast(target_row - cp.first_row)];
+        }
+    }
+    if (results.prefetch_page) |pp| {
+        if (target_row >= pp.first_row and target_row < pp.first_row + pp.rows.len) {
+            return pp.rows[@intCast(target_row - pp.first_row)];
+        }
+    }
+    return null;
+}
+
+fn formatResultsHeader(title_buf: []u8, model: *const @import("../../fuzzer/model.zig").FuzzerModel) []const u8 {
+    const completed = model.results.committed_snapshot;
+    const total = if (model.runtime) |rt| rt.plan.total_jobs else completed;
+    if (model.results.sort_pending) {
+        if (model.results.sort_progress_pct) |pct| {
+            return std.fmt.bufPrint(title_buf, " 3 Results · {d}/{d} [sorting: {d}%]", .{ completed, total, pct }) catch " 3 Results";
+        } else {
+            return std.fmt.bufPrint(title_buf, " 3 Results · {d}/{d} [sorting…]", .{ completed, total }) catch " 3 Results";
+        }
+    } else if (model.results.view_generation > 0 and completed > model.results.sorted_prefix_count) {
+        const live = completed - model.results.sorted_prefix_count;
+        return std.fmt.bufPrint(title_buf, " 3 Results · {d}/{d} [sorted {d} + live {d}]", .{ completed, total, model.results.sorted_prefix_count, live }) catch " 3 Results";
+    } else {
+        return std.fmt.bufPrint(title_buf, " 3 Results · {d}/{d}", .{ completed, total }) catch " 3 Results · 0/0";
     }
 }
 
@@ -377,14 +424,14 @@ fn renderCompactLayout(writer: anytype, rect: Rect, ctrl: *const FuzzerControlle
         if (y == 0) {
             // Header for active compact pane
             try writer.writeAll(Theme.SURFACE_RAISED);
-            var title_buf: [64]u8 = undefined;
+            var title_buf: [128]u8 = undefined;
             const title = switch (pane_idx) {
                 0 => if (model.positionCount()) |n|
                     std.fmt.bufPrint(&title_buf, " 1 Request Template · {d} positions", .{n}) catch " 1 Request Template"
                 else
                     " 1 Request Template · ? positions",
                 1 => std.fmt.bufPrint(&title_buf, " 2 Payload Configuration · {s}", .{model.attack_type.label()}) catch " 2 Payload Configuration",
-                2 => std.fmt.bufPrint(&title_buf, " 3 Results · {d}/{d}", .{ model.results.committed_snapshot, model.results.committed_snapshot }) catch " 3 Results · 0/0",
+                2 => formatResultsHeader(&title_buf, model),
                 else => unreachable,
             };
             const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
@@ -413,13 +460,28 @@ fn renderCompactLayout(writer: anytype, rect: Rect, ctrl: *const FuzzerControlle
                     try payload_config_widget.render(writer, model, ctrl.selected_field, rect.width, 1, ctrl.selected_field == form_line);
                 },
                 2 => {
+                    const col_vis = fuzzer_results_widget.computeColumnVisibility(rect.width);
                     if (y == 1) {
-                        try writer.writeAll(Theme.SURFACE ++ Theme.FG_MUTED);
-                        const hdr = "   #   │ Payload                        │ Status │ Length   │ Time   ";
-                        try cells.writePadded(writer, hdr, rect.width);
+                        try fuzzer_results_widget.renderHeader(writer, col_vis, rect.width, model.results.sort_key, model.results.sort_direction);
                     } else {
-                        try writer.writeAll(Theme.SURFACE);
-                        try cells.spaces(writer, rect.width);
+                        const row_offset = y - 2;
+                        const target_row = model.results.top_view_row + row_offset;
+                        if (target_row < model.results.committed_snapshot) {
+                            if (getDisplayResult(&model.results, target_row)) |res| {
+                                const is_selected = (target_row == model.results.selected_view_row);
+                                try fuzzer_results_widget.renderRow(writer, res, is_selected, false, col_vis, rect.width);
+                            } else {
+                                try writer.writeAll(Theme.SURFACE ++ Theme.FG_MUTED);
+                                if (row_offset == 0) {
+                                    try cells.writePadded(writer, "  Loading results…", rect.width);
+                                } else {
+                                    try cells.spaces(writer, rect.width);
+                                }
+                            }
+                        } else {
+                            try writer.writeAll(Theme.SURFACE);
+                            try cells.spaces(writer, rect.width);
+                        }
                     }
                 },
                 else => unreachable,

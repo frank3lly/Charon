@@ -58,6 +58,24 @@ pub const ResultSpool = dispatcher.ResultSpool;
 pub const AttackRuntime = attack_runtime.AttackRuntime;
 pub const Counters = attack_runtime.Counters;
 
+pub const result = @import("result.zig");
+pub const result_spool = @import("result_spool.zig");
+pub const result_sort = @import("result_sort.zig");
+pub const result_service = @import("result_service.zig");
+
+pub const DiffKind = result.DiffKind;
+pub const Record = result.Record;
+pub const DisplayResult = result.DisplayResult;
+pub const OwnedPage = result.OwnedPage;
+pub const PageRequest = result.PageRequest;
+pub const SortKey = result_sort.SortKey;
+pub const SortDirection = result_sort.SortDirection;
+pub const ResultService = result_service.ResultService;
+pub const ResultRequest = result_service.ResultRequest;
+pub const ResultReply = result_service.ResultReply;
+pub const RequestChannel = result_service.RequestChannel;
+pub const ReplyChannel = result_service.ReplyChannel;
+
 test {
     std.testing.refAllDecls(@This());
     _ = model;
@@ -73,8 +91,13 @@ test {
     _ = worker;
     _ = dispatcher;
     _ = attack_runtime;
+    _ = result;
+    _ = result_spool;
+    _ = result_sort;
+    _ = result_service;
     _ = @import("workspace_test.zig");
     _ = @import("position_test.zig");
     _ = @import("attack_test.zig");
+    _ = @import("result_test.zig");
 }
 

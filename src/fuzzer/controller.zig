@@ -665,15 +665,28 @@ pub const FuzzerController = struct {
         const total = self.model.results.committed_snapshot;
         if (total == 0) return;
         self.model.results.selected_view_row = @min(self.model.results.selected_view_row + count, total - 1);
+        self.adjustResultsViewport(20);
     }
 
     pub fn moveResultsUp(self: *FuzzerController, count: usize) void {
         self.model.results.selected_view_row = self.model.results.selected_view_row -| count;
+        self.adjustResultsViewport(20);
+    }
+
+    pub fn pageResultsDown(self: *FuzzerController, visible_rows: usize) void {
+        const delta = @max(1, visible_rows -| 1);
+        self.moveResultsDown(delta);
+    }
+
+    pub fn pageResultsUp(self: *FuzzerController, visible_rows: usize) void {
+        const delta = @max(1, visible_rows -| 1);
+        self.moveResultsUp(delta);
     }
 
     pub fn jumpResultsTop(self: *FuzzerController) void {
         self.model.results.selected_view_row = 0;
         self.model.results.top_view_row = 0;
+        self.adjustResultsViewport(20);
     }
 
     pub fn jumpResultsBottom(self: *FuzzerController) void {
@@ -681,5 +694,195 @@ pub const FuzzerController = struct {
         if (total > 0) {
             self.model.results.selected_view_row = total - 1;
         }
+        self.adjustResultsViewport(20);
+    }
+
+    pub fn adjustResultsViewport(self: *FuzzerController, visible_rows: usize) void {
+        const total = self.model.results.committed_snapshot;
+        if (total == 0) {
+            self.model.results.selected_view_row = 0;
+            self.model.results.top_view_row = 0;
+            return;
+        }
+
+        if (self.model.results.selected_view_row >= total) {
+            self.model.results.selected_view_row = total - 1;
+        }
+
+        if (self.model.results.selected_view_row < self.model.results.top_view_row) {
+            self.model.results.top_view_row = self.model.results.selected_view_row;
+        } else if (visible_rows > 0 and self.model.results.selected_view_row >= self.model.results.top_view_row + visible_rows) {
+            self.model.results.top_view_row = self.model.results.selected_view_row - visible_rows + 1;
+        }
+
+        self.checkAndRequestPage(visible_rows);
+    }
+
+    pub fn checkAndRequestPage(self: *FuzzerController, visible_rows: usize) void {
+        const attack_id = self.model.active_attack_id orelse return;
+        const view_gen = self.model.results.view_generation;
+        const top = self.model.results.top_view_row;
+        const needed_rows = @max(1, visible_rows);
+
+        // Check current_page
+        if (self.model.results.current_page) |cp| {
+            if (cp.attack_id == attack_id and cp.view_generation == view_gen and
+                cp.first_row <= top and top + needed_rows <= cp.first_row + cp.rows.len)
+            {
+                return;
+            }
+        }
+
+        // Check prefetch_page
+        if (self.model.results.prefetch_page) |pref| {
+            if (pref.attack_id == attack_id and pref.view_generation == view_gen and
+                pref.first_row <= top and top + needed_rows <= pref.first_row + pref.rows.len)
+            {
+                if (self.model.results.current_page) |*cur| cur.deinit(self.model.allocator);
+                self.model.results.current_page = pref;
+                self.model.results.prefetch_page = null;
+                self.enqueuePrefetch(pref.first_row + pref.rows.len);
+                return;
+            }
+        }
+
+        // Not cached: enqueue page request if not pending
+        if (!self.model.results.request_pending) {
+            if (self.model.runtime) |rt| {
+                const req_count = @min(@as(u16, 512), @as(u16, @intCast(@max(64, needed_rows))));
+                _ = rt.result_service.request_channel.push(.{
+                    .page = .{
+                        .attack_id = attack_id,
+                        .view_generation = view_gen,
+                        .first_row = top,
+                        .row_count = req_count,
+                    },
+                }) catch {};
+                rt.writer_wakeup.notify();
+                self.model.results.request_pending = true;
+            }
+        }
+    }
+
+    pub fn enqueuePrefetch(self: *FuzzerController, next_row: u64) void {
+        const attack_id = self.model.active_attack_id orelse return;
+        const total = self.model.results.committed_snapshot;
+        if (next_row >= total) return;
+
+        if (self.model.runtime) |rt| {
+            _ = rt.result_service.request_channel.push(.{
+                .page = .{
+                    .attack_id = attack_id,
+                    .view_generation = self.model.results.view_generation,
+                    .first_row = next_row,
+                    .row_count = 512,
+                },
+            }) catch {};
+            rt.writer_wakeup.notify();
+        }
+    }
+
+    pub fn tick(self: *FuzzerController) void {
+        const rt = self.model.runtime orelse return;
+
+        self.model.results.committed_snapshot = rt.counters.committed.load(.acquire);
+
+        while (rt.result_service.reply_channel.pop()) |reply| {
+            switch (reply) {
+                .page => |p| {
+                    const cur_att = self.model.active_attack_id orelse 0;
+                    if (p.attack_id != cur_att or p.view_generation != self.model.results.view_generation) {
+                        var p_mut = p;
+                        p_mut.deinit(self.model.allocator);
+                        continue;
+                    }
+
+                    self.model.results.request_pending = false;
+
+                    if (self.model.results.current_page == null or
+                        (p.first_row <= self.model.results.top_view_row and
+                         p.first_row + p.rows.len > self.model.results.top_view_row))
+                    {
+                        if (self.model.results.current_page) |*cur| cur.deinit(self.model.allocator);
+                        self.model.results.current_page = p;
+                        self.enqueuePrefetch(p.first_row + p.rows.len);
+                    } else {
+                        if (self.model.results.prefetch_page) |*pref| pref.deinit(self.model.allocator);
+                        self.model.results.prefetch_page = p;
+                    }
+                },
+                .sort_ready => |sr| {
+                    if (sr.attack_id == (self.model.active_attack_id orelse 0) and
+                        sr.view_generation == self.model.results.view_generation)
+                    {
+                        self.model.results.sort_pending = false;
+                        self.model.results.sort_progress_pct = null;
+                        self.model.results.sorted_prefix_count = sr.sorted_count;
+                        if (self.model.results.current_page) |*cur| cur.deinit(self.model.allocator);
+                        if (self.model.results.prefetch_page) |*pref| pref.deinit(self.model.allocator);
+                        self.model.results.current_page = null;
+                        self.model.results.prefetch_page = null;
+                        self.checkAndRequestPage(20);
+                    }
+                },
+                .sort_progress => |sp| {
+                    const pct: u8 = if (sp.total > 0) @intCast(@min(100, (sp.processed * 100) / sp.total)) else 0;
+                    self.model.results.sort_progress_pct = pct;
+                },
+                .err => |_| {
+                    self.model.results.request_pending = false;
+                    self.model.results.sort_pending = false;
+                    self.model.results.sort_progress_pct = null;
+                },
+            }
+        }
+
+        if (self.model.results.current_page == null and self.model.results.committed_snapshot > 0 and !self.model.results.request_pending) {
+            self.checkAndRequestPage(20);
+        }
+    }
+
+    pub fn cycleSort(self: *FuzzerController) void {
+        const next_key: model_mod.SortKey = switch (self.model.results.sort_key) {
+            .number => .payload,
+            .payload => .position,
+            .position => .status,
+            .status => .length,
+            .length => .time,
+            .time => .diff,
+            .diff => .number,
+        };
+        self.setSort(next_key, .ascending);
+    }
+
+    pub fn triggerSortKey(self: *FuzzerController, key: model_mod.SortKey) void {
+        if (self.model.results.sort_key == key) {
+            const new_dir: model_mod.SortDirection = if (self.model.results.sort_direction == .ascending) .descending else .ascending;
+            self.setSort(key, new_dir);
+        } else {
+            self.setSort(key, .ascending);
+        }
+    }
+
+    pub fn setSort(self: *FuzzerController, key: model_mod.SortKey, dir: model_mod.SortDirection) void {
+        self.model.results.sort_key = key;
+        self.model.results.sort_direction = dir;
+        self.model.results.view_generation += 1;
+        self.model.results.sort_pending = true;
+
+        if (self.model.runtime) |rt| {
+            _ = rt.result_service.request_channel.push(.{
+                .sort = .{
+                    .attack_id = self.model.active_attack_id orelse 0,
+                    .view_generation = self.model.results.view_generation,
+                    .sort_key = key,
+                    .sort_direction = dir,
+                },
+            }) catch {};
+            rt.writer_wakeup.notify();
+        } else {
+            self.model.results.sort_pending = false;
+        }
     }
 };
+

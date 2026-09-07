@@ -296,6 +296,7 @@ pub const App = struct {
             self.status_message = self.export_status_buf;
         }
         if (self.fuzzer_controller) |ctrl| {
+            ctrl.tick();
             if (ctrl.pollIndexing()) |err| {
                 self.status_message = @errorName(err);
             }
@@ -1655,9 +1656,13 @@ pub const App = struct {
             }
         }
 
-        // Normal mode in Fuzzer: visual mode trigger and '§' typing
+        // Normal mode in Fuzzer: visual mode trigger, '§' typing, and 's' sort cycling
         if (self.mode == .normal and self.active_tab == .fuzzer and self.fuzzer_controller != null) {
             const ctrl = self.fuzzer_controller.?;
+            if (key.key == .char and key.ch == 's') {
+                ctrl.cycleSort();
+                return;
+            }
             if (ctrl.model.active_pane == .template) {
                 if (key.key == .char and (key.ch == 0x00A7 or key.ch == '§')) {
                     if (!(ctrl.beforeConfigOrTemplateEdit() catch false)) {

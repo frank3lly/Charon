@@ -57,4 +57,25 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run all unit tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+
+    // Scale Test Step (Spec 305 Section 12: 2,000,000 synthetic records)
+    const scale_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/fuzzer/scale_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "Charon", .module = mod },
+        },
+    });
+    scale_test_mod.linkSystemLibrary("ssl", .{});
+    scale_test_mod.linkSystemLibrary("crypto", .{});
+
+    const scale_tests = b.addTest(.{
+        .root_module = scale_test_mod,
+    });
+    const run_scale_tests = b.addRunArtifact(scale_tests);
+
+    const test_scale_step = b.step("test-scale", "Run 2,000,000-record scale test (Spec 305)");
+    test_scale_step.dependOn(&run_scale_tests.step);
 }

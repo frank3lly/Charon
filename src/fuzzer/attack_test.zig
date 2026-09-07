@@ -237,7 +237,7 @@ test "WakePipe: nonblocking notify and drain" {
 
 test "ResultSpool: duplicate completion detection" {
     const allocator = std.testing.allocator;
-    var spool = try ResultSpool.init(allocator, 42, 10, false);
+    var spool = try ResultSpool.init(allocator, null, 42, 10, null);
     defer spool.deinit();
 
     const env = ResultEnvelope{
@@ -261,19 +261,18 @@ test "ResultSpool: duplicate completion detection" {
     try std.testing.expect(spool.isCommitted(5));
     try std.testing.expect(!spool.isCommitted(4));
 
-    // Duplicate ordinal 5
-    try std.testing.expectError(error.DuplicateCompletion, spool.recordEnvelope(env));
+    try std.testing.expectError(error.DuplicateOrdinal, spool.recordEnvelope(env));
 
     // Mismatched attack id
     var env_wrong_id = env;
     env_wrong_id.attack_id = 999;
     env_wrong_id.ordinal = 6;
-    try std.testing.expectError(error.InternalInvariant, spool.recordEnvelope(env_wrong_id));
+    try std.testing.expectError(error.WrongAttack, spool.recordEnvelope(env_wrong_id));
 
     // Out of bounds ordinal
     var env_oob = env;
     env_oob.ordinal = 10;
-    try std.testing.expectError(error.InternalInvariant, spool.recordEnvelope(env_oob));
+    try std.testing.expectError(error.InvalidRecord, spool.recordEnvelope(env_oob));
 }
 
 test "plan: Sniper and Battering Ram task mapping" {
