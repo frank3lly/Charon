@@ -35,6 +35,7 @@ pub const ActionId = enum {
     scope_add,
     scope_remove,
     scope_list,
+    scope_clear,
     sessions_clear,
     proxy_port,
     theme_select,
@@ -59,9 +60,12 @@ pub const ActionId = enum {
     fuzzer_sort,
 };
 
+pub const LocatedArg = @import("../filter/parser.zig").LocatedArg;
+
 pub const ActionRequest = struct {
     id: ActionId,
     args: []const []const u8 = &.{},
+    located_args: []const LocatedArg = &.{},
 };
 
 pub const ActionContext = struct {
@@ -74,6 +78,10 @@ pub const ActionContext = struct {
     repeater_successful_sends: usize = 0,
     repeater_has_dirty_tabs: bool = false,
     fuzzer_state: @import("../fuzzer/model.zig").AttackState = .draft,
+    filter_active: bool = false,
+    filter_term_count: usize = 0,
+    scope_include_count: usize = 0,
+    scope_exclude_count: usize = 0,
 };
 
 pub const Confirmation = struct {

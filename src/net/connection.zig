@@ -25,6 +25,8 @@ pub const ConnectionState = enum {
     intercepted_request,
     /// Request resolved from gate and queued for upstream transmission.
     queued_for_upstream,
+    /// Byte-transparent TCP tunnel for out-of-scope CONNECT requests.
+    tunneling,
     /// Connection is finishing and ready to be closed/reclaimed.
     closing,
 };
@@ -38,6 +40,9 @@ pub const Connection = struct {
     client_addr: std.net.Address,
     upstream_fd: i32,
     upstream_addr: ?std.net.Address,
+
+    /// Whether this request / connection is in scope for capture and MITM.
+    in_scope: bool = true,
 
     /// Whether this connection is upgraded to TLS.
     is_tls: bool,
@@ -86,6 +91,7 @@ pub const Connection = struct {
             .client_addr = undefined,
             .upstream_fd = -1,
             .upstream_addr = null,
+            .in_scope = true,
             .is_tls = false,
             .pending_write = &.{},
             .write_offset = 0,
@@ -158,6 +164,7 @@ pub const Connection = struct {
         self.buf_len = 0;
         self.buf_consumed = 0;
         self.upstream_addr = null;
+        self.in_scope = true;
         self.last_activity_ns = 0;
     }
 

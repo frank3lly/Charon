@@ -123,7 +123,7 @@ pub fn main() !void {
 
         // Process any received client requests and forward
         for (listener.connections) |*conn| {
-            Charon.proxy.processConnection(&listener, conn, event_ring, &session_store, &intercept_controller);
+            Charon.proxy.processConnection(&listener, conn, event_ring, &session_store, &intercept_controller, if (app) |*a| &a.scope else null);
         }
 
         // Sweep expired held requests
@@ -200,6 +200,8 @@ pub fn main() !void {
                     if (app) |*a| {
                         a.config.deinit();
                         a.config = loaded.config.clone(allocator) catch loaded.config;
+                        a.scope.deinit();
+                        a.scope = Charon.scope.Scope.initFromConfig(allocator, loaded.config.scope) catch Charon.scope.Scope.init(allocator);
                         a.status_message = "Configuration reloaded";
                     }
                 },

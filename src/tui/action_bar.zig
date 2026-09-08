@@ -104,8 +104,22 @@ pub fn renderActionBarWithContext(
         if (!entry.is_available(ctx)) continue;
 
         var label_buf: [32]u8 = undefined;
+        var filter_buf: [32]u8 = undefined;
+        var scope_buf: [32]u8 = undefined;
         const label_str = if (entry.id == .intercept_toggle) blk: {
             break :blk if (ctx.held_queue_len > 0 or ctx.has_held_request) "Intercept: on" else "Intercept: off";
+        } else if (entry.id == .proxy_filter or entry.id == .global_filter) blk: {
+            if (ctx.filter_active) {
+                break :blk std.fmt.bufPrint(&filter_buf, "Filter: {d}", .{ctx.filter_term_count}) catch "Filter: on";
+            } else {
+                break :blk "Filter: off";
+            }
+        } else if (entry.id == .proxy_scope or entry.id == .scope_list or entry.id == .scope_add) blk: {
+            if (ctx.scope_include_count == 0 and ctx.scope_exclude_count == 0) {
+                break :blk "Scope: all";
+            } else {
+                break :blk std.fmt.bufPrint(&scope_buf, "Scope: {d}/{d}", .{ ctx.scope_include_count, ctx.scope_exclude_count }) catch "Scope: on";
+            }
         } else if (entry.id == .fuzzer_mark_position) blk: {
             break :blk "Positions";
         } else if (entry.name.len > 0 and entry.name.len <= label_buf.len) blk: {

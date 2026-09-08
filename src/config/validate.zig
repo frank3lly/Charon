@@ -180,12 +180,39 @@ pub fn validateConfig(config: *const Config, check_fs_files: bool) ?ValidationEr
     if (validateColor("ui.colors.selection_bg", &colors.selection_bg)) |err| return err;
     if (validateColor("ui.colors.selection_text", &colors.selection_text)) |err| return err;
 
-    // 15. Scope lists: max 256 entries
+    // 15. Scope lists: max 256 entries, valid host glob patterns, no duplicates
     if (config.scope.include.len > 256) {
         return .{ .key = "scope.include", .message = "Scope include list exceeds maximum of 256 entries" };
     }
+    for (config.scope.include, 0..) |pat, i| {
+        if (pat.len == 0) return .{ .key = "scope.include", .message = "Scope include pattern cannot be empty" };
+        if (pat.len > 512) return .{ .key = "scope.include", .message = "Scope include pattern exceeds 512 bytes" };
+        var g = @import("../intercept/pattern.zig").HostGlob.init(std.heap.page_allocator, pat) catch {
+            return .{ .key = "scope.include", .message = "Invalid host glob pattern in scope include" };
+        };
+        g.deinit();
+        for (config.scope.include[0..i]) |prev| {
+            if (std.ascii.eqlIgnoreCase(prev, pat)) {
+                return .{ .key = "scope.include", .message = "Duplicate pattern in scope include list" };
+            }
+        }
+    }
+
     if (config.scope.exclude.len > 256) {
         return .{ .key = "scope.exclude", .message = "Scope exclude list exceeds maximum of 256 entries" };
+    }
+    for (config.scope.exclude, 0..) |pat, i| {
+        if (pat.len == 0) return .{ .key = "scope.exclude", .message = "Scope exclude pattern cannot be empty" };
+        if (pat.len > 512) return .{ .key = "scope.exclude", .message = "Scope exclude pattern exceeds 512 bytes" };
+        var g = @import("../intercept/pattern.zig").HostGlob.init(std.heap.page_allocator, pat) catch {
+            return .{ .key = "scope.exclude", .message = "Invalid host glob pattern in scope exclude" };
+        };
+        g.deinit();
+        for (config.scope.exclude[0..i]) |prev| {
+            if (std.ascii.eqlIgnoreCase(prev, pat)) {
+                return .{ .key = "scope.exclude", .message = "Duplicate pattern in scope exclude list" };
+            }
+        }
     }
 
     // 16. Intercept rules: max 256

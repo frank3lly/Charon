@@ -128,6 +128,13 @@ pub fn prepareReload(
         return .{ .err = msg };
     }
 
+    // 3.5 Precompile scope rules before commit (Spec 310 Section 8)
+    var precompiled_scope = @import("../scope/mod.zig").Scope.initFromConfig(allocator, candidate.scope) catch {
+        candidate.deinit();
+        return .{ .err = "Invalid scope rules in reload configuration" };
+    };
+    precompiled_scope.deinit();
+
     // 4. Check CA path immutability
     if (!std.mem.eql(u8, candidate.tls.ca_cert_path, ctx.current_ca_cert_path) or
         !std.mem.eql(u8, candidate.tls.ca_key_path, ctx.current_ca_key_path))

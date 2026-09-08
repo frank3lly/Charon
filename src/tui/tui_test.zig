@@ -202,3 +202,112 @@ test "statusColor helper" {
     try std.testing.expectEqualStrings(ANSI.FG_RED, ANSI.statusColor(500));
     try std.testing.expectEqualStrings(ANSI.FG_YELLOW, ANSI.statusColor(null));
 }
+
+test "TUI App: filter rebuild, selection preservation, and clear" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+
+    // Populate mock events: 1 (200), 2 (404), 3 (200), 4 (500), 5 (200)
+    const statuses = [_]u16{ 200, 404, 200, 500, 200 };
+    for (statuses, 1..) |st, id| {
+        var ev = Event.init();
+        ev.id = id;
+        ev.setMethod("GET");
+        ev.setHost("api.test");
+        ev.setPath("/item");
+        ev.status = st;
+        try app.events.append(ev);
+    }
+
+    try std.testing.expectEqual(@as(usize, 5), app.getVisibleCount());
+
+    // Select index 1 (ID 2 with status 404)
+    app.selected_index = 1;
+    try std.testing.expectEqual(@as(?u64, 2), app.getSelectedExchangeId());
+
+    // Apply filter: status=200
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    const filter_cmd = ":filter status=200";
+    for (filter_cmd[1..]) |c| {
+        app.handleKey(.{ .key = .char, .ch = c });
+    }
+    app.handleKey(.{ .key = .enter });
+
+    // Step rebuild in tick
+    app.tick();
+
+    // Visible should now be [1, 3, 5] (count 3)
+    try std.testing.expectEqual(@as(usize, 3), app.getVisibleCount());
+    const vis = app.getVisibleEvents();
+    try std.testing.expectEqual(@as(u64, 1), vis[0].id);
+    try std.testing.expectEqual(@as(u64, 3), vis[1].id);
+    try std.testing.expectEqual(@as(u64, 5), vis[2].id);
+
+    // ID 2 was filtered out -> next higher visible ID is 3 (at index 1)
+    try std.testing.expectEqual(@as(?u64, 3), app.getSelectedExchangeId());
+    try std.testing.expectEqual(@as(usize, 1), app.selected_index);
+
+    // Filter clear
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    const clear_cmd = ":filter clear";
+    for (clear_cmd[1..]) |c| {
+        app.handleKey(.{ .key = .char, .ch = c });
+    }
+    app.handleKey(.{ .key = .enter });
+    app.tick();
+
+    try std.testing.expectEqual(@as(usize, 5), app.getVisibleCount());
+    try std.testing.expect(app.active_filter == null);
+}
+
+test "TUI App: scope commands add, remove, list, clear" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+
+    // 1. :scope add *.example.com
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    const cmd1 = ":scope add *.example.com";
+    for (cmd1[1..]) |c| {
+        app.handleKey(.{ .key = .char, .ch = c });
+    }
+    app.handleKey(.{ .key = .enter });
+
+    try std.testing.expect(app.scope.isInScope("api.example.com"));
+    try std.testing.expect(!app.scope.isInScope("other.com"));
+
+    // 2. :scope add exclude test.example.com
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    const cmd2 = ":scope add exclude test.example.com";
+    for (cmd2[1..]) |c| {
+        app.handleKey(.{ .key = .char, .ch = c });
+    }
+    app.handleKey(.{ .key = .enter });
+
+    try std.testing.expect(!app.scope.isInScope("test.example.com"));
+    try std.testing.expect(app.scope.isInScope("api.example.com"));
+
+    // 3. :scope remove exclude test.example.com
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    const cmd3 = ":scope remove exclude test.example.com";
+    for (cmd3[1..]) |c| {
+        app.handleKey(.{ .key = .char, .ch = c });
+    }
+    app.handleKey(.{ .key = .enter });
+
+    try std.testing.expect(app.scope.isInScope("test.example.com"));
+
+    // 4. :scope clear all
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    const cmd4 = ":scope clear all";
+    for (cmd4[1..]) |c| {
+        app.handleKey(.{ .key = .char, .ch = c });
+    }
+    app.handleKey(.{ .key = .enter });
+
+    try std.testing.expectEqual(@as(usize, 0), app.scope.includes.len);
+    try std.testing.expectEqual(@as(usize, 0), app.scope.excludes.len);
+    // Empty scope includes all
+    try std.testing.expect(app.scope.isInScope("anything.com"));
+}

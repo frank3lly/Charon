@@ -219,8 +219,66 @@ pub fn processConnection(
     event_ring: anytype,
     session_store: ?*@import("../session/store.zig").SessionStore,
     controller: ?*@import("../intercept/controller.zig").InterceptController,
+    scope: ?*const @import("../scope/mod.zig").Scope,
 ) void {
     if (conn.state == .idle or conn.state == .closing or conn.state == .intercepted_request) return;
+
+    if (conn.state == .tunneling) {
+        var scratch: [8192]u8 = undefined;
+        // Client -> Upstream
+        while (true) {
+            const n = std.posix.read(conn.client_fd, &scratch) catch |err| switch (err) {
+                error.WouldBlock => break,
+                else => {
+                    listener.closeConnection(conn);
+                    return;
+                },
+            };
+            if (n == 0) {
+                listener.closeConnection(conn);
+                return;
+            }
+            conn.last_activity_ns = std.time.nanoTimestamp();
+            var written: usize = 0;
+            while (written < n) {
+                const w = std.posix.write(conn.upstream_fd, scratch[written..n]) catch |err| switch (err) {
+                    error.WouldBlock => break,
+                    else => {
+                        listener.closeConnection(conn);
+                        return;
+                    },
+                };
+                written += w;
+            }
+        }
+        // Upstream -> Client
+        while (true) {
+            const n = std.posix.read(conn.upstream_fd, &scratch) catch |err| switch (err) {
+                error.WouldBlock => break,
+                else => {
+                    listener.closeConnection(conn);
+                    return;
+                },
+            };
+            if (n == 0) {
+                listener.closeConnection(conn);
+                return;
+            }
+            conn.last_activity_ns = std.time.nanoTimestamp();
+            var written: usize = 0;
+            while (written < n) {
+                const w = std.posix.write(conn.client_fd, scratch[written..n]) catch |err| switch (err) {
+                    error.WouldBlock => break,
+                    else => {
+                        listener.closeConnection(conn);
+                        return;
+                    },
+                };
+                written += w;
+            }
+        }
+        return;
+    }
 
     if (conn.state == .queued_for_upstream) {
         if (conn.prepared_request) |*prep| {
@@ -329,21 +387,25 @@ pub fn processConnection(
             parser.parse(conn.buf[0..conn.buf_len]) catch null;
 
         if (maybe_response) |response| {
-            conn.current_event.status = response.status_line.status_code;
-            conn.current_event.res_body_len = response.body.len;
-            if (response.getHeader("Content-Type")) |value| conn.current_event.setContentType(value);
+            if (conn.in_scope and conn.has_current_event) {
+                conn.current_event.status = response.status_line.status_code;
+                conn.current_event.res_body_len = response.body.len;
+                if (response.getHeader("Content-Type")) |value| conn.current_event.setContentType(value);
+            }
             conn.buf_len = response.raw.len;
             conn.write_offset = 0;
             conn.state = .forwarding_to_client;
 
-            if (session_store) |store| {
-                store.complete(
-                    conn.current_event.id,
-                    response.raw,
-                    response.status_line.status_code,
-                    response.body.len,
-                    std.time.nanoTimestamp(),
-                ) catch {};
+            if (conn.in_scope and conn.has_current_event) {
+                if (session_store) |store| {
+                    store.complete(
+                        conn.current_event.id,
+                        response.raw,
+                        response.status_line.status_code,
+                        response.body.len,
+                        std.time.nanoTimestamp(),
+                    ) catch {};
+                }
             }
         } else if (result.eof) {
             failConnection(listener, conn, "Incomplete upstream response");
@@ -358,7 +420,7 @@ pub fn processConnection(
             return;
         };
         if (complete) {
-            if (conn.has_current_event) {
+            if (conn.in_scope and conn.has_current_event) {
                 conn.current_event.duration_ns = @intCast(@max(0, std.time.nanoTimestamp() - conn.current_event.timestamp_ns));
                 event_ring.publish(conn.current_event);
             }
@@ -402,6 +464,46 @@ pub fn processConnection(
     };
 
     if (std.mem.eql(u8, request.request_line.raw_method, "CONNECT")) {
+        const authority = upstream.parseAuthority(request.request_line.target, 443) catch |err| {
+            std.log.warn("Invalid CONNECT target on conn #{d}: {}", .{ conn.id, err });
+            failConnection(listener, conn, "Invalid CONNECT target");
+            return;
+        };
+
+        const is_in_scope = if (scope) |sc| sc.isInScope(authority.host) else true;
+        if (!is_in_scope) {
+            const address = upstream.resolveHost(conn.arena.allocator(), authority.host, authority.port) catch |err| {
+                std.log.warn("DNS resolution failed for {s}: {}", .{ authority.host, err });
+                failConnection(listener, conn, "DNS resolution failed");
+                return;
+            };
+            const upstream_sock = upstream.startConnectUpstream(address) catch |err| {
+                std.log.warn("Upstream connect failed to {s}:{d}: {}", .{ authority.host, authority.port, err });
+                failConnection(listener, conn, "Upstream connection failed");
+                return;
+            };
+            conn.upstream_fd = upstream_sock;
+            conn.upstream_addr = address;
+
+            const resp = "HTTP/1.1 200 Connection Established\r\nProxy-Agent: Charon/0.1.0\r\n\r\n";
+            _ = std.posix.write(conn.client_fd, resp) catch |err| switch (err) {
+                error.WouldBlock => {},
+                else => {
+                    failConnection(listener, conn, "Failed to write 200 to client");
+                    return;
+                },
+            };
+
+            discardPeekedBytes(conn.client_fd, request.raw.len);
+            conn.buf_len = 0;
+            conn.buf_consumed = 0;
+            conn.state = .tunneling;
+            conn.in_scope = false;
+            conn.is_tls = false;
+            conn.has_current_event = false;
+            return;
+        }
+
         var event = @import("../event/event.zig").Event.init();
         event.id = conn.id;
         event.timestamp_ns = std.time.nanoTimestamp();
@@ -420,6 +522,7 @@ pub fn processConnection(
             return;
         };
         discardPeekedBytes(conn.client_fd, request_len);
+        conn.in_scope = true;
         event_ring.publish(event);
         return;
     }
@@ -449,6 +552,38 @@ pub fn processConnection(
         discardPeekedBytes(conn.client_fd, request.raw.len);
         conn.buf_len = 0;
         conn.buf_consumed = 0;
+    }
+
+    const is_in_scope = if (scope) |sc| sc.isInScope(target.host) else true;
+    conn.in_scope = is_in_scope;
+
+    if (!is_in_scope) {
+        conn.has_current_event = false;
+        if (!conn.is_tls and conn.upstream_fd < 0) {
+            const address = upstream.resolveHost(conn.arena.allocator(), target.host, target.port) catch |err| {
+                std.log.warn("DNS resolution failed for {s}: {}", .{ target.host, err });
+                failConnection(listener, conn, "DNS resolution failed");
+                return;
+            };
+            conn.upstream_fd = upstream.startConnectUpstream(address) catch |err| {
+                std.log.warn("Upstream connect failed to {s}:{d}: {}", .{ target.host, target.port, err });
+                failConnection(listener, conn, "Upstream connection failed");
+                return;
+            };
+            conn.upstream_addr = address;
+        }
+
+        const serialized = serializeUpstreamRequest(conn.arena.allocator(), request, target) catch {
+            failConnection(listener, conn, "Failed to serialize request");
+            return;
+        };
+
+        conn.pending_write = serialized;
+        conn.write_offset = 0;
+        conn.buf_len = 0;
+        conn.buf_consumed = 0;
+        conn.state = .forwarding_to_upstream;
+        return;
     }
 
     // Step 2: Reserve exchange ID

@@ -48,6 +48,12 @@ pub const TelemetryInfo = struct {
 
     // Visual mode telemetry (Spec 306 Section 9)
     visual_byte_count: ?usize = null,
+
+    // Filter telemetry (Spec 310 Section 5, 9)
+    filter_in_progress: bool = false,
+    filter_processed: usize = 0,
+    filter_total: usize = 0,
+    total_event_count: ?usize = null,
 };
 
 pub fn formatSize(buf: []u8, bytes: u64) []const u8 {
@@ -68,7 +74,14 @@ pub fn renderTelemetryBar(writer: anytype, width: u16, info: TelemetryInfo) !voi
     try writer.writeAll(Theme.SURFACE_ACTIVE);
 
     // 1. Mode pill
-    if (info.is_fuzzer and info.fuzzer_is_indexing) {
+    if (info.filter_in_progress) {
+        var wait_buf: [48]u8 = undefined;
+        const pill = std.fmt.bufPrint(&wait_buf, " WAIT Filtering {d}/{d} ", .{ info.filter_processed, info.filter_total }) catch " WAIT Filtering ";
+        try writer.writeAll(Theme.FG_INFO ++ Theme.BG ++ Theme.BOLD);
+        try writer.writeAll(pill);
+        try writer.writeAll(Theme.RESET ++ Theme.SURFACE_ACTIVE);
+        printed_cols += pill.len;
+    } else if (info.is_fuzzer and info.fuzzer_is_indexing) {
         var wait_buf: [64]u8 = undefined;
         const pill = std.fmt.bufPrint(&wait_buf, " WAIT Indexing wordlist: {d} lines ", .{info.fuzzer_indexing_lines}) catch " WAIT Indexing wordlist ";
         try writer.writeAll(Theme.FG_INFO ++ Theme.BG ++ Theme.BOLD);
@@ -229,8 +242,14 @@ pub fn renderTelemetryBar(writer: anytype, width: u16, info: TelemetryInfo) !voi
 
     // 3. Event count (if space permits)
     if (width > printed_cols + 20) {
-        var ev_buf: [16]u8 = undefined;
-        const ev_str = std.fmt.bufPrint(&ev_buf, "{d}", .{info.event_count}) catch "0";
+        var ev_buf: [32]u8 = undefined;
+        const ev_str = if (info.total_event_count) |tot|
+            (if (tot != info.event_count)
+                std.fmt.bufPrint(&ev_buf, "{d}/{d}", .{ info.event_count, tot }) catch "0/0"
+            else
+                std.fmt.bufPrint(&ev_buf, "{d}", .{info.event_count}) catch "0")
+        else
+            std.fmt.bufPrint(&ev_buf, "{d}", .{info.event_count}) catch "0";
         try writer.print(" {s}Events {s}{s} ", .{ Theme.FG_MUTED, Theme.FG_TEXT_STRONG, ev_str });
         try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
         printed_cols += 1 + 7 + ev_str.len + 1 + 1;

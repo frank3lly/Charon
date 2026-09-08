@@ -91,6 +91,19 @@ pub const App = struct {
     proxy_decoded_response: ?[]u8 = null,
     repeater_decoded_response: ?[]u8 = null,
 
+    // Scope & Filter (Spec 310)
+    scope: @import("../scope/mod.zig").Scope,
+    active_filter: ?@import("../filter/mod.zig").CompiledFilter = null,
+    visible_exchange_ids: std.ArrayList(u64),
+    visible_events: std.ArrayList(Event),
+    filter_generation: u64 = 0,
+    filter_rebuild_generation: u64 = 0,
+    filter_rebuild_in_progress: bool = false,
+    filter_rebuild_idx: usize = 0,
+    filter_rebuild_candidate: std.ArrayList(u64),
+    filter_total_sessions: usize = 0,
+    filter_rebuild_prev_selected_id: ?u64 = null,
+
     pub const ConfirmationType = enum {
         discard_unsent_edits,
         cancel_active_send,
@@ -123,6 +136,9 @@ pub const App = struct {
         const theme_mode = theme_mod.ColorMode.fromString(cfg.ui.color_mode) orelse .auto;
         var theme_mgr = try theme_mod.ThemeManager.init(allocator, cfg.ui.theme, theme_mode);
         errdefer theme_mgr.deinit(allocator);
+
+        var app_scope = @import("../scope/mod.zig").Scope.initFromConfig(allocator, cfg.scope) catch @import("../scope/mod.zig").Scope.init(allocator);
+        errdefer app_scope.deinit();
 
         return .{
             .allocator = allocator,
@@ -179,10 +195,25 @@ pub const App = struct {
             .active_decode_generation = 0,
             .proxy_decoded_response = null,
             .repeater_decoded_response = null,
+            .scope = app_scope,
+            .active_filter = null,
+            .visible_exchange_ids = std.ArrayList(u64).init(allocator),
+            .visible_events = std.ArrayList(Event).init(allocator),
+            .filter_generation = 0,
+            .filter_rebuild_generation = 0,
+            .filter_rebuild_in_progress = false,
+            .filter_rebuild_idx = 0,
+            .filter_rebuild_candidate = std.ArrayList(u64).init(allocator),
+            .filter_total_sessions = 0,
         };
     }
 
     pub fn deinit(self: *App) void {
+        self.scope.deinit();
+        if (self.active_filter) |*f| f.deinit();
+        self.visible_exchange_ids.deinit();
+        self.visible_events.deinit();
+        self.filter_rebuild_candidate.deinit();
         if (self.decompression_service) |svc| {
             svc.shutdown();
             self.decompression_service = null;
@@ -365,8 +396,7 @@ pub const App = struct {
                             }
                         }
                     }
-                    if (self.events.items.len > 0 and self.selected_index < self.events.items.len) {
-                        const ex_id = self.events.items[self.selected_index].id;
+                    if (self.getSelectedExchangeId()) |ex_id| {
                         if (self.loaded_proxy_req_ex_id != ex_id) {
                             if (self.session_store) |store| {
                                 if (store.get(ex_id)) |ex| {
@@ -378,8 +408,7 @@ pub const App = struct {
                         return .{ .viewer = &self.proxy_request_viewer };
                     }
                 } else if (self.focus_ring.active() == .response) {
-                    if (self.events.items.len > 0 and self.selected_index < self.events.items.len) {
-                        const ex_id = self.events.items[self.selected_index].id;
+                    if (self.getSelectedExchangeId()) |ex_id| {
                         if (self.loaded_proxy_res_ex_id != ex_id) {
                             self.loaded_proxy_res_ex_id = ex_id;
                             self.updateProxyResponseView();
@@ -595,28 +624,210 @@ pub const App = struct {
         return null;
     }
 
-    pub fn updateProxyResponseView(self: *App) void {
-        if (self.events.items.len == 0 or self.selected_index >= self.events.items.len) {
-            self.proxy_response_viewer.setContent("") catch {};
-            self.proxy_is_decoded = false;
-            self.proxy_decoded_header_len = 0;
-            if (self.proxy_decoded_response) |old| {
-                self.allocator.free(old);
-                self.proxy_decoded_response = null;
-            }
+    pub fn getVisibleEvents(self: *const App) []const Event {
+        if (self.active_filter != null) {
+            return self.visible_events.items;
+        }
+        return self.events.items;
+    }
+
+    pub fn getVisibleCount(self: *const App) usize {
+        if (self.active_filter != null) {
+            return self.visible_exchange_ids.items.len;
+        }
+        return self.events.items.len;
+    }
+
+    pub fn getSelectedEvent(self: *const App) ?*const Event {
+        if (self.active_filter != null) {
+            if (self.visible_events.items.len == 0 or self.selected_index >= self.visible_events.items.len) return null;
+            return &self.visible_events.items[self.selected_index];
+        }
+        if (self.events.items.len == 0 or self.selected_index >= self.events.items.len) return null;
+        return &self.events.items[self.selected_index];
+    }
+
+    pub fn getSelectedExchangeId(self: *const App) ?u64 {
+        if (self.getSelectedEvent()) |ev| return ev.id;
+        return null;
+    }
+
+    pub fn triggerFilterRebuild(self: *App) void {
+        const prev_id: ?u64 = if (self.visible_events.items.len > 0)
+            if (self.selected_index < self.visible_events.items.len) self.visible_events.items[self.selected_index].id else null
+        else if (self.events.items.len > 0)
+            if (self.selected_index < self.events.items.len) self.events.items[self.selected_index].id else null
+        else
+            null;
+        self.filter_rebuild_prev_selected_id = prev_id;
+
+        self.filter_generation +%= 1;
+        self.filter_rebuild_generation = self.filter_generation;
+        self.filter_rebuild_candidate.clearRetainingCapacity();
+        self.filter_rebuild_idx = 0;
+        self.filter_total_sessions = self.events.items.len;
+
+        if (self.events.items.len == 0) {
+            self.visible_exchange_ids.clearRetainingCapacity();
+            self.visible_events.clearRetainingCapacity();
+            self.filter_rebuild_in_progress = false;
+            self.selected_index = 0;
+            self.clearProxyViewers();
             return;
         }
 
-        const ex_id = self.events.items[self.selected_index].id;
+        self.filter_rebuild_in_progress = true;
+        self.stepFilterRebuild();
+    }
+
+    pub fn stepFilterRebuild(self: *App) void {
+        if (!self.filter_rebuild_in_progress) return;
+        if (self.filter_rebuild_generation != self.filter_generation) return;
+
+        const max_batch: usize = 2048;
+        const total = self.events.items.len;
+        const end_idx = @min(self.filter_rebuild_idx + max_batch, total);
+
+        const filter_predicate = @import("../filter/predicate.zig");
+
+        for (self.events.items[self.filter_rebuild_idx..end_idx]) |ev| {
+            if (self.active_filter) |*f| {
+                const item = if (self.session_store) |store| blk: {
+                    if (store.get(ev.id)) |ex| {
+                        break :blk filter_predicate.SessionItem.fromExchange(ex);
+                    }
+                    break :blk filter_predicate.SessionItem.fromEvent(&ev);
+                } else filter_predicate.SessionItem.fromEvent(&ev);
+
+                if (item.matches(f)) {
+                    self.filter_rebuild_candidate.append(ev.id) catch {};
+                }
+            } else {
+                self.filter_rebuild_candidate.append(ev.id) catch {};
+            }
+        }
+
+        self.filter_rebuild_idx = end_idx;
+
+        if (end_idx >= total) {
+            self.finishFilterRebuild();
+        }
+    }
+
+    pub fn finishFilterRebuild(self: *App) void {
+        self.filter_rebuild_in_progress = false;
+        const prev_selected_id = self.filter_rebuild_prev_selected_id;
+
+        if (self.active_filter == null) {
+            self.visible_exchange_ids.clearRetainingCapacity();
+            self.visible_events.clearRetainingCapacity();
+            if (prev_selected_id) |prev_id| {
+                for (self.events.items, 0..) |ev, i| {
+                    if (ev.id == prev_id) {
+                        self.selected_index = i;
+                        self.reloadProxySelectedExchange();
+                        return;
+                    }
+                }
+            }
+            if (self.events.items.len > 0 and self.selected_index >= self.events.items.len) {
+                self.selected_index = self.events.items.len - 1;
+            }
+            self.reloadProxySelectedExchange();
+            return;
+        }
+
+        self.visible_exchange_ids.clearRetainingCapacity();
+        self.visible_exchange_ids.appendSlice(self.filter_rebuild_candidate.items) catch {};
+
+        self.visible_events.clearRetainingCapacity();
+        for (self.visible_exchange_ids.items) |id| {
+            for (self.events.items) |ev| {
+                if (ev.id == id) {
+                    self.visible_events.append(ev) catch {};
+                    break;
+                }
+            }
+        }
+
+        self.updateSelectionAfterFilter(prev_selected_id);
+    }
+
+    pub fn updateSelectionAfterFilter(self: *App, prev_selected_id: ?u64) void {
+        if (self.visible_exchange_ids.items.len == 0) {
+            self.selected_index = 0;
+            self.clearProxyViewers();
+            return;
+        }
+
+        const prev_id = prev_selected_id orelse {
+            self.selected_index = 0;
+            self.reloadProxySelectedExchange();
+            return;
+        };
+
+        // 1. Preserve selection if still visible
+        for (self.visible_exchange_ids.items, 0..) |id, i| {
+            if (id == prev_id) {
+                self.selected_index = i;
+                self.reloadProxySelectedExchange();
+                return;
+            }
+        }
+
+        // 2. Select next higher visible ID
+        for (self.visible_exchange_ids.items, 0..) |id, i| {
+            if (id > prev_id) {
+                self.selected_index = i;
+                self.reloadProxySelectedExchange();
+                return;
+            }
+        }
+
+        // 3. Select previous visible ID -> last visible item
+        self.selected_index = self.visible_exchange_ids.items.len - 1;
+        self.reloadProxySelectedExchange();
+    }
+
+    pub fn reloadProxySelectedExchange(self: *App) void {
+        if (self.getSelectedExchangeId()) |ex_id| {
+            if (self.session_store) |store| {
+                if (store.get(ex_id)) |ex| {
+                    self.proxy_request_viewer.setContent(ex.request_raw) catch {};
+                    self.loaded_proxy_req_ex_id = ex_id;
+                } else {
+                    self.proxy_request_viewer.setContent("") catch {};
+                    self.loaded_proxy_req_ex_id = null;
+                }
+            }
+            self.loaded_proxy_res_ex_id = ex_id;
+            self.updateProxyResponseView();
+        } else {
+            self.clearProxyViewers();
+        }
+    }
+
+    pub fn clearProxyViewers(self: *App) void {
+        self.loaded_proxy_req_ex_id = null;
+        self.loaded_proxy_res_ex_id = null;
+        self.proxy_request_viewer.setContent("") catch {};
+        self.proxy_response_viewer.setContent("") catch {};
+        self.proxy_is_decoded = false;
+        self.proxy_decoded_header_len = 0;
+        if (self.proxy_decoded_response) |old| {
+            self.allocator.free(old);
+            self.proxy_decoded_response = null;
+        }
+    }
+
+    pub fn updateProxyResponseView(self: *App) void {
+        const ex_id = self.getSelectedExchangeId() orelse {
+            self.clearProxyViewers();
+            return;
+        };
         const store = self.session_store orelse return;
         const ex = store.get(ex_id) orelse {
-            self.proxy_response_viewer.setContent("") catch {};
-            self.proxy_is_decoded = false;
-            self.proxy_decoded_header_len = 0;
-            if (self.proxy_decoded_response) |old| {
-                self.allocator.free(old);
-                self.proxy_decoded_response = null;
-            }
+            self.clearProxyViewers();
             return;
         };
 
@@ -934,14 +1145,12 @@ pub const App = struct {
                 }
             }
         } else {
-            if (self.events.items.len > 0 and self.selected_index < self.events.items.len) {
-                if (self.events.items[self.selected_index].id == exchange_id) {
-                    if (self.session_store) |store| {
-                        if (store.get(exchange_id)) |ex| {
-                            if (ex.response_raw) |raw| {
-                                if (@import("../decompress/mod.zig").findHttpBodyOffset(raw)) |offset| {
-                                    self.applyDecodedResponseToProxy(raw[0..offset], decoded_bytes, codings);
-                                }
+            if (self.getSelectedExchangeId() == exchange_id) {
+                if (self.session_store) |store| {
+                    if (store.get(exchange_id)) |ex| {
+                        if (ex.response_raw) |raw| {
+                            if (@import("../decompress/mod.zig").findHttpBodyOffset(raw)) |offset| {
+                                self.applyDecodedResponseToProxy(raw[0..offset], decoded_bytes, codings);
                             }
                         }
                     }
@@ -961,10 +1170,8 @@ pub const App = struct {
                 }
             }
         } else {
-            if (self.events.items.len > 0 and self.selected_index < self.events.items.len) {
-                if (self.events.items[self.selected_index].id == exchange_id) {
-                    self.updateProxyResponseView();
-                }
+            if (self.getSelectedExchangeId() == exchange_id) {
+                self.updateProxyResponseView();
             }
         }
     }
@@ -1095,6 +1302,8 @@ pub const App = struct {
                 const c = cand.*;
                 self.config.deinit();
                 self.config = c.config;
+                self.scope.deinit();
+                self.scope = @import("../scope/mod.zig").Scope.initFromConfig(self.allocator, self.config.scope) catch @import("../scope/mod.zig").Scope.init(self.allocator);
                 self.decompression_cache.setCapacity(self.config.decompression.cache_bytes);
                 self.status_message = "Configuration reloaded";
             },
@@ -1107,6 +1316,9 @@ pub const App = struct {
     pub fn tick(self: *App) void {
         if (@import("../config/mod.zig").getAndClearReloadFlag()) {
             self.triggerReload();
+        }
+        if (self.filter_rebuild_in_progress) {
+            self.stepFilterRebuild();
         }
         if (self.decompression_service) |svc| {
             while (svc.pollCompletion()) |res| {
@@ -1131,13 +1343,21 @@ pub const App = struct {
     }
 
     pub fn upsertEvent(self: *App, event: Event) !void {
+        var found = false;
         for (self.events.items) |*existing| {
             if (existing.id == event.id) {
                 existing.* = event;
-                return;
+                found = true;
+                break;
             }
         }
-        try self.events.append(event);
+        if (!found) {
+            try self.events.append(event);
+        }
+
+        if (self.active_filter != null) {
+            self.triggerFilterRebuild();
+        }
     }
 
     pub fn getProxyState(self: *const App) @import("action_bar.zig").ProxyState {
@@ -1189,6 +1409,10 @@ pub const App = struct {
             .repeater_successful_sends = sends,
             .repeater_has_dirty_tabs = has_dirty,
             .fuzzer_state = fuzzer_st,
+            .filter_active = (self.active_filter != null),
+            .filter_term_count = if (self.active_filter) |f| f.terms.len else 0,
+            .scope_include_count = self.scope.includes.len,
+            .scope_exclude_count = self.scope.excludes.len,
         };
     }
 
@@ -1443,8 +1667,8 @@ pub const App = struct {
                             }
                         }
                     }
-                    if (!cloned and self.events.items.len > 0 and self.selected_index < self.events.items.len) {
-                        const ex_id = self.events.items[self.selected_index].id;
+                    if (!cloned and self.getSelectedExchangeId() != null) {
+                        const ex_id = self.getSelectedExchangeId().?;
                         if (self.session_store) |store| {
                             _ = mgr.createFromExchange(ex_id, store) catch |err| {
                                 return .{ .err = .{ .message = switch (err) {
@@ -1469,10 +1693,39 @@ pub const App = struct {
                 return .{ .ok = "Search committed" };
             },
             .proxy_filter, .global_filter => {
-                return .{ .ok = "Filter applied" };
+                if (request.args.len == 0) {
+                    if (self.active_filter) |f| {
+                        return .{ .ok = f.source };
+                    } else {
+                        return .{ .ok = "Filter: none" };
+                    }
+                }
+                if (request.args.len == 1 and std.mem.eql(u8, request.args[0], "clear")) {
+                    if (self.active_filter) |*f| {
+                        f.deinit();
+                        self.active_filter = null;
+                    }
+                    self.triggerFilterRebuild();
+                    return .{ .ok = "Filter cleared" };
+                }
+
+                const filter_mod = @import("../filter/mod.zig");
+                const parse_res = filter_mod.parseFilter(self.allocator, request.located_args);
+                switch (parse_res) {
+                    .ok => |compiled| {
+                        if (self.active_filter) |*f| f.deinit();
+                        self.active_filter = compiled;
+                        self.triggerFilterRebuild();
+                        return .{ .ok = "Filter applied" };
+                    },
+                    .err => |diag| {
+                        return .{ .err = .{ .message = diag.message, .offset = diag.offset } };
+                    },
+                }
             },
             .proxy_scope => {
-                return .{ .ok = "Scope toggled" };
+                self.setActiveTab(.settings);
+                return .{ .ok = "" };
             },
             .repeater_send => {
                 if (self.repeater_manager) |mgr| {
@@ -1749,12 +2002,113 @@ pub const App = struct {
                 }
             },
             .scope_add => {
-                return .{ .ok = "Added scope rule" };
+                if (request.args.len == 0) {
+                    return .{ .err = .{ .message = "Usage: :scope add [include|exclude] <pattern>" } };
+                }
+                var is_exclude = false;
+                var pattern: []const u8 = "";
+                if (request.args.len == 1) {
+                    pattern = request.args[0];
+                } else if (std.mem.eql(u8, request.args[0], "include")) {
+                    pattern = request.args[1];
+                } else if (std.mem.eql(u8, request.args[0], "exclude")) {
+                    is_exclude = true;
+                    pattern = request.args[1];
+                } else {
+                    return .{ .err = .{ .message = "Usage: :scope add [include|exclude] <pattern>" } };
+                }
+
+                var candidate = self.scope.clone(self.allocator) catch return .{ .err = .{ .message = "Out of memory" } };
+                errdefer candidate.deinit();
+
+                const add_res = if (is_exclude)
+                    candidate.addExclude(pattern, .runtime)
+                else
+                    candidate.addInclude(pattern, .runtime);
+
+                if (add_res) |_| {
+                    self.scope.deinit();
+                    self.scope = candidate;
+                    return .{ .ok = "Scope rule added" };
+                } else |err| {
+                    candidate.deinit();
+                    return .{ .err = .{ .message = switch (err) {
+                        error.DuplicatePattern => "Duplicate pattern",
+                        error.RuleLimitExceeded => "Scope rule limit exceeded (max 256)",
+                        error.EmptyPattern => "Empty pattern",
+                        error.PatternTooLong => "Pattern exceeds maximum length of 512 bytes",
+                        error.InvalidPattern => "Invalid host pattern",
+                        else => @errorName(err),
+                    } } };
+                }
             },
             .scope_remove => {
-                return .{ .ok = "Removed scope rule" };
+                if (request.args.len == 0) {
+                    return .{ .err = .{ .message = "Usage: :scope remove [include|exclude] <pattern>" } };
+                }
+                var mode: enum { auto, include, exclude } = .auto;
+                var pattern: []const u8 = "";
+                if (request.args.len == 1) {
+                    pattern = request.args[0];
+                } else if (std.mem.eql(u8, request.args[0], "include")) {
+                    mode = .include;
+                    pattern = request.args[1];
+                } else if (std.mem.eql(u8, request.args[0], "exclude")) {
+                    mode = .exclude;
+                    pattern = request.args[1];
+                } else {
+                    return .{ .err = .{ .message = "Usage: :scope remove [include|exclude] <pattern>" } };
+                }
+
+                var candidate = self.scope.clone(self.allocator) catch return .{ .err = .{ .message = "Out of memory" } };
+                errdefer candidate.deinit();
+
+                const rem_res = switch (mode) {
+                    .auto => candidate.removeInclude(pattern) catch |e| switch (e) {
+                        error.ScopePatternNotFound => candidate.removeExclude(pattern),
+                        else => return .{ .err = .{ .message = @errorName(e) } },
+                    },
+                    .include => candidate.removeInclude(pattern),
+                    .exclude => candidate.removeExclude(pattern),
+                };
+
+                if (rem_res) |_| {
+                    self.scope.deinit();
+                    self.scope = candidate;
+                    return .{ .ok = "Scope rule removed" };
+                } else |err| {
+                    candidate.deinit();
+                    return .{ .err = .{ .message = switch (err) {
+                        error.ScopePatternNotFound => "Scope pattern not found",
+                        else => @errorName(err),
+                    } } };
+                }
+            },
+            .scope_clear => {
+                if (request.args.len == 0) {
+                    return .{ .err = .{ .message = "Usage: :scope clear <include|exclude|all>" } };
+                }
+                const target = request.args[0];
+                var candidate = self.scope.clone(self.allocator) catch return .{ .err = .{ .message = "Out of memory" } };
+                errdefer candidate.deinit();
+
+                if (std.mem.eql(u8, target, "include")) {
+                    candidate.clearInclude();
+                } else if (std.mem.eql(u8, target, "exclude")) {
+                    candidate.clearExclude();
+                } else if (std.mem.eql(u8, target, "all")) {
+                    candidate.clearAll();
+                } else {
+                    candidate.deinit();
+                    return .{ .err = .{ .message = "Usage: :scope clear <include|exclude|all>" } };
+                }
+
+                self.scope.deinit();
+                self.scope = candidate;
+                return .{ .ok = "Scope rules cleared" };
             },
             .scope_list => {
+                self.setActiveTab(.settings);
                 return .{ .ok = "Scope rules listed" };
             },
             .sessions_clear => {
@@ -1837,8 +2191,8 @@ pub const App = struct {
                         }
                     }
                 }
-                if (ex_id == null and self.events.items.len > 0 and self.selected_index < self.events.items.len) {
-                    ex_id = self.events.items[self.selected_index].id;
+                if (ex_id == null) {
+                    ex_id = self.getSelectedExchangeId();
                 }
 
                 const target_id = ex_id orelse return .{ .err = .{ .message = "No selected request to fuzz" } };
@@ -2046,14 +2400,14 @@ pub const App = struct {
             switch (self.focus_ring.active()) {
                 .history => return .proxy_history,
                 .request => {
-                    if (self.events.items.len > 0 and self.selected_index < self.events.items.len) {
-                        return .{ .proxy_request = self.events.items[self.selected_index].id };
+                    if (self.getSelectedExchangeId()) |ex_id| {
+                        return .{ .proxy_request = ex_id };
                     }
                     return .proxy_history;
                 },
                 .response => {
-                    if (self.events.items.len > 0 and self.selected_index < self.events.items.len) {
-                        return .{ .proxy_response = self.events.items[self.selected_index].id };
+                    if (self.getSelectedExchangeId()) |ex_id| {
+                        return .{ .proxy_response = ex_id };
                     }
                     return .proxy_history;
                 },
@@ -2067,10 +2421,7 @@ pub const App = struct {
         self.search_state.target = target;
         self.search_state.phase = .editing;
         self.search_state.query_len = 0;
-        self.search_state.original_selected_event_id = if (self.events.items.len > 0 and self.selected_index < self.events.items.len)
-            self.events.items[self.selected_index].id
-        else
-            null;
+        self.search_state.original_selected_event_id = self.getSelectedExchangeId();
         self.search_state.original_scroll_offset = self.scroll_offset;
         self.dock.clear();
         self.dock.setText("/find ");
@@ -2078,7 +2429,8 @@ pub const App = struct {
 
     pub fn cancelSearch(self: *App) void {
         if (self.search_state.original_selected_event_id) |orig_id| {
-            for (self.events.items, 0..) |ev, i| {
+            const vis = self.getVisibleEvents();
+            for (vis, 0..) |ev, i| {
                 if (ev.id == orig_id) {
                     self.selected_index = i;
                     break;
@@ -2103,7 +2455,8 @@ pub const App = struct {
             switch (tgt) {
                 .proxy_history => {
                     if (self.search_state.getActiveEventId()) |ev_id| {
-                        for (self.events.items, 0..) |ev, i| {
+                        const vis = self.getVisibleEvents();
+                        for (vis, 0..) |ev, i| {
                             if (ev.id == ev_id) {
                                 self.selected_index = i;
                                 self.adjustScroll();
@@ -2121,7 +2474,7 @@ pub const App = struct {
         if (self.search_state.target) |tgt| {
             switch (tgt) {
                 .proxy_history => {
-                    try self.search_state.updateEventMatches(self.events.items);
+                    try self.search_state.updateEventMatches(self.getVisibleEvents());
                     self.jumpToCurrentMatch();
                 },
                 .proxy_request, .proxy_response => {
@@ -2139,6 +2492,9 @@ pub const App = struct {
                 switch (conf.action) {
                     .sessions_clear => {
                         self.events.clearRetainingCapacity();
+                        self.visible_exchange_ids.clearRetainingCapacity();
+                        self.visible_events.clearRetainingCapacity();
+                        self.clearProxyViewers();
                         if (self.session_store) |store| store.clear();
                         self.status_message = "All captured sessions cleared";
                     },
@@ -2785,11 +3141,12 @@ pub const App = struct {
                 }
             }
         }
-        if (self.events.items.len == 0) return;
-        if (self.selected_index + count < self.events.items.len) {
+        const vis_count = self.getVisibleCount();
+        if (vis_count == 0) return;
+        if (self.selected_index + count < vis_count) {
             self.selected_index += count;
         } else {
-            self.selected_index = self.events.items.len - 1;
+            self.selected_index = vis_count - 1;
         }
         self.adjustScroll();
     }
@@ -2896,8 +3253,9 @@ pub const App = struct {
                 }
             }
         }
-        if (self.events.items.len > 0) {
-            self.selected_index = self.events.items.len - 1;
+        const vis_count = self.getVisibleCount();
+        if (vis_count > 0) {
+            self.selected_index = vis_count - 1;
             self.adjustScroll();
         }
     }
@@ -2916,10 +3274,15 @@ pub const App = struct {
         self.tick();
         self.terminal.updateSize();
 
-        // Ensure selection stays within valid bounds on event eviction
-        if (self.events.items.len > 0 and self.selected_index >= self.events.items.len) {
-            self.selected_index = self.events.items.len - 1;
+        // Ensure selection stays within valid bounds on event eviction or filtering
+        const vis_count = self.getVisibleCount();
+        if (vis_count > 0 and self.selected_index >= vis_count) {
+            self.selected_index = vis_count - 1;
             self.adjustScroll();
+        } else if (vis_count == 0 and self.events.items.len > 0) {
+            self.selected_index = 0;
+            self.clearProxyViewers();
+            self.loaded_proxy_res_ex_id = null;
         }
 
         var buffer: [131072]u8 = undefined;
@@ -2973,6 +3336,14 @@ pub const App = struct {
             te.is_exporting = self.export_manager.is_busy;
             te.export_count = self.export_manager.exchange_count;
             te.visual_byte_count = tele_byte_count;
+            if (self.active_filter != null) {
+                te.total_event_count = self.events.items.len;
+            }
+            if (self.filter_rebuild_in_progress) {
+                te.filter_in_progress = true;
+                te.filter_processed = self.filter_rebuild_idx;
+                te.filter_total = self.filter_total_sessions;
+            }
         } else {
             tele_extra = .{
                 .is_repeater_sending = rep_sending,
@@ -2981,17 +3352,26 @@ pub const App = struct {
                 .export_count = self.export_manager.exchange_count,
                 .status_message = self.status_message,
                 .visual_byte_count = tele_byte_count,
+                .total_event_count = if (self.active_filter != null) self.events.items.len else null,
+                .filter_in_progress = self.filter_rebuild_in_progress,
+                .filter_processed = self.filter_rebuild_idx,
+                .filter_total = self.filter_total_sessions,
             };
         }
 
         const rep_inst = if (self.repeater_manager) |mgr| mgr.selected_index + 1 else 1;
         const rep_tot = if (self.repeater_manager) |mgr| mgr.tabs.items.len else 1;
 
-        if (self.active_tab == .proxy and self.events.items.len > 0 and self.selected_index < self.events.items.len) {
-            const ex_id = self.events.items[self.selected_index].id;
-            if (self.loaded_proxy_res_ex_id != ex_id) {
-                self.loaded_proxy_res_ex_id = ex_id;
-                self.updateProxyResponseView();
+        if (self.active_tab == .proxy) {
+            if (self.getSelectedExchangeId()) |ex_id| {
+                if (self.loaded_proxy_res_ex_id != ex_id) {
+                    self.loaded_proxy_res_ex_id = ex_id;
+                    self.updateProxyResponseView();
+                }
+            } else {
+                if (self.loaded_proxy_res_ex_id != null or self.loaded_proxy_req_ex_id != null) {
+                    self.clearProxyViewers();
+                }
             }
         } else if (self.active_tab == .repeater) {
             if (self.repeater_manager) |mgr| {
@@ -3025,7 +3405,7 @@ pub const App = struct {
             self.active_tab,
             &self.panes,
             &self.focus_ring,
-            self.events.items,
+            self.getVisibleEvents(),
             self.selected_index,
             self.mode,
             self.dock.getText(),
@@ -3047,6 +3427,8 @@ pub const App = struct {
             &self.config.ui,
             resp_badge,
             resp_override,
+            &self.scope,
+            self.getActionContext(),
         );
 
         _ = self.clipboard_output_queue.flush(posix.STDOUT_FILENO);

@@ -13,6 +13,7 @@ const renderModuleBar = tab_bar.renderModuleBar;
 const action_bar = @import("action_bar.zig");
 const ProxyState = action_bar.ProxyState;
 const renderActionBar = action_bar.renderActionBar;
+const renderActionBarWithContext = action_bar.renderActionBarWithContext;
 const status_bar = @import("status_bar.zig");
 const TelemetryInfo = status_bar.TelemetryInfo;
 const renderTelemetryBar = status_bar.renderTelemetryBar;
@@ -120,6 +121,8 @@ pub fn renderFrame(
         null,
         null,
         null,
+        null,
+        null,
     );
 }
 
@@ -153,6 +156,8 @@ pub fn renderFullFrame(
     ui_config: ?*const @import("../config/model.zig").UiConfig,
     response_header_badge: ?[]const u8,
     response_display_override: ?[]const u8,
+    scope: ?*const @import("../scope/mod.zig").Scope,
+    action_context: ?@import("action.zig").ActionContext,
 ) !void {
     // Hide cursor during render, then move to top-left
     try writer.writeAll("\x1b[?25l" ++ ANSI.CURSOR_HOME);
@@ -173,7 +178,11 @@ pub fn renderFullFrame(
         std.fmt.bufPrint(&act_label_buf, "REPEATER {d}/{d}", .{ repeater_instance, repeater_total }) catch "REPEATER"
     else
         active_tab.actionLabel();
-    try renderActionBar(writer, cols, action_label, proxy_state);
+    if (action_context) |ctx| {
+        try renderActionBarWithContext(writer, cols, action_label, ctx);
+    } else {
+        try renderActionBar(writer, cols, action_label, proxy_state);
+    }
     try writer.writeAll("\r\n");
 
     // Rows 3 to (rows - 2): Workspace View
@@ -205,6 +214,8 @@ pub fn renderFullFrame(
         } else {
             try renderPlaceholderWorkspace(writer, workspace_rect, active_tab);
         }
+    } else if (active_tab == .settings) {
+        try renderSettingsWorkspace(writer, workspace_rect, scope, is_compact);
     } else if (active_tab != .proxy) {
         try renderPlaceholderWorkspace(writer, workspace_rect, active_tab);
     } else if (is_compact) {
@@ -281,6 +292,12 @@ pub fn renderFullFrame(
         tele_info.status_message = it.status_message;
         if (it.visual_byte_count) |vbc| {
             tele_info.visual_byte_count = vbc;
+        }
+        tele_info.filter_in_progress = it.filter_in_progress;
+        tele_info.filter_processed = it.filter_processed;
+        tele_info.filter_total = it.filter_total;
+        if (it.total_event_count) |tot| {
+            tele_info.total_event_count = tot;
         }
     }
     try renderTelemetryBar(writer, cols, tele_info);
@@ -878,6 +895,129 @@ fn renderCompactProxyWorkspace(
         try writer.writeAll(Theme.RESET ++ "\r\n");
     }
 }
+fn renderSettingsWorkspace(
+    writer: anytype,
+    rect: Rect,
+    scope: ?*const @import("../scope/mod.zig").Scope,
+    is_compact: bool,
+) !void {
+    const nav_width: u16 = if (is_compact or rect.width < 50) 0 else 22;
+    const content_width: u16 = if (nav_width > 0) rect.width -| nav_width -| 1 else rect.width;
+
+    const nav_items = [_][]const u8{
+        "Appearance",
+        "Proxy listener",
+        "TLS & certificates",
+        "Scope",
+        "Keybindings",
+        "Storage",
+    };
+
+    var y: u16 = 0;
+    while (y < rect.height) : (y += 1) {
+        // --- Left Nav Column (if not compact) ---
+        if (nav_width > 0) {
+            if (y < nav_items.len) {
+                const item = nav_items[y];
+                const is_active = (y == 3); // Scope
+                if (is_active) {
+                    try writer.writeAll(Theme.SURFACE_ACTIVE ++ Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ " › ");
+                    try writer.writeAll(item);
+                    const printed = 3 + item.len;
+                    if (nav_width > printed) {
+                        try cells.spaces(writer, nav_width - printed);
+                    }
+                } else {
+                    try writer.writeAll(Theme.SURFACE ++ Theme.FG_MUTED ++ "   ");
+                    try writer.writeAll(item);
+                    const printed = 3 + item.len;
+                    if (nav_width > printed) {
+                        try cells.spaces(writer, nav_width - printed);
+                    }
+                }
+            } else {
+                try writer.writeAll(Theme.SURFACE);
+                try cells.spaces(writer, nav_width);
+            }
+            try writer.writeAll(Theme.RESET ++ Theme.FG_BORDER ++ "│" ++ Theme.RESET);
+        }
+
+        // --- Right Content Column (Scope Rules) ---
+        try writer.writeAll(Theme.SURFACE);
+        var printed_cols: usize = 0;
+
+        if (y == 0) {
+            try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " SCOPE RULES");
+            printed_cols = 12;
+        } else if (y == 1) {
+            try writer.writeAll(Theme.FG_MUTED ++ " Target capture scope (read-only; use :scope commands to modify)");
+            printed_cols = 64;
+        } else if (y == 3) {
+            const inc_count = if (scope) |s| s.includes.len else 0;
+            var header_buf: [48]u8 = undefined;
+            const header = std.fmt.bufPrint(&header_buf, " INCLUDE RULES ({d}/256)", .{inc_count}) catch " INCLUDE RULES";
+            try writer.writeAll(Theme.FG_ACCENT ++ Theme.BOLD);
+            try writer.writeAll(header);
+            printed_cols = header.len;
+        } else if (y >= 4 and scope != null) {
+            const s = scope.?;
+            const inc_rows = if (s.includes.len == 0) 1 else s.includes.len;
+            const inc_end = 4 + inc_rows;
+
+            if (y < inc_end) {
+                const idx = y - 4;
+                if (s.includes.len == 0) {
+                    try writer.writeAll(Theme.FG_MUTED ++ "   (all hosts included by default)");
+                    printed_cols = 34;
+                } else {
+                    const r = &s.includes[idx];
+                    const origin_str = if (r.origin == .file) "[file]" else "[runtime]";
+                    const origin_color = if (r.origin == .file) Theme.FG_MUTED else Theme.FG_ACCENT;
+                    try writer.print("   • {s}{s}{s}  {s}{s}{s}", .{
+                        Theme.FG_TEXT,
+                        r.pattern_source,
+                        Theme.RESET ++ Theme.SURFACE,
+                        origin_color,
+                        origin_str,
+                        Theme.RESET ++ Theme.SURFACE,
+                    });
+                    printed_cols = 5 + r.pattern_source.len + 2 + origin_str.len;
+                }
+            } else if (y == inc_end + 1) {
+                var exc_buf: [48]u8 = undefined;
+                const exc_hdr = std.fmt.bufPrint(&exc_buf, " EXCLUDE RULES ({d}/256)", .{s.excludes.len}) catch " EXCLUDE RULES";
+                try writer.writeAll(Theme.FG_ACCENT ++ Theme.BOLD);
+                try writer.writeAll(exc_hdr);
+                printed_cols = exc_hdr.len;
+            } else if (y >= inc_end + 2) {
+                const exc_idx = y - (inc_end + 2);
+                if (s.excludes.len == 0 and exc_idx == 0) {
+                    try writer.writeAll(Theme.FG_MUTED ++ "   (none)");
+                    printed_cols = 9;
+                } else if (exc_idx < s.excludes.len) {
+                    const r = &s.excludes[exc_idx];
+                    const origin_str = if (r.origin == .file) "[file]" else "[runtime]";
+                    const origin_color = if (r.origin == .file) Theme.FG_MUTED else Theme.FG_ACCENT;
+                    try writer.print("   • {s}{s}{s}  {s}{s}{s}", .{
+                        Theme.FG_TEXT,
+                        r.pattern_source,
+                        Theme.RESET ++ Theme.SURFACE,
+                        origin_color,
+                        origin_str,
+                        Theme.RESET ++ Theme.SURFACE,
+                    });
+                    printed_cols = 5 + r.pattern_source.len + 2 + origin_str.len;
+                }
+            }
+        }
+
+        if (content_width > printed_cols) {
+            try cells.spaces(writer, content_width - printed_cols);
+        }
+        try writer.writeAll(Theme.RESET ++ "\r\n");
+    }
+}
+
 fn renderPlaceholderWorkspace(writer: anytype, rect: Rect, tab: Tab) !void {
     var y: u16 = 0;
     while (y < rect.height) : (y += 1) {

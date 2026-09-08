@@ -26,9 +26,12 @@ pub fn isUnicodeWhitespace(cp: u21) bool {
     };
 }
 
+pub const LocatedArg = action_mod.LocatedArg;
+
 pub const ParsedTokens = struct {
     sigil: u8,
     tokens: [max_tokens][]const u8,
+    located_tokens: [max_tokens]LocatedArg,
     token_count: usize,
 };
 
@@ -74,6 +77,7 @@ pub fn tokenize(input: []const u8, scratch: []u8) !ParsedTokens {
     }
 
     var tokens: [max_tokens][]const u8 = undefined;
+    var located_tokens: [max_tokens]LocatedArg = undefined;
     var token_count: usize = 0;
     var scratch_idx: usize = 0;
 
@@ -90,6 +94,7 @@ pub fn tokenize(input: []const u8, scratch: []u8) !ParsedTokens {
             return error.TooManyTokens;
         }
 
+        const token_start_byte: u16 = @intCast(@min(idx, std.math.maxInt(u16)));
         const token_scratch_start = scratch_idx;
 
         // Parse token (may be composed of adjacent unquoted, single-quoted, double-quoted parts)
@@ -176,13 +181,19 @@ pub fn tokenize(input: []const u8, scratch: []u8) !ParsedTokens {
             }
         }
 
-        tokens[token_count] = scratch[token_scratch_start..scratch_idx];
+        const token_bytes = scratch[token_scratch_start..scratch_idx];
+        tokens[token_count] = token_bytes;
+        located_tokens[token_count] = .{
+            .bytes = token_bytes,
+            .start_byte = token_start_byte,
+        };
         token_count += 1;
     }
 
     return ParsedTokens{
         .sigil = sigil,
         .tokens = tokens,
+        .located_tokens = located_tokens,
         .token_count = token_count,
     };
 }

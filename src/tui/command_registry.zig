@@ -195,21 +195,21 @@ pub const REGISTRY = [_]RegistryEntry{
         .id = .proxy_filter,
         .sigil = '/',
         .name = "filter",
-        .usage = "/filter <expr>",
-        .summary = "set Proxy filter",
-        .arity = .{ .exact = 1 },
+        .usage = "/filter [clear|<expr...>]",
+        .summary = "filter Proxy history",
+        .arity = .{ .range = .{ .min = 0, .max = 16 } },
         .is_available = availProxy,
-        .shortcut = null,
+        .shortcut = "[/filter]",
     },
     .{
         .id = .proxy_scope,
         .sigil = '/',
         .name = "scope",
         .usage = "/scope",
-        .summary = "toggle in-scope-only view",
+        .summary = "view scope rules",
         .arity = .{ .exact = 0 },
         .is_available = availProxy,
-        .shortcut = null,
+        .shortcut = "[/scope]",
     },
 
     // Contextual Repeater commands (sigil '/')
@@ -443,9 +443,9 @@ pub const REGISTRY = [_]RegistryEntry{
         .id = .global_filter,
         .sigil = ':',
         .name = "filter",
-        .usage = ":filter <expr>",
-        .summary = "set shared capture filter",
-        .arity = .{ .exact = 1 },
+        .usage = ":filter [clear|<expr...>]",
+        .summary = "filter Proxy history",
+        .arity = .{ .range = .{ .min = 0, .max = 16 } },
         .is_available = availAlways,
         .shortcut = null,
     },
@@ -453,9 +453,9 @@ pub const REGISTRY = [_]RegistryEntry{
         .id = .scope_add,
         .sigil = ':',
         .name = "scope add",
-        .usage = ":scope add <pattern>",
+        .usage = ":scope add [include|exclude] <pattern>",
         .summary = "add scope pattern",
-        .arity = .{ .exact = 1 },
+        .arity = .{ .range = .{ .min = 1, .max = 2 } },
         .is_available = availAlways,
         .shortcut = null,
     },
@@ -463,8 +463,18 @@ pub const REGISTRY = [_]RegistryEntry{
         .id = .scope_remove,
         .sigil = ':',
         .name = "scope remove",
-        .usage = ":scope remove <pattern>",
+        .usage = ":scope remove [include|exclude] <pattern>",
         .summary = "remove exact scope pattern",
+        .arity = .{ .range = .{ .min = 1, .max = 2 } },
+        .is_available = availAlways,
+        .shortcut = null,
+    },
+    .{
+        .id = .scope_clear,
+        .sigil = ':',
+        .name = "scope clear",
+        .usage = ":scope clear <include|exclude|all>",
+        .summary = "clear scope rules",
         .arity = .{ .exact = 1 },
         .is_available = availAlways,
         .shortcut = null,
@@ -478,6 +488,17 @@ pub const REGISTRY = [_]RegistryEntry{
         .arity = .{ .exact = 0 },
         .is_available = availAlways,
         .shortcut = null,
+    },
+    .{
+        .id = .scope_list,
+        .sigil = ':',
+        .name = "scope",
+        .usage = ":scope",
+        .summary = "display ordered scope list",
+        .arity = .{ .exact = 0 },
+        .is_available = availAlways,
+        .shortcut = null,
+        .is_alias = true,
     },
     .{
         .id = .sessions_clear,
@@ -710,6 +731,7 @@ pub fn parseCommand(
     };
 
     const args = parsed.tokens[args_start..parsed.token_count];
+    const located_args = parsed.located_tokens[args_start..parsed.token_count];
 
     // Arity validation
     switch (entry.arity) {
@@ -746,6 +768,7 @@ pub fn parseCommand(
         .ok = .{
             .id = entry.id,
             .args = args,
+            .located_args = located_args,
         },
     };
 }
