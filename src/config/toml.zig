@@ -39,6 +39,7 @@ const TableType = enum {
     scope,
     fuzzer,
     clipboard,
+    display_decompression,
 };
 
 pub fn parseToml(allocator: std.mem.Allocator, source: []const u8) ParseResult {
@@ -256,6 +257,8 @@ const Parser = struct {
                         self.current_table = .fuzzer;
                     } else if (std.mem.eql(u8, header_name, "clipboard")) {
                         self.current_table = .clipboard;
+                    } else if (std.mem.eql(u8, header_name, "display.decompression")) {
+                        self.current_table = .display_decompression;
                     } else {
                         return self.fail(line_no, idx + 2, "Unknown table header");
                     }
@@ -604,6 +607,21 @@ const Parser = struct {
                     self.config.clipboard.max_bytes = @intCast(try self.parseU64(line, val_idx, line_no));
                 } else {
                     return self.fail(line_no, 1, "Unknown key in [clipboard]");
+                }
+            },
+            .display_decompression => {
+                if (std.mem.eql(u8, key, "enabled")) {
+                    self.config.decompression.enabled = try self.parseBool(line, val_idx, line_no);
+                } else if (std.mem.eql(u8, key, "max_input_bytes")) {
+                    self.config.decompression.max_input_bytes = @intCast(try self.parseU64(line, val_idx, line_no));
+                } else if (std.mem.eql(u8, key, "max_output_bytes")) {
+                    self.config.decompression.max_output_bytes = @intCast(try self.parseU64(line, val_idx, line_no));
+                } else if (std.mem.eql(u8, key, "max_expansion_ratio")) {
+                    self.config.decompression.max_expansion_ratio = @intCast(try self.parseU64(line, val_idx, line_no));
+                } else if (std.mem.eql(u8, key, "cache_bytes")) {
+                    self.config.decompression.cache_bytes = @intCast(try self.parseU64(line, val_idx, line_no));
+                } else {
+                    return self.fail(line_no, 1, "Unknown key in [display.decompression]");
                 }
             },
         }

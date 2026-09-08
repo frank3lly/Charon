@@ -273,5 +273,22 @@ pub fn validateConfig(config: *const Config, check_fs_files: bool) ?ValidationEr
         return .{ .key = "clipboard.max_bytes", .message = "Max bytes must be in range 1..102400" };
     }
 
+    // 20. Display Decompression config (Spec 309 Section 5)
+    if (config.decompression.max_input_bytes < 4096 or config.decompression.max_input_bytes > 16777216) {
+        return .{ .key = "display.decompression.max_input_bytes", .message = "max_input_bytes must be in range 4096..16777216" };
+    }
+    if (config.decompression.max_output_bytes < 4096 or config.decompression.max_output_bytes > 67108864) {
+        return .{ .key = "display.decompression.max_output_bytes", .message = "max_output_bytes must be in range 4096..67108864" };
+    }
+    if (config.decompression.max_output_bytes < config.decompression.max_input_bytes) {
+        return .{ .key = "display.decompression.max_output_bytes", .message = "max_output_bytes cannot be less than max_input_bytes" };
+    }
+    if (config.decompression.max_expansion_ratio < 1 or config.decompression.max_expansion_ratio > 1000) {
+        return .{ .key = "display.decompression.max_expansion_ratio", .message = "max_expansion_ratio must be in range 1..1000" };
+    }
+    if (config.decompression.cache_bytes > 268435456) {
+        return .{ .key = "display.decompression.cache_bytes", .message = "cache_bytes must be in range 0..268435456" };
+    }
+
     return null;
 }

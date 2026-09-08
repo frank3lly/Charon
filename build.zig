@@ -4,6 +4,32 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // Brotli Static Library (Spec 309 Section 2)
+    const brotli_lib = b.addStaticLibrary(.{
+        .name = "brotli",
+        .target = target,
+        .optimize = optimize,
+    });
+    brotli_lib.linkLibC();
+    brotli_lib.addIncludePath(b.path("vendor/brotli/include"));
+    brotli_lib.addCSourceFiles(.{
+        .files = &.{
+            "vendor/brotli/common/constants.c",
+            "vendor/brotli/common/context.c",
+            "vendor/brotli/common/dictionary.c",
+            "vendor/brotli/common/platform.c",
+            "vendor/brotli/common/shared_dictionary.c",
+            "vendor/brotli/common/transform.c",
+            "vendor/brotli/dec/bit_reader.c",
+            "vendor/brotli/dec/decode.c",
+            "vendor/brotli/dec/huffman.c",
+            "vendor/brotli/dec/prefix.c",
+            "vendor/brotli/dec/state.c",
+            "vendor/brotli/dec/static_init.c",
+        },
+        .flags = &.{"-O3"},
+    });
+
     // Charon Library Module
     const mod = b.addModule("Charon", .{
         .root_source_file = b.path("src/root.zig"),
@@ -11,6 +37,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    mod.addIncludePath(b.path("vendor/brotli/include"));
+    mod.linkLibrary(brotli_lib);
     mod.linkSystemLibrary("ssl", .{});
     mod.linkSystemLibrary("crypto", .{});
 
@@ -28,6 +56,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     exe.linkLibC();
+    exe.linkLibrary(brotli_lib);
     exe.linkSystemLibrary("ssl");
     exe.linkSystemLibrary("crypto");
 
@@ -68,6 +97,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "Charon", .module = mod },
         },
     });
+    scale_test_mod.addIncludePath(b.path("vendor/brotli/include"));
+    scale_test_mod.linkLibrary(brotli_lib);
     scale_test_mod.linkSystemLibrary("ssl", .{});
     scale_test_mod.linkSystemLibrary("crypto", .{});
 

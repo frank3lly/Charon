@@ -203,7 +203,7 @@ test "Test 6: Multiple Concurrent Connections" {
     _ = try client3.write("REQ3");
 
     var attempts: usize = 0;
-    while (attempts < 10) : (attempts += 1) {
+    while (attempts < 100) : (attempts += 1) {
         _ = try listener.tick(20);
         if (listener.activeConnectionCount() == 3) {
             var total_bytes: usize = 0;

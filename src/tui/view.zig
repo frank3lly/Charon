@@ -118,6 +118,8 @@ pub fn renderFrame(
         0,
         null,
         null,
+        null,
+        null,
     );
 }
 
@@ -149,6 +151,8 @@ pub fn renderFullFrame(
     response_scroll_offset: usize,
     fuzzer_controller: ?*const @import("../fuzzer/controller.zig").FuzzerController,
     ui_config: ?*const @import("../config/model.zig").UiConfig,
+    response_header_badge: ?[]const u8,
+    response_display_override: ?[]const u8,
 ) !void {
     // Hide cursor during render, then move to top-left
     try writer.writeAll("\x1b[?25l" ++ ANSI.CURSOR_HOME);
@@ -186,9 +190,9 @@ pub fn renderFullFrame(
     if (active_tab == .repeater) {
         if (repeater_tab) |tab| {
             if (is_compact) {
-                try renderCompactRepeaterWorkspace(writer, workspace_rect, tab, focus_ring, response_scroll_offset);
+                try renderCompactRepeaterWorkspace(writer, workspace_rect, tab, focus_ring, response_scroll_offset, response_header_badge, response_display_override);
             } else {
-                try renderFullRepeaterWorkspace(writer, workspace_rect, tab, focus_ring, response_scroll_offset);
+                try renderFullRepeaterWorkspace(writer, workspace_rect, tab, focus_ring, response_scroll_offset, response_header_badge, response_display_override);
             }
         } else {
             try renderPlaceholderWorkspace(writer, workspace_rect, active_tab);
@@ -212,6 +216,7 @@ pub fn renderFullFrame(
             events,
             selected_idx,
             active_editor,
+            response_header_badge,
         );
     } else {
         try renderFullProxyWorkspace(
@@ -222,6 +227,7 @@ pub fn renderFullFrame(
             events,
             selected_idx,
             active_editor,
+            response_header_badge,
         );
     }
 
@@ -473,6 +479,7 @@ fn renderFullProxyWorkspace(
     events: []const Event,
     selected_idx: usize,
     active_editor: ?*const @import("editor/mod.zig").Editor,
+    response_header_badge: ?[]const u8,
 ) !void {
     var split_cols: [2]Rect = undefined;
     computeLayout(workspace_rect, .{
@@ -663,13 +670,25 @@ fn renderFullProxyWorkspace(
                 const focus_badge = if (panes[2].focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
                 const focus_len: usize = if (panes[2].focused) 6 else 0;
 
-                try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 3 RESPONSE " ++ Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_MUTED ++ "Pretty " ++ Theme.RESET ++ Theme.SURFACE_RAISED);
-                const printed_res = 19;
-                if (w_right > printed_res + focus_len) {
-                    const pad = w_right - printed_res - focus_len;
-                    for (0..pad) |_| try writer.writeByte(' ');
+                if (response_header_badge) |badge| {
+                    try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 3 RESPONSE " ++ Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_ACCENT);
+                    try writer.writeAll(badge);
+                    try writer.writeAll(" " ++ Theme.RESET ++ Theme.SURFACE_RAISED);
+                    const printed_res = 13 + badge.len + 1;
+                    if (w_right > printed_res + focus_len) {
+                        const pad = w_right - printed_res - focus_len;
+                        for (0..pad) |_| try writer.writeByte(' ');
+                    }
+                    try writer.writeAll(focus_badge);
+                } else {
+                    try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 3 RESPONSE " ++ Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_MUTED ++ "Pretty " ++ Theme.RESET ++ Theme.SURFACE_RAISED);
+                    const printed_res = 19;
+                    if (w_right > printed_res + focus_len) {
+                        const pad = w_right - printed_res - focus_len;
+                        for (0..pad) |_| try writer.writeByte(' ');
+                    }
+                    try writer.writeAll(focus_badge);
                 }
-                try writer.writeAll(focus_badge);
             } else {
                 try writer.writeAll(Theme.SURFACE);
                 const res_line = y - h_top - 1;
@@ -710,6 +729,7 @@ fn renderCompactProxyWorkspace(
     events: []const Event,
     selected_idx: usize,
     active_editor: ?*const @import("editor/mod.zig").Editor,
+    response_header_badge: ?[]const u8,
 ) !void {
     const active_pane = focus_ring.active();
     panes[0].rect = workspace_rect;
@@ -821,11 +841,21 @@ fn renderCompactProxyWorkspace(
         } else {
             // active_pane == .response
             if (y == 0) {
-                try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 3 RESPONSE " ++ Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_MUTED ++ "Pretty ");
-                const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
-                const printed = 19;
-                if (w > printed + 6) for (0..(w - printed - 6)) |_| try writer.writeByte(' ');
-                try writer.writeAll(focus_badge);
+                if (response_header_badge) |badge| {
+                    try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 3 RESPONSE " ++ Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_ACCENT);
+                    try writer.writeAll(badge);
+                    try writer.writeAll(" ");
+                    const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+                    const printed = 13 + badge.len + 1;
+                    if (w > printed + 6) for (0..(w - printed - 6)) |_| try writer.writeByte(' ');
+                    try writer.writeAll(focus_badge);
+                } else {
+                    try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 3 RESPONSE " ++ Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_MUTED ++ "Pretty ");
+                    const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+                    const printed = 19;
+                    if (w > printed + 6) for (0..(w - printed - 6)) |_| try writer.writeByte(' ');
+                    try writer.writeAll(focus_badge);
+                }
             } else {
                 try writer.writeAll(Theme.SURFACE);
                 const line = y - 1;
@@ -875,6 +905,8 @@ fn renderFullRepeaterWorkspace(
     tab: *const @import("../repeater/mod.zig").RepeaterTab,
     focus_ring: *const FocusRing,
     response_scroll_offset: usize,
+    response_header_badge: ?[]const u8,
+    response_display_override: ?[]const u8,
 ) !void {
     const w_left = (workspace_rect.width - 1) / 2;
     const w_right = workspace_rect.width - w_left - 1;
@@ -1007,7 +1039,13 @@ fn renderFullRepeaterWorkspace(
 
                 var title_buf: [96]u8 = undefined;
                 var title_str: []const u8 = " 2 RESPONSE  Raw";
-                if (tab.response) |*resp| {
+                if (response_header_badge) |badge| {
+                    title_str = std.fmt.bufPrint(&title_buf, " 2 RESPONSE  {s}{s}{s}", .{
+                        Theme.FG_ACCENT,
+                        badge,
+                        Theme.RESET ++ Theme.SURFACE_RAISED,
+                    }) catch " 2 RESPONSE";
+                } else if (tab.response) |*resp| {
                     const dur_ms = resp.duration_ns / 1_000_000;
                     var b_buf: [16]u8 = undefined;
                     const b_str = formatSize(&b_buf, resp.raw.len);
@@ -1040,16 +1078,17 @@ fn renderFullRepeaterWorkspace(
                 var printed: usize = 0;
 
                 if (tab.response) |*resp| {
+                    const raw_to_render = if (response_display_override) |override| override else resp.raw;
                     var cur_line: usize = 0;
                     var line_start: usize = 0;
                     var found = false;
                     var i: usize = 0;
-                    while (i < resp.raw.len) : (i += 1) {
-                        if (resp.raw[i] == '\n') {
+                    while (i < raw_to_render.len) : (i += 1) {
+                        if (raw_to_render[i] == '\n') {
                             if (cur_line == res_line) {
                                 var l_end = i;
-                                if (l_end > line_start and resp.raw[l_end - 1] == '\r') l_end -= 1;
-                                const slice = resp.raw[line_start..l_end];
+                                if (l_end > line_start and raw_to_render[l_end - 1] == '\r') l_end -= 1;
+                                const slice = raw_to_render[line_start..l_end];
                                 try writer.writeAll(" ");
                                 const clipped = try cells.writeClipped(writer, slice, w_right -| 1);
                                 printed = 1 + clipped;
@@ -1060,8 +1099,8 @@ fn renderFullRepeaterWorkspace(
                             line_start = i + 1;
                         }
                     }
-                    if (!found and cur_line == res_line and line_start < resp.raw.len) {
-                        const slice = resp.raw[line_start..];
+                    if (!found and cur_line == res_line and line_start < raw_to_render.len) {
+                        const slice = raw_to_render[line_start..];
                         try writer.writeAll(" ");
                         const clipped = try cells.writeClipped(writer, slice, w_right -| 1);
                         printed = 1 + clipped;
@@ -1107,6 +1146,8 @@ fn renderCompactRepeaterWorkspace(
     tab: *const @import("../repeater/mod.zig").RepeaterTab,
     focus_ring: *const FocusRing,
     response_scroll_offset: usize,
+    response_header_badge: ?[]const u8,
+    response_display_override: ?[]const u8,
 ) !void {
     const active_pane = focus_ring.active();
     const w = workspace_rect.width;
@@ -1172,25 +1213,36 @@ fn renderCompactRepeaterWorkspace(
                 }
             } else {
                 if (y == 0) {
-                    try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 2 RESPONSE " ++ Theme.RESET ++ Theme.SURFACE_RAISED);
-                    const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
-                    if (w > 12 + 6) for (0..(w - 18)) |_| try writer.writeByte(' ');
-                    try writer.writeAll(focus_badge);
+                    if (response_header_badge) |badge| {
+                        try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 2 RESPONSE " ++ Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_ACCENT);
+                        try writer.writeAll(badge);
+                        try writer.writeAll(" ");
+                        const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+                        const printed = 12 + badge.len + 1;
+                        if (w > printed + 6) for (0..(w - printed - 6)) |_| try writer.writeByte(' ');
+                        try writer.writeAll(focus_badge);
+                    } else {
+                        try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 2 RESPONSE " ++ Theme.RESET ++ Theme.SURFACE_RAISED);
+                        const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+                        if (w > 12 + 6) for (0..(w - 18)) |_| try writer.writeByte(' ');
+                        try writer.writeAll(focus_badge);
+                    }
                 } else {
                     try writer.writeAll(Theme.SURFACE);
                     const res_line = (y - 1) + response_scroll_offset;
                     var printed: usize = 0;
                     if (tab.response) |*resp| {
+                        const raw_to_render = if (response_display_override) |override| override else resp.raw;
                         var cur_line: usize = 0;
                         var line_start: usize = 0;
                         var found = false;
                         var i: usize = 0;
-                        while (i < resp.raw.len) : (i += 1) {
-                            if (resp.raw[i] == '\n') {
+                        while (i < raw_to_render.len) : (i += 1) {
+                            if (raw_to_render[i] == '\n') {
                                 if (cur_line == res_line) {
                                     var l_end = i;
-                                    if (l_end > line_start and resp.raw[l_end - 1] == '\r') l_end -= 1;
-                                    const slice = resp.raw[line_start..l_end];
+                                    if (l_end > line_start and raw_to_render[l_end - 1] == '\r') l_end -= 1;
+                                    const slice = raw_to_render[line_start..l_end];
                                     try writer.writeAll(" ");
                                     const clipped = try cells.writeClipped(writer, slice, w -| 1);
                                     printed = 1 + clipped;
@@ -1201,8 +1253,8 @@ fn renderCompactRepeaterWorkspace(
                                 line_start = i + 1;
                             }
                         }
-                        if (!found and cur_line == res_line and line_start < resp.raw.len) {
-                            const slice = resp.raw[line_start..];
+                        if (!found and cur_line == res_line and line_start < raw_to_render.len) {
+                            const slice = raw_to_render[line_start..];
                             try writer.writeAll(" ");
                             const clipped = try cells.writeClipped(writer, slice, w -| 1);
                             printed = 1 + clipped;

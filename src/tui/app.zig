@@ -77,6 +77,19 @@ pub const App = struct {
     loaded_proxy_res_ex_id: ?u64 = null,
     loaded_rep_res_id: ?u32 = null,
     loaded_rep_res_gen: u32 = 0,
+    decompression_service: ?*@import("../decompress/mod.zig").DecompressionService = null,
+    decompression_cache: @import("../decompress/mod.zig").DecompressionCache,
+    proxy_response_show_raw: bool = false,
+    repeater_response_show_raw: bool = false,
+    proxy_is_decoded: bool = false,
+    repeater_is_decoded: bool = false,
+    proxy_decoded_header_buf: [64]u8 = undefined,
+    proxy_decoded_header_len: usize = 0,
+    repeater_decoded_header_buf: [64]u8 = undefined,
+    repeater_decoded_header_len: usize = 0,
+    active_decode_generation: u64 = 0,
+    proxy_decoded_response: ?[]u8 = null,
+    repeater_decoded_response: ?[]u8 = null,
 
     pub const ConfirmationType = enum {
         discard_unsent_edits,
@@ -155,10 +168,26 @@ pub const App = struct {
             .loaded_proxy_res_ex_id = null,
             .loaded_rep_res_id = null,
             .loaded_rep_res_gen = 0,
+            .decompression_service = if (cfg.decompression.enabled) @import("../decompress/mod.zig").DecompressionService.init(allocator) catch null else null,
+            .decompression_cache = @import("../decompress/mod.zig").DecompressionCache.init(allocator, cfg.decompression.cache_bytes),
+            .proxy_response_show_raw = false,
+            .repeater_response_show_raw = false,
+            .proxy_is_decoded = false,
+            .repeater_is_decoded = false,
+            .proxy_decoded_header_len = 0,
+            .repeater_decoded_header_len = 0,
+            .active_decode_generation = 0,
+            .proxy_decoded_response = null,
+            .repeater_decoded_response = null,
         };
     }
 
     pub fn deinit(self: *App) void {
+        if (self.decompression_service) |svc| {
+            svc.shutdown();
+            self.decompression_service = null;
+        }
+        self.decompression_cache.deinit();
         self.terminal.disableRawMode();
         self.events.deinit();
         self.search_state.deinit();
@@ -186,6 +215,14 @@ pub const App = struct {
         self.repeater_response_viewer.deinit();
         self.export_manager.deinit();
         self.theme_manager.deinit(self.allocator);
+        if (self.proxy_decoded_response) |buf| {
+            self.allocator.free(buf);
+            self.proxy_decoded_response = null;
+        }
+        if (self.repeater_decoded_response) |buf| {
+            self.allocator.free(buf);
+            self.repeater_decoded_response = null;
+        }
         self.config.deinit();
     }
 
@@ -298,18 +335,10 @@ pub const App = struct {
                         if (self.focus_ring.active() == .request) {
                             return .{ .editor = &tab.editor };
                         } else if (self.focus_ring.active() == .response and !tab.history_open) {
-                            if (tab.response) |*resp| {
-                                if (self.loaded_rep_res_id != tab.id or self.loaded_rep_res_gen != tab.generation) {
-                                    self.repeater_response_viewer.setContent(resp.raw) catch {};
-                                    self.loaded_rep_res_id = tab.id;
-                                    self.loaded_rep_res_gen = tab.generation;
-                                }
-                            } else {
-                                if (self.loaded_rep_res_id != tab.id or self.loaded_rep_res_gen != tab.generation) {
-                                    self.repeater_response_viewer.setContent("") catch {};
-                                    self.loaded_rep_res_id = tab.id;
-                                    self.loaded_rep_res_gen = tab.generation;
-                                }
+                            if (self.loaded_rep_res_id != tab.id or self.loaded_rep_res_gen != tab.generation) {
+                                self.loaded_rep_res_id = tab.id;
+                                self.loaded_rep_res_gen = tab.generation;
+                                self.updateRepeaterResponseView();
                             }
                             return .{ .viewer = &self.repeater_response_viewer };
                         }
@@ -352,16 +381,8 @@ pub const App = struct {
                     if (self.events.items.len > 0 and self.selected_index < self.events.items.len) {
                         const ex_id = self.events.items[self.selected_index].id;
                         if (self.loaded_proxy_res_ex_id != ex_id) {
-                            if (self.session_store) |store| {
-                                if (store.get(ex_id)) |ex| {
-                                    if (ex.response_raw) |raw| {
-                                        self.proxy_response_viewer.setContent(raw) catch {};
-                                    } else {
-                                        self.proxy_response_viewer.setContent("") catch {};
-                                    }
-                                    self.loaded_proxy_res_ex_id = ex_id;
-                                }
-                            }
+                            self.loaded_proxy_res_ex_id = ex_id;
+                            self.updateProxyResponseView();
                         }
                         return .{ .viewer = &self.proxy_response_viewer };
                     }
@@ -438,9 +459,13 @@ pub const App = struct {
         pane.clearVisual();
         self.mode = .normal;
 
+        const is_resp = (self.focus_ring.active() == .response);
+        const is_decoded = if (is_resp) (if (self.active_tab == .proxy) (self.proxy_is_decoded and !self.proxy_response_show_raw) else (self.repeater_is_decoded and !self.repeater_response_show_raw)) else false;
+        const suffix = if (is_resp) (if (is_decoded) " (decoded)" else " (wire)") else "";
+
         const msg = switch (res) {
-            .immediate => std.fmt.bufPrint(&self.diag_msg_buf, "Yanked {d} bytes", .{count}) catch "Yanked",
-            .queued => std.fmt.bufPrint(&self.diag_msg_buf, "Yank queued: {d} bytes", .{count}) catch "Yank queued",
+            .immediate => std.fmt.bufPrint(&self.diag_msg_buf, "Yanked {d} bytes{s}", .{ count, suffix }) catch "Yanked",
+            .queued => std.fmt.bufPrint(&self.diag_msg_buf, "Yank queued: {d} bytes{s}", .{ count, suffix }) catch "Yank queued",
         };
         self.status_message = msg;
         return .{ .ok = msg };
@@ -490,9 +515,13 @@ pub const App = struct {
             },
         };
 
+        const is_resp = (self.focus_ring.active() == .response);
+        const is_decoded = if (is_resp) (if (self.active_tab == .proxy) (self.proxy_is_decoded and !self.proxy_response_show_raw) else (self.repeater_is_decoded and !self.repeater_response_show_raw)) else false;
+        const suffix = if (is_resp) (if (is_decoded) " (decoded)" else " (wire)") else "";
+
         const msg = switch (res) {
-            .immediate => std.fmt.bufPrint(&self.diag_msg_buf, "Yanked {d} bytes", .{count}) catch "Yanked",
-            .queued => std.fmt.bufPrint(&self.diag_msg_buf, "Yank queued: {d} bytes", .{count}) catch "Yank queued",
+            .immediate => std.fmt.bufPrint(&self.diag_msg_buf, "Yanked {d} bytes{s}", .{ count, suffix }) catch "Yanked",
+            .queued => std.fmt.bufPrint(&self.diag_msg_buf, "Yank queued: {d} bytes{s}", .{ count, suffix }) catch "Yank queued",
         };
         self.status_message = msg;
         return .{ .ok = msg };
@@ -534,6 +563,432 @@ pub const App = struct {
         };
         self.status_message = std.fmt.bufPrint(&self.diag_msg_buf, "{s}", .{msg}) catch "Yanked";
         return .{ .ok = self.status_message.? };
+    }
+
+    pub fn toggleRawDisplay(self: *App) @import("command.zig").CommandResult {
+        if (self.active_tab == .proxy) {
+            self.proxy_response_show_raw = !self.proxy_response_show_raw;
+            self.updateProxyResponseView();
+            const is_raw = self.proxy_response_show_raw;
+            return .{ .ok = if (is_raw) "Raw display enabled" else "Decoded display enabled" };
+        } else if (self.active_tab == .repeater) {
+            self.repeater_response_show_raw = !self.repeater_response_show_raw;
+            self.updateRepeaterResponseView();
+            const is_raw = self.repeater_response_show_raw;
+            return .{ .ok = if (is_raw) "Raw display enabled" else "Decoded display enabled" };
+        } else {
+            return .{ .err = .{ .message = "Raw toggle only applies to response panes" } };
+        }
+    }
+
+    pub fn getProxyResponseBadge(self: *const App) ?[]const u8 {
+        if (self.proxy_is_decoded and !self.proxy_response_show_raw and self.proxy_decoded_header_len > 0) {
+            return self.proxy_decoded_header_buf[0..self.proxy_decoded_header_len];
+        }
+        return null;
+    }
+
+    pub fn getRepeaterResponseBadge(self: *const App) ?[]const u8 {
+        if (self.repeater_is_decoded and !self.repeater_response_show_raw and self.repeater_decoded_header_len > 0) {
+            return self.repeater_decoded_header_buf[0..self.repeater_decoded_header_len];
+        }
+        return null;
+    }
+
+    pub fn updateProxyResponseView(self: *App) void {
+        if (self.events.items.len == 0 or self.selected_index >= self.events.items.len) {
+            self.proxy_response_viewer.setContent("") catch {};
+            self.proxy_is_decoded = false;
+            self.proxy_decoded_header_len = 0;
+            if (self.proxy_decoded_response) |old| {
+                self.allocator.free(old);
+                self.proxy_decoded_response = null;
+            }
+            return;
+        }
+
+        const ex_id = self.events.items[self.selected_index].id;
+        const store = self.session_store orelse return;
+        const ex = store.get(ex_id) orelse {
+            self.proxy_response_viewer.setContent("") catch {};
+            self.proxy_is_decoded = false;
+            self.proxy_decoded_header_len = 0;
+            if (self.proxy_decoded_response) |old| {
+                self.allocator.free(old);
+                self.proxy_decoded_response = null;
+            }
+            return;
+        };
+
+        const raw = ex.response_raw orelse {
+            self.proxy_response_viewer.setContent("") catch {};
+            self.proxy_is_decoded = false;
+            self.proxy_decoded_header_len = 0;
+            if (self.proxy_decoded_response) |old| {
+                self.allocator.free(old);
+                self.proxy_decoded_response = null;
+            }
+            return;
+        };
+
+        if (self.proxy_response_show_raw) {
+            self.proxy_response_viewer.setContent(raw) catch {};
+            return;
+        }
+
+        if (!self.config.decompression.enabled) {
+            self.proxy_response_viewer.setContent(raw) catch {};
+            self.proxy_is_decoded = false;
+            self.proxy_decoded_header_len = 0;
+            return;
+        }
+
+        const body_offset = @import("../decompress/mod.zig").findHttpBodyOffset(raw) orelse {
+            self.proxy_response_viewer.setContent(raw) catch {};
+            self.proxy_is_decoded = false;
+            self.proxy_decoded_header_len = 0;
+            return;
+        };
+        const headers_part = raw[0..body_offset];
+        const body_wire = raw[body_offset..];
+
+        var header_vals: [4][]const u8 = undefined;
+        var header_count: usize = 0;
+        var line_it = std.mem.splitScalar(u8, headers_part, '\n');
+        while (line_it.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \r\t");
+            if (trimmed.len >= 17 and std.ascii.eqlIgnoreCase(trimmed[0..17], "content-encoding:")) {
+                if (header_count < 4) {
+                    header_vals[header_count] = std.mem.trim(u8, trimmed[17..], " \t");
+                    header_count += 1;
+                }
+            }
+        }
+
+        if (header_count == 0) {
+            self.proxy_response_viewer.setContent(raw) catch {};
+            self.proxy_is_decoded = false;
+            self.proxy_decoded_header_len = 0;
+            return;
+        }
+
+        const parse_res = @import("../decompress/mod.zig").parseContentEncoding(header_vals[0..header_count]) catch |err| {
+            self.proxy_response_viewer.setContent(raw) catch {};
+            self.proxy_is_decoded = false;
+            self.proxy_decoded_header_len = 0;
+            self.status_message = @errorName(err);
+            return;
+        };
+
+        if (parse_res.reverse_count == 0) {
+            self.proxy_response_viewer.setContent(raw) catch {};
+            self.proxy_is_decoded = false;
+            self.proxy_decoded_header_len = 0;
+            return;
+        }
+
+        if (ex.response_truncated) {
+            self.proxy_response_viewer.setContent(raw) catch {};
+            self.proxy_is_decoded = false;
+            self.proxy_decoded_header_len = 0;
+            self.status_message = "Cannot decode a truncated response";
+            return;
+        }
+
+        if (body_wire.len > self.config.decompression.max_input_bytes) {
+            self.proxy_response_viewer.setContent(raw) catch {};
+            self.proxy_is_decoded = false;
+            self.proxy_decoded_header_len = 0;
+            self.status_message = "OutputLimitExceeded";
+            return;
+        }
+
+        var body_digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(body_wire, &body_digest, .{});
+        const coding_digest = @import("../decompress/mod.zig").computeCodingDigest(parse_res.getCodings());
+        const key = @import("../decompress/mod.zig").DecodeKey{
+            .exchange_id = ex_id,
+            .body_digest = body_digest,
+            .coding_digest = coding_digest,
+        };
+
+        if (self.decompression_cache.get(key)) |cached| {
+            self.applyDecodedResponseToProxy(headers_part, cached.bytes, parse_res.getCodings());
+            return;
+        }
+
+        self.proxy_response_viewer.setContent(raw) catch {};
+        self.proxy_is_decoded = false;
+        self.proxy_decoded_header_len = 0;
+
+        if (self.decompression_service) |svc| {
+            self.active_decode_generation += 1;
+            const limits = @import("../decompress/mod.zig").DecodeLimits{
+                .max_input_bytes = self.config.decompression.max_input_bytes,
+                .max_output_bytes = self.config.decompression.max_output_bytes,
+                .max_expansion_ratio = self.config.decompression.max_expansion_ratio,
+            };
+            _ = svc.submit(
+                key,
+                self.active_decode_generation,
+                body_wire,
+                parse_res.getReverseCodings(),
+                limits,
+            ) catch {};
+        }
+    }
+
+    pub fn updateRepeaterResponseView(self: *App) void {
+        const mgr = self.repeater_manager orelse return;
+        const tab = mgr.getSelectedTab() orelse return;
+        const resp = tab.response orelse {
+            self.repeater_response_viewer.setContent("") catch {};
+            self.repeater_is_decoded = false;
+            self.repeater_decoded_header_len = 0;
+            if (self.repeater_decoded_response) |old| {
+                self.allocator.free(old);
+                self.repeater_decoded_response = null;
+            }
+            return;
+        };
+
+        const raw = resp.raw;
+
+        if (self.repeater_response_show_raw) {
+            self.repeater_response_viewer.setContent(raw) catch {};
+            return;
+        }
+
+        if (!self.config.decompression.enabled) {
+            self.repeater_response_viewer.setContent(raw) catch {};
+            self.repeater_is_decoded = false;
+            self.repeater_decoded_header_len = 0;
+            return;
+        }
+
+        const body_offset = @import("../decompress/mod.zig").findHttpBodyOffset(raw) orelse {
+            self.repeater_response_viewer.setContent(raw) catch {};
+            self.repeater_is_decoded = false;
+            self.repeater_decoded_header_len = 0;
+            return;
+        };
+        const headers_part = raw[0..body_offset];
+        const body_wire = raw[body_offset..];
+
+        var header_vals: [4][]const u8 = undefined;
+        var header_count: usize = 0;
+        var line_it = std.mem.splitScalar(u8, headers_part, '\n');
+        while (line_it.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \r\t");
+            if (trimmed.len >= 17 and std.ascii.eqlIgnoreCase(trimmed[0..17], "content-encoding:")) {
+                if (header_count < 4) {
+                    header_vals[header_count] = std.mem.trim(u8, trimmed[17..], " \t");
+                    header_count += 1;
+                }
+            }
+        }
+
+        if (header_count == 0) {
+            self.repeater_response_viewer.setContent(raw) catch {};
+            self.repeater_is_decoded = false;
+            self.repeater_decoded_header_len = 0;
+            return;
+        }
+
+        const parse_res = @import("../decompress/mod.zig").parseContentEncoding(header_vals[0..header_count]) catch |err| {
+            self.repeater_response_viewer.setContent(raw) catch {};
+            self.repeater_is_decoded = false;
+            self.repeater_decoded_header_len = 0;
+            self.status_message = @errorName(err);
+            return;
+        };
+
+        if (parse_res.reverse_count == 0) {
+            self.repeater_response_viewer.setContent(raw) catch {};
+            self.repeater_is_decoded = false;
+            self.repeater_decoded_header_len = 0;
+            return;
+        }
+
+        if (resp.truncated) {
+            self.repeater_response_viewer.setContent(raw) catch {};
+            self.repeater_is_decoded = false;
+            self.repeater_decoded_header_len = 0;
+            self.status_message = "Cannot decode a truncated response";
+            return;
+        }
+
+        if (body_wire.len > self.config.decompression.max_input_bytes) {
+            self.repeater_response_viewer.setContent(raw) catch {};
+            self.repeater_is_decoded = false;
+            self.repeater_decoded_header_len = 0;
+            self.status_message = "OutputLimitExceeded";
+            return;
+        }
+
+        const pseudo_ex_id = (@as(u64, 1) << 63) | @as(u64, tab.id);
+        var body_digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(body_wire, &body_digest, .{});
+        const coding_digest = @import("../decompress/mod.zig").computeCodingDigest(parse_res.getCodings());
+        const key = @import("../decompress/mod.zig").DecodeKey{
+            .exchange_id = pseudo_ex_id,
+            .body_digest = body_digest,
+            .coding_digest = coding_digest,
+        };
+
+        if (self.decompression_cache.get(key)) |cached| {
+            self.applyDecodedResponseToRepeater(headers_part, cached.bytes, parse_res.getCodings());
+            return;
+        }
+
+        self.repeater_response_viewer.setContent(raw) catch {};
+        self.repeater_is_decoded = false;
+        self.repeater_decoded_header_len = 0;
+
+        if (self.decompression_service) |svc| {
+            self.active_decode_generation += 1;
+            const limits = @import("../decompress/mod.zig").DecodeLimits{
+                .max_input_bytes = self.config.decompression.max_input_bytes,
+                .max_output_bytes = self.config.decompression.max_output_bytes,
+                .max_expansion_ratio = self.config.decompression.max_expansion_ratio,
+            };
+            _ = svc.submit(
+                key,
+                self.active_decode_generation,
+                body_wire,
+                parse_res.getReverseCodings(),
+                limits,
+            ) catch {};
+        }
+    }
+
+    fn applyDecodedResponseToProxy(
+        self: *App,
+        headers_part: []const u8,
+        decoded_body: []const u8,
+        codings: []const @import("../decompress/mod.zig").ContentCoding,
+    ) void {
+        const full = self.allocator.alloc(u8, headers_part.len + decoded_body.len) catch return;
+        @memcpy(full[0..headers_part.len], headers_part);
+        @memcpy(full[headers_part.len..], decoded_body);
+
+        if (self.proxy_decoded_response) |old| {
+            self.allocator.free(old);
+        }
+        self.proxy_decoded_response = full;
+
+        var codings_buf: [32]u8 = undefined;
+        const codings_str = @import("../decompress/mod.zig").formatCodingsUpper(&codings_buf, codings);
+        const badge = std.fmt.bufPrint(&self.proxy_decoded_header_buf, "Decoded {s} · DISPLAY ONLY", .{codings_str}) catch "Decoded · DISPLAY ONLY";
+        self.proxy_decoded_header_len = badge.len;
+        self.proxy_is_decoded = true;
+
+        if (!self.proxy_response_show_raw) {
+            self.proxy_response_viewer.setContent(full) catch {};
+        }
+    }
+
+    fn applyDecodedResponseToRepeater(
+        self: *App,
+        headers_part: []const u8,
+        decoded_body: []const u8,
+        codings: []const @import("../decompress/mod.zig").ContentCoding,
+    ) void {
+        const full = self.allocator.alloc(u8, headers_part.len + decoded_body.len) catch return;
+        @memcpy(full[0..headers_part.len], headers_part);
+        @memcpy(full[headers_part.len..], decoded_body);
+
+        if (self.repeater_decoded_response) |old| {
+            self.allocator.free(old);
+        }
+        self.repeater_decoded_response = full;
+
+        var codings_buf: [32]u8 = undefined;
+        const codings_str = @import("../decompress/mod.zig").formatCodingsUpper(&codings_buf, codings);
+        const badge = std.fmt.bufPrint(&self.repeater_decoded_header_buf, "Decoded {s} · DISPLAY ONLY", .{codings_str}) catch "Decoded · DISPLAY ONLY";
+        self.repeater_decoded_header_len = badge.len;
+        self.repeater_is_decoded = true;
+
+        if (!self.repeater_response_show_raw) {
+            self.repeater_response_viewer.setContent(full) catch {};
+        }
+    }
+
+    fn applyOneShotDecodedResponse(
+        self: *App,
+        exchange_id: u64,
+        decoded_bytes: []const u8,
+        codings: []const @import("../decompress/mod.zig").ContentCoding,
+    ) void {
+        if ((exchange_id & (@as(u64, 1) << 63)) != 0) {
+            const tab_id: u32 = @truncate(exchange_id);
+            if (self.repeater_manager) |mgr| {
+                if (mgr.getSelectedTab()) |tab| {
+                    if (tab.id == tab_id) {
+                        if (tab.response) |*resp| {
+                            if (@import("../decompress/mod.zig").findHttpBodyOffset(resp.raw)) |offset| {
+                                self.applyDecodedResponseToRepeater(resp.raw[0..offset], decoded_bytes, codings);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if (self.events.items.len > 0 and self.selected_index < self.events.items.len) {
+                if (self.events.items[self.selected_index].id == exchange_id) {
+                    if (self.session_store) |store| {
+                        if (store.get(exchange_id)) |ex| {
+                            if (ex.response_raw) |raw| {
+                                if (@import("../decompress/mod.zig").findHttpBodyOffset(raw)) |offset| {
+                                    self.applyDecodedResponseToProxy(raw[0..offset], decoded_bytes, codings);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn refreshVisibleResponseAfterDecode(self: *App, exchange_id: u64) void {
+        if ((exchange_id & (@as(u64, 1) << 63)) != 0) {
+            const tab_id: u32 = @truncate(exchange_id);
+            if (self.repeater_manager) |mgr| {
+                if (mgr.getSelectedTab()) |tab| {
+                    if (tab.id == tab_id) {
+                        self.updateRepeaterResponseView();
+                    }
+                }
+            }
+        } else {
+            if (self.events.items.len > 0 and self.selected_index < self.events.items.len) {
+                if (self.events.items[self.selected_index].id == exchange_id) {
+                    self.updateProxyResponseView();
+                }
+            }
+        }
+    }
+
+    pub fn handleDecompressionCompletion(self: *App, result: @import("../decompress/mod.zig").DecodeResult) void {
+        var res = result;
+        defer res.deinit();
+
+        if (self.decompression_service) |svc| {
+            if (svc.isGenerationStale(res.generation)) return;
+        }
+
+        if (res.result) |*decoded| {
+            const cached = self.decompression_cache.put(res.key, decoded.*) catch false;
+            if (cached) {
+                res.result = error.Cancelled;
+                self.refreshVisibleResponseAfterDecode(res.key.exchange_id);
+            } else {
+                self.applyOneShotDecodedResponse(res.key.exchange_id, decoded.bytes, decoded.codings_removed);
+            }
+        } else |err| {
+            self.status_message = @errorName(err);
+            self.refreshVisibleResponseAfterDecode(res.key.exchange_id);
+        }
     }
 
     // Switch workspaces while keeping focus on a pane that actually exists in
@@ -640,6 +1095,7 @@ pub const App = struct {
                 const c = cand.*;
                 self.config.deinit();
                 self.config = c.config;
+                self.decompression_cache.setCapacity(self.config.decompression.cache_bytes);
                 self.status_message = "Configuration reloaded";
             },
             .err => |msg| {
@@ -651,6 +1107,11 @@ pub const App = struct {
     pub fn tick(self: *App) void {
         if (@import("../config/mod.zig").getAndClearReloadFlag()) {
             self.triggerReload();
+        }
+        if (self.decompression_service) |svc| {
+            while (svc.pollCompletion()) |res| {
+                self.handleDecompressionCompletion(res);
+            }
         }
         if (self.repeater_manager) |mgr| {
             mgr.tick();
@@ -768,6 +1229,9 @@ pub const App = struct {
                     }
                 }
                 return .{ .err = .{ .message = "Yank requires a text pane" } };
+            },
+            .toggle_raw => {
+                return self.toggleRawDisplay();
             },
             .focus_next_pane => {
                 self.cycleFocus(false);
@@ -2523,6 +2987,36 @@ pub const App = struct {
         const rep_inst = if (self.repeater_manager) |mgr| mgr.selected_index + 1 else 1;
         const rep_tot = if (self.repeater_manager) |mgr| mgr.tabs.items.len else 1;
 
+        if (self.active_tab == .proxy and self.events.items.len > 0 and self.selected_index < self.events.items.len) {
+            const ex_id = self.events.items[self.selected_index].id;
+            if (self.loaded_proxy_res_ex_id != ex_id) {
+                self.loaded_proxy_res_ex_id = ex_id;
+                self.updateProxyResponseView();
+            }
+        } else if (self.active_tab == .repeater) {
+            if (self.repeater_manager) |mgr| {
+                if (mgr.getSelectedTab()) |tab| {
+                    if (self.loaded_rep_res_id != tab.id or self.loaded_rep_res_gen != tab.generation) {
+                        self.loaded_rep_res_id = tab.id;
+                        self.loaded_rep_res_gen = tab.generation;
+                        self.updateRepeaterResponseView();
+                    }
+                }
+            }
+        }
+
+        const resp_badge = if (self.active_tab == .proxy)
+            self.getProxyResponseBadge()
+        else if (self.active_tab == .repeater)
+            self.getRepeaterResponseBadge()
+        else
+            null;
+
+        const resp_override = if (self.active_tab == .repeater and self.repeater_is_decoded and !self.repeater_response_show_raw)
+            self.repeater_decoded_response
+        else
+            null;
+
         try renderFullFrame(
             writer,
             self.terminal.cols,
@@ -2551,6 +3045,8 @@ pub const App = struct {
             self.repeater_response_scroll_offset,
             self.fuzzer_controller,
             &self.config.ui,
+            resp_badge,
+            resp_override,
         );
 
         _ = self.clipboard_output_queue.flush(posix.STDOUT_FILENO);

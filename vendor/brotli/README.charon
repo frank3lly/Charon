@@ -1,0 +1,11 @@
+Vendored Google Brotli (Decoder & Common only)
+Upstream: https://github.com/google/brotli
+Tag: v1.2.0
+Commit: 028fb5a23661f123017c060daa546b55cf4bde29
+License: MIT (see LICENSE)
+
+Contents:
+- include/brotli: Public C headers needed for brotli decoder
+- common: Common brotli tables, dictionary, and context sources
+- dec: Brotli decoder implementation sources
+- LICENSE: Upstream MIT license

@@ -141,6 +141,8 @@ test "AC3: Undersized rendering threshold checks" {
         0,
         null,
         null,
+        null,
+        null,
     );
 
     const out = fbs.getWritten();

@@ -244,6 +244,16 @@ pub const REGISTRY = [_]RegistryEntry{
         .shortcut = "[/history]",
     },
     .{
+        .id = .toggle_raw,
+        .sigil = '/',
+        .name = "raw",
+        .usage = "/raw",
+        .summary = "toggle wire/decoded response display",
+        .arity = .{ .exact = 0 },
+        .is_available = availAlways,
+        .shortcut = null,
+    },
+    .{
         .id = .repeater_pretty,
         .sigil = '/',
         .name = "pretty",

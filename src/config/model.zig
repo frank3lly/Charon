@@ -295,6 +295,23 @@ pub const ClipboardConfig = struct {
     }
 };
 
+pub const DecompressionConfig = struct {
+    enabled: bool = true,
+    max_input_bytes: usize = 10485760,
+    max_output_bytes: usize = 20971520,
+    max_expansion_ratio: usize = 100,
+    cache_bytes: usize = 67108864,
+
+    pub fn clone(self: *const DecompressionConfig) DecompressionConfig {
+        return self.*;
+    }
+
+    pub fn deinit(self: *DecompressionConfig, allocator: std.mem.Allocator) void {
+        _ = self;
+        _ = allocator;
+    }
+};
+
 pub const Config = struct {
     allocator: std.mem.Allocator,
     proxy: ProxyConfig,
@@ -307,6 +324,7 @@ pub const Config = struct {
     scope: ScopeConfig,
     fuzzer: FuzzerConfig,
     clipboard: ClipboardConfig,
+    decompression: DecompressionConfig = .{},
 
     pub fn initDefault(allocator: std.mem.Allocator) !Config {
         const host = try allocator.dupe(u8, "127.0.0.1");
@@ -389,6 +407,7 @@ pub const Config = struct {
                 .method = clipboard_method,
                 .max_bytes = 102400,
             },
+            .decompression = .{},
         };
     }
 
@@ -405,6 +424,7 @@ pub const Config = struct {
             .scope = try self.scope.clone(allocator),
             .fuzzer = try self.fuzzer.clone(allocator),
             .clipboard = try self.clipboard.clone(allocator),
+            .decompression = self.decompression.clone(),
         };
     }
 
@@ -416,5 +436,6 @@ pub const Config = struct {
         self.scope.deinit(self.allocator);
         self.fuzzer.deinit(self.allocator);
         self.clipboard.deinit(self.allocator);
+        self.decompression.deinit(self.allocator);
     }
 };
