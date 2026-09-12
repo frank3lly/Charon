@@ -5,7 +5,6 @@ const upstream = @import("../net/upstream.zig");
 pub const UpstreamTarget = upstream.UpstreamTarget;
 pub const Request = types.Request;
 
-
 fn writeHostHeader(writer: anytype, target: UpstreamTarget) !void {
     const is_ipv6 = std.mem.indexOfScalar(u8, target.host, ':') != null;
     const default_port = target.port == 80 or target.port == 443;
@@ -71,7 +70,8 @@ pub const ConnectHandler = @import("connect.zig").ConnectHandler;
 pub fn sendBadGateway(target: anytype, message: []const u8) void {
     var buf: [512]u8 = undefined;
     const body = message;
-    const response = std.fmt.bufPrint(&buf,
+    const response = std.fmt.bufPrint(
+        &buf,
         "HTTP/1.1 502 Bad Gateway\r\n" ++
             "Server: Charon/0.1.0\r\n" ++
             "Content-Type: text/plain; charset=utf-8\r\n" ++
@@ -213,6 +213,36 @@ fn failConnection(listener: anytype, conn: anytype, message: []const u8) void {
     listener.closeConnection(conn);
 }
 
+fn forwardUncaptured(listener: anytype, conn: anytype, request: Request, target: UpstreamTarget) void {
+    conn.in_scope = false;
+    conn.has_current_event = false;
+
+    if (!conn.is_tls and conn.upstream_fd < 0) {
+        const address = upstream.resolveHost(conn.arena.allocator(), target.host, target.port) catch |err| {
+            std.log.warn("DNS resolution failed for {s}: {}", .{ target.host, err });
+            failConnection(listener, conn, "DNS resolution failed");
+            return;
+        };
+        conn.upstream_fd = upstream.startConnectUpstream(address) catch |err| {
+            std.log.warn("Upstream connect failed to {s}:{d}: {}", .{ target.host, target.port, err });
+            failConnection(listener, conn, "Upstream connection failed");
+            return;
+        };
+        conn.upstream_addr = address;
+    }
+
+    const serialized = serializeUpstreamRequest(conn.arena.allocator(), request, target) catch {
+        failConnection(listener, conn, "Failed to serialize request");
+        return;
+    };
+
+    conn.pending_write = serialized;
+    conn.write_offset = 0;
+    conn.buf_len = 0;
+    conn.buf_consumed = 0;
+    conn.state = .forwarding_to_upstream;
+}
+
 pub fn processConnection(
     listener: anytype,
     conn: anytype,
@@ -224,10 +254,12 @@ pub fn processConnection(
     if (conn.state == .idle or conn.state == .closing or conn.state == .intercepted_request) return;
 
     if (conn.state == .tunneling) {
-        var scratch: [8192]u8 = undefined;
-        // Client -> Upstream
-        while (true) {
-            const n = std.posix.read(conn.client_fd, &scratch) catch |err| switch (err) {
+        // Flush retained client-to-upstream bytes before reading more.
+        while (conn.tunnel_to_upstream_offset < conn.tunnel_to_upstream_len) {
+            const n = std.posix.write(
+                conn.upstream_fd,
+                conn.tunnel_to_upstream[conn.tunnel_to_upstream_offset..conn.tunnel_to_upstream_len],
+            ) catch |err| switch (err) {
                 error.WouldBlock => break,
                 else => {
                     listener.closeConnection(conn);
@@ -238,22 +270,34 @@ pub fn processConnection(
                 listener.closeConnection(conn);
                 return;
             }
+            conn.tunnel_to_upstream_offset += n;
             conn.last_activity_ns = std.time.nanoTimestamp();
-            var written: usize = 0;
-            while (written < n) {
-                const w = std.posix.write(conn.upstream_fd, scratch[written..n]) catch |err| switch (err) {
-                    error.WouldBlock => break,
-                    else => {
-                        listener.closeConnection(conn);
-                        return;
-                    },
-                };
-                written += w;
+        }
+        if (conn.tunnel_to_upstream_offset == conn.tunnel_to_upstream_len) {
+            conn.tunnel_to_upstream_offset = 0;
+            conn.tunnel_to_upstream_len = 0;
+            const maybe_n: ?usize = std.posix.read(conn.client_fd, &conn.tunnel_to_upstream) catch |err| switch (err) {
+                error.WouldBlock => null,
+                else => {
+                    listener.closeConnection(conn);
+                    return;
+                },
+            };
+            if (maybe_n) |n| {
+                if (n == 0) {
+                    listener.closeConnection(conn);
+                    return;
+                }
+                conn.tunnel_to_upstream_len = n;
             }
         }
-        // Upstream -> Client
-        while (true) {
-            const n = std.posix.read(conn.upstream_fd, &scratch) catch |err| switch (err) {
+
+        // Flush retained upstream-to-client bytes before reading more.
+        while (conn.tunnel_to_client_offset < conn.tunnel_to_client_len) {
+            const n = std.posix.write(
+                conn.client_fd,
+                conn.tunnel_to_client[conn.tunnel_to_client_offset..conn.tunnel_to_client_len],
+            ) catch |err| switch (err) {
                 error.WouldBlock => break,
                 else => {
                     listener.closeConnection(conn);
@@ -264,18 +308,48 @@ pub fn processConnection(
                 listener.closeConnection(conn);
                 return;
             }
+            conn.tunnel_to_client_offset += n;
             conn.last_activity_ns = std.time.nanoTimestamp();
-            var written: usize = 0;
-            while (written < n) {
-                const w = std.posix.write(conn.client_fd, scratch[written..n]) catch |err| switch (err) {
-                    error.WouldBlock => break,
-                    else => {
-                        listener.closeConnection(conn);
-                        return;
-                    },
-                };
-                written += w;
+        }
+        if (conn.tunnel_to_client_offset == conn.tunnel_to_client_len) {
+            conn.tunnel_to_client_offset = 0;
+            conn.tunnel_to_client_len = 0;
+            const maybe_n: ?usize = std.posix.read(conn.upstream_fd, &conn.tunnel_to_client) catch |err| switch (err) {
+                error.WouldBlock => null,
+                else => {
+                    listener.closeConnection(conn);
+                    return;
+                },
+            };
+            if (maybe_n) |n| {
+                if (n == 0) {
+                    listener.closeConnection(conn);
+                    return;
+                }
+                conn.tunnel_to_client_len = n;
             }
+        }
+
+        // Give newly read bytes one immediate nonblocking flush attempt.
+        if (conn.tunnel_to_upstream_len > 0 and conn.tunnel_to_upstream_offset == 0) {
+            const n = std.posix.write(conn.upstream_fd, conn.tunnel_to_upstream[0..conn.tunnel_to_upstream_len]) catch |err| switch (err) {
+                error.WouldBlock => 0,
+                else => {
+                    listener.closeConnection(conn);
+                    return;
+                },
+            };
+            conn.tunnel_to_upstream_offset = n;
+        }
+        if (conn.tunnel_to_client_len > 0 and conn.tunnel_to_client_offset == 0) {
+            const n = std.posix.write(conn.client_fd, conn.tunnel_to_client[0..conn.tunnel_to_client_len]) catch |err| switch (err) {
+                error.WouldBlock => 0,
+                else => {
+                    listener.closeConnection(conn);
+                    return;
+                },
+            };
+            conn.tunnel_to_client_offset = n;
         }
         return;
     }
@@ -558,43 +632,27 @@ pub fn processConnection(
     conn.in_scope = is_in_scope;
 
     if (!is_in_scope) {
-        conn.has_current_event = false;
-        if (!conn.is_tls and conn.upstream_fd < 0) {
-            const address = upstream.resolveHost(conn.arena.allocator(), target.host, target.port) catch |err| {
-                std.log.warn("DNS resolution failed for {s}: {}", .{ target.host, err });
-                failConnection(listener, conn, "DNS resolution failed");
-                return;
-            };
-            conn.upstream_fd = upstream.startConnectUpstream(address) catch |err| {
-                std.log.warn("Upstream connect failed to {s}:{d}: {}", .{ target.host, target.port, err });
-                failConnection(listener, conn, "Upstream connection failed");
-                return;
-            };
-            conn.upstream_addr = address;
-        }
-
-        const serialized = serializeUpstreamRequest(conn.arena.allocator(), request, target) catch {
-            failConnection(listener, conn, "Failed to serialize request");
-            return;
-        };
-
-        conn.pending_write = serialized;
-        conn.write_offset = 0;
-        conn.buf_len = 0;
-        conn.buf_consumed = 0;
-        conn.state = .forwarding_to_upstream;
+        forwardUncaptured(listener, conn, request, target);
         return;
     }
 
     // Step 2: Reserve exchange ID
     const exchange_id: u64 = if (session_store) |store|
-        store.reserveId() catch conn.id
+        store.reserveId() catch |err| {
+            std.log.err("Capture ID reservation failed: {}; forwarding without capture", .{err});
+            forwardUncaptured(listener, conn, request, target);
+            return;
+        }
     else
         conn.id;
 
     // Step 3: Insert original request into SessionStore with outcome pending
     if (session_store) |store| {
-        _ = store.insertRequest(exchange_id, conn.id, scheme, target.host, target.port, request.raw) catch {};
+        _ = store.insertRequest(exchange_id, conn.id, scheme, target.host, target.port, request.raw) catch |err| {
+            std.log.err("Capture storage failed: {}; forwarding without capture", .{err});
+            forwardUncaptured(listener, conn, request, target);
+            return;
+        };
     }
 
     // Step 4: Build and publish Event using the same ID

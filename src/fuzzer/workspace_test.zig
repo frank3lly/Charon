@@ -145,6 +145,7 @@ test "AC3: Undersized rendering threshold checks" {
         null,
         null,
         null,
+        null,
     );
 
     const out = fbs.getWritten();
@@ -586,4 +587,23 @@ test "Spec 304: App commands /payloads and :set fuzzer" {
     });
     try testing.expect(res4 == .err);
     fuzzer_ctrl.model.state = .draft;
+}
+
+test "fuzzer start launches the attack runtime" {
+    var ctrl = try controller.FuzzerController.init(testing.allocator);
+    defer ctrl.deinit();
+
+    const raw =
+        "GET http://127.0.0.1:1/?q=" ++
+        "\xC2\xA7value\xC2\xA7 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n";
+    try ctrl.cloneFromRaw(raw, null, false);
+    try ctrl.setNumericRange(1, 2, 1);
+    try ctrl.startAttack();
+
+    try testing.expect(ctrl.model.runtime != null);
+    try testing.expectEqual(@as(?u64, 1), ctrl.model.active_attack_id);
+    try testing.expectEqual(model.AttackState.preparing_baseline, ctrl.model.state);
+
+    try ctrl.cancelAttack();
+    ctrl.model.runtime.?.joinAll();
 }

@@ -17,6 +17,26 @@ pub const CliFlags = struct {
     show_version: bool = false,
 };
 
+pub const USAGE_STRING =
+    \\Usage: charon [options]
+    \\
+    \\Local terminal HTTP/HTTPS inspection and resilience testing tool.
+    \\
+    \\Options:
+    \\  --config PATH         path to configuration file
+    \\  --host HOST           proxy listen host [default: 127.0.0.1]
+    \\  --port PORT           proxy listen port [default: 8080]
+    \\  --max-connections N   maximum concurrent proxy connections [default: 1024]
+    \\  --ca-cert PATH        path to CA certificate file
+    \\  --ca-key PATH         path to CA private key file
+    \\  --insecure-upstream   disable upstream TLS certificate verification
+    \\  --intercept           enable intercept mode at startup
+    \\  --no-intercept        disable intercept mode at startup
+    \\  -h, --help            display this help text and exit
+    \\  -V, --version         display version information and exit
+    \\
+;
+
 pub const CliParseError = struct {
     message: []const u8,
 };
@@ -39,7 +59,7 @@ pub fn parseCliArgs(args: []const []const u8) !CliFlags {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             flags.show_help = true;
             return flags;
-        } else if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-v")) {
+        } else if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V")) {
             flags.show_version = true;
             return flags;
         } else if (std.mem.eql(u8, arg, "--config")) {

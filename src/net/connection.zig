@@ -63,6 +63,14 @@ pub const Connection = struct {
     /// Number of bytes already consumed by parser/forwarder.
     buf_consumed: usize,
 
+    /// Bounded pending buffers for byte-transparent CONNECT tunneling.
+    tunnel_to_upstream: [8192]u8,
+    tunnel_to_upstream_len: usize,
+    tunnel_to_upstream_offset: usize,
+    tunnel_to_client: [8192]u8,
+    tunnel_to_client_len: usize,
+    tunnel_to_client_offset: usize,
+
     /// Per-connection arena for ephemeral allocations (reset between requests).
     arena: std.heap.ArenaAllocator,
 
@@ -107,6 +115,12 @@ pub const Connection = struct {
             .buf = undefined,
             .buf_len = 0,
             .buf_consumed = 0,
+            .tunnel_to_upstream = undefined,
+            .tunnel_to_upstream_len = 0,
+            .tunnel_to_upstream_offset = 0,
+            .tunnel_to_client = undefined,
+            .tunnel_to_client_len = 0,
+            .tunnel_to_client_offset = 0,
             .arena = std.heap.ArenaAllocator.init(child_allocator),
             .last_activity_ns = 0,
         };
@@ -163,6 +177,10 @@ pub const Connection = struct {
         self.state = .idle;
         self.buf_len = 0;
         self.buf_consumed = 0;
+        self.tunnel_to_upstream_len = 0;
+        self.tunnel_to_upstream_offset = 0;
+        self.tunnel_to_client_len = 0;
+        self.tunnel_to_client_offset = 0;
         self.upstream_addr = null;
         self.in_scope = true;
         self.last_activity_ns = 0;

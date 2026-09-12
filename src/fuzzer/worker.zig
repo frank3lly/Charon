@@ -5,6 +5,7 @@ const payload_mod = @import("payload/mod.zig");
 const template_mod = @import("template.zig");
 const substitute_mod = @import("substitute.zig");
 const net = @import("../net/mod.zig");
+const upstream = @import("../net/upstream.zig");
 const EventLoop = net.EventLoop;
 const Scheme = @import("../http/owned_request.zig").Scheme;
 const engine = @import("../tls/engine.zig");
@@ -52,6 +53,7 @@ pub const Worker = struct {
     arena: std.heap.ArenaAllocator,
     ring: ResultRing = .{},
     transport_override: ?TransportFn = null,
+    resolved_address: ?std.net.Address = null,
 
     pub fn init(allocator: std.mem.Allocator, worker_index: u8) !Worker {
         const wp = try WakePipe.init();
@@ -69,6 +71,7 @@ pub const Worker = struct {
             .arena = std.heap.ArenaAllocator.init(allocator),
             .ring = .{},
             .transport_override = null,
+            .resolved_address = null,
         };
     }
 
@@ -103,6 +106,7 @@ pub const Worker = struct {
                     const tr = self.executeTransport(
                         plan.target.scheme,
                         plan.target.host,
+                        plan.target.port,
                         plan.template.base_request,
                         plan.target.is_head,
                         plan.addresses,
@@ -192,6 +196,7 @@ pub const Worker = struct {
                     const tr = self.executeTransport(
                         plan.target.scheme,
                         plan.target.host,
+                        plan.target.port,
                         prepared_bytes,
                         plan.target.is_head,
                         plan.addresses,
@@ -302,6 +307,7 @@ pub const Worker = struct {
         self: *Worker,
         scheme: Scheme,
         host: []const u8,
+        port: u16,
         wire: []const u8,
         is_head: bool,
         addresses: []const std.net.Address,
@@ -312,7 +318,16 @@ pub const Worker = struct {
             return override_fn(self, scheme, host, wire, is_head, addresses, deadline_ns);
         }
 
-        return executeRealTransport(scheme, host, wire, is_head, addresses, deadline_ns, &self.wake_pipe, cancel);
+        if (addresses.len > 0) {
+            return executeRealTransport(scheme, host, wire, is_head, addresses, deadline_ns, &self.wake_pipe, cancel);
+        }
+
+        if (cancel.load(.acquire)) return .{ .error_code = .cancelled };
+        if (self.resolved_address == null) {
+            self.resolved_address = upstream.resolveHost(self.allocator, host, port) catch return .{ .error_code = .connect };
+        }
+        const resolved = [_]std.net.Address{self.resolved_address.?};
+        return executeRealTransport(scheme, host, wire, is_head, &resolved, deadline_ns, &self.wake_pipe, cancel);
     }
 };
 
@@ -370,7 +385,7 @@ pub fn executeRealTransport(
                         return .{ .error_code = .timeout };
                     }
                     const wait_ns: u64 = @intCast(@min(250 * std.time.ns_per_ms, @max(1, deadline_ns - now)));
-                    const num_ev = event_loop.wait(&events, wait_ns) catch 0;
+                    const num_ev = event_loop.wait(&events, wait_ns) catch return .{ .error_code = .internal };
                     var connect_ready = false;
 
                     for (events[0..num_ev]) |ev| {
@@ -428,7 +443,7 @@ pub fn executeRealTransport(
 
                 var events: [8]net.ReadyEvent = undefined;
                 const wait_ns: u64 = @intCast(@min(250 * std.time.ns_per_ms, @max(1, deadline_ns - now)));
-                const num_ev = event_loop.wait(&events, wait_ns) catch 0;
+                const num_ev = event_loop.wait(&events, wait_ns) catch return .{ .error_code = .internal };
                 for (events[0..num_ev]) |ev| {
                     if (ev.token == 0) wake_pipe.drain();
                 }
@@ -472,7 +487,7 @@ pub fn executeRealTransport(
             if (n == 0) {
                 var events: [8]net.ReadyEvent = undefined;
                 const wait_ns: u64 = @intCast(@min(250 * std.time.ns_per_ms, @max(1, deadline_ns - now)));
-                const num_ev = event_loop.wait(&events, wait_ns) catch 0;
+                const num_ev = event_loop.wait(&events, wait_ns) catch return .{ .error_code = .internal };
                 for (events[0..num_ev]) |ev| {
                     if (ev.token == 0) wake_pipe.drain();
                 }
@@ -491,7 +506,7 @@ pub fn executeRealTransport(
         var buf: [16384]u8 = undefined;
 
         // Switch socket to read interest
-        event_loop.modify(sock_fd, 1, .{ .read = true, .write = false }) catch {};
+        event_loop.modify(sock_fd, 1, .{ .read = true, .write = false }) catch return .{ .error_code = .internal };
 
         while (true) {
             if (cancel.load(.acquire)) {
@@ -545,7 +560,7 @@ pub fn executeRealTransport(
                 // Wait on event loop
                 var events: [8]net.ReadyEvent = undefined;
                 const wait_ns: u64 = @intCast(@min(250 * std.time.ns_per_ms, @max(1, deadline_ns - now)));
-                const num_ev = event_loop.wait(&events, wait_ns) catch 0;
+                const num_ev = event_loop.wait(&events, wait_ns) catch return .{ .error_code = .internal };
                 for (events[0..num_ev]) |ev| {
                     if (ev.token == 0) wake_pipe.drain();
                 }

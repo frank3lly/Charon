@@ -313,7 +313,7 @@ pub fn sortExternal(
     cancel_signal: ?*const std.atomic.Value(bool),
 ) ResultError!IndexHandle {
     const base_dir = dir_path orelse (std.posix.getenv("TMPDIR") orelse "/tmp");
-    const pid = std.os.linux.getpid();
+    const pid = std.posix.system.getpid();
 
     const max_chunk_records = @max(@as(usize, 1), MEMORY_BUDGET / @sizeOf(SortEntry));
     const chunk_size = @min(@as(usize, @intCast(count)), max_chunk_records);
@@ -757,5 +757,3 @@ test "sortExternal multi-run merge" {
     try std.testing.expectEqual(@as(u64, 8), try index.getRecordIndex(1));
     try std.testing.expectEqual(@as(u64, 0), try index.getRecordIndex(9));
 }
-
-

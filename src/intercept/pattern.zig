@@ -7,8 +7,8 @@ const c = @cImport({
 pub const Token = union(enum) {
     literal: u8,
     single_non_dot, // '?' matches 1 byte except '.'
-    star_non_dot,   // '*' matches 0 or more bytes except '.'
-    star_any,       // '**' matches 0 or more bytes
+    star_non_dot, // '*' matches 0 or more bytes except '.'
+    star_any, // '**' matches 0 or more bytes
 };
 
 pub const HostGlob = struct {

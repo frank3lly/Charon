@@ -12,6 +12,10 @@ pub const Confirmation = model_mod.Confirmation;
 const Editor = @import("../tui/editor/mod.zig").Editor;
 const checkEligibility = @import("../tui/editor/mod.zig").checkEligibility;
 const SessionStore = @import("../session/store.zig").SessionStore;
+const request_serializer = @import("../http/request_serializer.zig");
+const plan_mod = @import("plan.zig");
+const AttackRuntime = @import("attack_runtime.zig").AttackRuntime;
+const RuntimePhase = @import("rate_limiter.zig").Phase;
 pub const template_mod = @import("template.zig");
 pub const position_mod = @import("position.zig");
 pub const substitute_mod = @import("substitute.zig");
@@ -453,7 +457,7 @@ pub const FuzzerController = struct {
         return 0;
     }
 
-    pub fn pollIndexing(self: *FuzzerController) ?payload_mod.PayloadError {
+    pub fn pollIndexing(self: *FuzzerController) ?FuzzerWorkspaceError {
         const it = self.indexing_task orelse return null;
         if (!it.is_done.load(.acquire)) return null;
 
@@ -471,7 +475,13 @@ pub const FuzzerController = struct {
 
         if (it.result_source) |src| {
             it.result_source = null;
-            self.setWordlist(it.path, src) catch {};
+            self.setWordlist(it.path, src) catch |err| {
+                var owned_source = src;
+                owned_source.deinit(self.model.allocator);
+                it.deinit();
+                self.indexing_task = null;
+                return err;
+            };
         }
 
         it.deinit();
@@ -626,39 +636,125 @@ pub const FuzzerController = struct {
     }
 
     pub fn startAttack(self: *FuzzerController) FuzzerWorkspaceError!void {
+        return self.startAttackWithStore(null);
+    }
+
+    pub fn startAttackWithStore(self: *FuzzerController, store: ?*SessionStore) FuzzerWorkspaceError!void {
         if (self.model.state.isActive()) return error.InvalidState;
-        try self.recompileTemplate(true);
-        if (self.next_attack_id == std.math.maxInt(AttackId)) {
-            return error.AttackIdExhausted;
+        if (self.next_attack_id == std.math.maxInt(AttackId)) return error.AttackIdExhausted;
+
+        // Keep the previous spool alive until every fallible preparation step succeeds.
+        const previous_runtime = self.model.runtime;
+
+        const marked = try self.model.editor.document.buffer.toOwnedSlice(self.model.allocator);
+        defer self.model.allocator.free(marked);
+
+        var diag: ?template_mod.TemplateDiagnostic = null;
+        var attack_template = try template_mod.compile(
+            self.model.allocator,
+            marked,
+            self.model.editor.document.revision,
+            true,
+            &diag,
+        );
+        var template_owned = true;
+        errdefer if (template_owned) attack_template.deinit();
+
+        var payloads = try self.getPayloadSource(self.model.allocator);
+        var payloads_owned = true;
+        errdefer if (payloads_owned) payloads.deinit(self.model.allocator);
+
+        var source_target = request_serializer.SourceTarget{
+            .scheme = .http,
+            .host = "",
+            .port = 80,
+        };
+        if (self.model.source_exchange_id) |exchange_id| {
+            const session = store orelse return error.ExchangeEvicted;
+            const exchange = session.get(exchange_id) orelse return error.ExchangeEvicted;
+            source_target = .{
+                .scheme = exchange.scheme,
+                .host = exchange.host,
+                .port = exchange.port,
+            };
         }
-        const new_id = self.next_attack_id;
+
+        var prepared = switch (request_serializer.prepareRequest(
+            self.model.allocator,
+            attack_template.base_request,
+            source_target,
+        )) {
+            .ok => |request| request,
+            .err => return error.InvalidHttp,
+        };
+        defer prepared.deinit();
+
+        const target_host = try self.model.allocator.dupe(u8, prepared.host);
+        var target = plan_mod.PreparedTarget{
+            .scheme = prepared.scheme,
+            .host = target_host,
+            .port = prepared.port,
+            .is_head = prepared.method == .HEAD,
+        };
+        var target_owned = true;
+        errdefer if (target_owned) target.deinit(self.model.allocator);
+
+        const attack_id = self.next_attack_id;
+
+        var plan = try plan_mod.createPlan(
+            self.model.allocator,
+            attack_id,
+            self.model.attack_type,
+            attack_template,
+            payloads,
+            self.model.concurrency,
+            self.model.delay_ms,
+            self.model.request_timeout_ms,
+            target,
+            &.{},
+        );
+        template_owned = false;
+        payloads_owned = false;
+        target_owned = false;
+        var plan_owned = true;
+        errdefer if (plan_owned) plan.deinit();
+
+        const runtime = try AttackRuntime.create(self.model.allocator, plan, false);
+        plan_owned = false;
+        errdefer runtime.destroy();
+        try runtime.start();
+
+        if (previous_runtime) |old_runtime| old_runtime.destroy();
         self.next_attack_id += 1;
-        self.model.active_attack_id = new_id;
+        self.model.results.deinit();
+        self.model.results = ResultViewState.init(self.model.allocator);
+        self.model.results.attack_id = attack_id;
+        self.model.active_attack_id = attack_id;
+        self.model.runtime = runtime;
         self.model.state = .preparing_baseline;
+        self.model.template_dirty = false;
+        self.model.config_dirty = false;
     }
 
     pub fn pauseAttack(self: *FuzzerController) FuzzerWorkspaceError!void {
         if (self.model.state != .running) return error.InvalidState;
-        if (self.model.runtime) |rt| {
-            rt.pause() catch return error.InvalidState;
-        }
+        const runtime = self.model.runtime orelse return error.InvalidState;
+        runtime.pause() catch return error.InvalidState;
         self.model.state = .paused;
     }
 
     pub fn resumeAttack(self: *FuzzerController) FuzzerWorkspaceError!void {
         if (self.model.state != .paused) return error.InvalidState;
-        if (self.model.runtime) |rt| {
-            rt.@"resume"() catch return error.InvalidState;
-        }
+        const runtime = self.model.runtime orelse return error.InvalidState;
+        runtime.@"resume"() catch return error.InvalidState;
         self.model.state = .running;
     }
 
     pub fn cancelAttack(self: *FuzzerController) FuzzerWorkspaceError!void {
         if (!self.model.state.isActive()) return error.InvalidState;
-        if (self.model.runtime) |rt| {
-            rt.cancel();
-        }
-        self.model.state = .cancelled;
+        const runtime = self.model.runtime orelse return error.InvalidState;
+        runtime.cancel();
+        self.model.state = .cancelling;
     }
 
     pub fn moveResultsDown(self: *FuzzerController, count: usize) void {
@@ -785,6 +881,16 @@ pub const FuzzerController = struct {
     pub fn tick(self: *FuzzerController) void {
         const rt = self.model.runtime orelse return;
 
+        self.model.state = switch (@as(RuntimePhase, @enumFromInt(rt.control.phase_atomic.load(.acquire)))) {
+            .baseline => .preparing_baseline,
+            .running => .running,
+            .paused => .paused,
+            .cancelling => .cancelling,
+            .completed => .completed,
+            .cancelled => .cancelled,
+            .failed => .failed,
+        };
+
         self.model.results.committed_snapshot = rt.counters.committed.load(.acquire);
 
         while (rt.result_service.reply_channel.pop()) |reply| {
@@ -801,7 +907,7 @@ pub const FuzzerController = struct {
 
                     if (self.model.results.current_page == null or
                         (p.first_row <= self.model.results.top_view_row and
-                         p.first_row + p.rows.len > self.model.results.top_view_row))
+                            p.first_row + p.rows.len > self.model.results.top_view_row))
                     {
                         if (self.model.results.current_page) |*cur| cur.deinit(self.model.allocator);
                         self.model.results.current_page = p;
@@ -885,4 +991,3 @@ pub const FuzzerController = struct {
         }
     }
 };
-

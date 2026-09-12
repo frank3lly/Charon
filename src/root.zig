@@ -17,6 +17,8 @@ pub const highlight = @import("highlight/mod.zig");
 pub const decompress = @import("decompress/mod.zig");
 pub const filter = @import("filter/mod.zig");
 pub const scope = @import("scope/mod.zig");
+pub const help = @import("help/mod.zig");
+pub const shutdown = @import("shutdown.zig");
 
 test "all tests" {
     std.testing.refAllDecls(@This());
@@ -46,4 +48,6 @@ test "all tests" {
     _ = @import("filter/tests.zig");
     _ = scope;
     _ = @import("scope/tests.zig");
+    _ = help;
+    _ = shutdown;
 }

@@ -103,10 +103,7 @@ pub const TcpListener = struct {
         self.running = true;
     }
 
-    pub fn stop(self: *TcpListener) void {
-        if (!self.running) return;
-        self.running = false;
-
+    pub fn stopListening(self: *TcpListener) void {
         if (self.listen_fd >= 0) {
             if (self.event_loop) |*loop| {
                 loop.remove(self.listen_fd) catch {};
@@ -114,12 +111,21 @@ pub const TcpListener = struct {
             std.posix.close(self.listen_fd);
             self.listen_fd = -1;
         }
+    }
 
+    pub fn closeAllConnections(self: *TcpListener) void {
         for (self.connections) |*conn| {
             if (conn.state != .idle) {
                 self.closeConnection(conn);
             }
         }
+    }
+
+    pub fn stop(self: *TcpListener) void {
+        if (!self.running) return;
+        self.running = false;
+        self.stopListening();
+        self.closeAllConnections();
     }
 
     pub fn tick(self: *TcpListener, timeout_ms: i32) !usize {

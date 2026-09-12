@@ -311,3 +311,68 @@ test "TUI App: scope commands add, remove, list, clear" {
     // Empty scope includes all
     try std.testing.expect(app.scope.isInScope("anything.com"));
 }
+
+test "TUI App: help overlay opens, scrolls, searches, and Esc restores focus" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+
+    // Set initial focus to response pane
+    app.focus_ring.set(.response);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.response, app.focus_ring.active());
+
+    // 1. Open help index via :help
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    const cmd1 = ":help";
+    for (cmd1[1..]) |c| {
+        app.handleKey(.{ .key = .char, .ch = c });
+    }
+    app.handleKey(.{ .key = .enter });
+
+    try std.testing.expect(app.help_overlay != null);
+    try std.testing.expectEqualStrings("index", app.help_overlay.?.topic.name);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.response, app.help_overlay.?.previous_pane);
+    try std.testing.expectEqual(@as(usize, 0), app.help_overlay.?.scroll_offset);
+
+    // 2. Scroll down and up
+    app.handleKey(.{ .key = .char, .ch = 'j' });
+    try std.testing.expectEqual(@as(usize, 1), app.help_overlay.?.scroll_offset);
+    app.handleKey(.{ .key = .char, .ch = 'k' });
+    try std.testing.expectEqual(@as(usize, 0), app.help_overlay.?.scroll_offset);
+
+    // 3. Jump to bottom and top
+    app.handleKey(.{ .key = .char, .ch = 'G' });
+    try std.testing.expect(app.help_overlay.?.scroll_offset > 0);
+    const bottom_offset = app.help_overlay.?.scroll_offset;
+    _ = bottom_offset;
+    app.handleKey(.{ .key = .char, .ch = 'g' });
+    app.handleKey(.{ .key = .char, .ch = 'g' });
+    try std.testing.expectEqual(@as(usize, 0), app.help_overlay.?.scroll_offset);
+
+    // 4. Open specific topic :help fuzzer
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    const cmd2 = ":help fuzzer";
+    for (cmd2[1..]) |c| {
+        app.handleKey(.{ .key = .char, .ch = c });
+    }
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expect(app.help_overlay != null);
+    try std.testing.expectEqualStrings("fuzzer", app.help_overlay.?.topic.name);
+
+    // 5. Unknown topic returns error and keeps prior view
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    const cmd3 = ":help invalid_topic_xyz";
+    for (cmd3[1..]) |c| {
+        app.handleKey(.{ .key = .char, .ch = c });
+    }
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expect(app.status_message != null);
+    try std.testing.expectEqualStrings("Unknown help topic: invalid_topic_xyz", app.status_message.?);
+    try std.testing.expect(app.help_overlay != null);
+    try std.testing.expectEqualStrings("fuzzer", app.help_overlay.?.topic.name);
+
+    // 6. Escape closes help overlay and restores previous focus
+    app.handleKey(.{ .key = .escape });
+    try std.testing.expect(app.help_overlay == null);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.response, app.focus_ring.active());
+}

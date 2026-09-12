@@ -123,8 +123,14 @@ pub fn renderFrame(
         null,
         null,
         null,
+        null,
     );
 }
+
+pub const HelpOverlayDisplay = struct {
+    topic: *const @import("../help/mod.zig").HelpTopic,
+    scroll_offset: usize = 0,
+};
 
 pub fn renderFullFrame(
     writer: anytype,
@@ -158,6 +164,7 @@ pub fn renderFullFrame(
     response_display_override: ?[]const u8,
     scope: ?*const @import("../scope/mod.zig").Scope,
     action_context: ?@import("action.zig").ActionContext,
+    help_overlay: ?HelpOverlayDisplay,
 ) !void {
     // Hide cursor during render, then move to top-left
     try writer.writeAll("\x1b[?25l" ++ ANSI.CURSOR_HOME);
@@ -174,7 +181,9 @@ pub fn renderFullFrame(
 
     // Row 2: Contextual Action Bar
     var act_label_buf: [32]u8 = undefined;
-    const action_label = if (active_tab == .repeater)
+    const action_label = if (help_overlay != null)
+        "HELP"
+    else if (active_tab == .repeater)
         std.fmt.bufPrint(&act_label_buf, "REPEATER {d}/{d}", .{ repeater_instance, repeater_total }) catch "REPEATER"
     else
         active_tab.actionLabel();
@@ -196,7 +205,9 @@ pub fn renderFullFrame(
 
     const is_compact = (cols < 100);
 
-    if (active_tab == .repeater) {
+    if (help_overlay) |hov| {
+        try @import("views/help.zig").renderHelpView(writer, workspace_rect, hov.topic, hov.scroll_offset, is_compact);
+    } else if (active_tab == .repeater) {
         if (repeater_tab) |tab| {
             if (is_compact) {
                 try renderCompactRepeaterWorkspace(writer, workspace_rect, tab, focus_ring, response_scroll_offset, response_header_badge, response_display_override);

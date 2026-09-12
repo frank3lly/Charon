@@ -28,6 +28,12 @@ const Viewer = selection.Viewer;
 const VisualKind = selection.VisualKind;
 const VisualSelection = selection.VisualSelection;
 
+pub const HelpOverlay = struct {
+    topic: *const @import("../help/mod.zig").HelpTopic,
+    scroll_offset: usize = 0,
+    previous_pane: @import("pane.zig").PaneType = .history,
+};
+
 pub const App = struct {
     allocator: std.mem.Allocator,
     terminal: Terminal,
@@ -50,6 +56,7 @@ pub const App = struct {
     dock: CommandDock = CommandDock.init(),
     search_state: SearchState,
 
+    help_overlay: ?HelpOverlay = null,
     intercept_controller: ?*@import("../intercept/controller.zig").InterceptController = null,
     listener: ?*@import("../net/listener.zig").TcpListener = null,
     session_store: ?*@import("../session/store.zig").SessionStore = null,
@@ -1202,6 +1209,7 @@ pub const App = struct {
     // the destination workspace. Repeater has only Request and Response.
     pub fn setActiveTab(self: *App, tab: Tab) void {
         self.active_tab = tab;
+        self.help_overlay = null;
         if (tab == .repeater and self.focus_ring.active() == .history) {
             self.focus_ring.set(.request);
         }
@@ -2171,7 +2179,19 @@ pub const App = struct {
                 return .{ .ok = "" };
             },
             .help => {
-                return .{ .ok = "Help displayed" };
+                const topic_name = if (request.args.len > 0) request.args[0] else "index";
+                if (@import("../help/mod.zig").findTopic(topic_name)) |topic| {
+                    const prev_p = if (self.help_overlay) |hov| hov.previous_pane else self.focus_ring.active();
+                    self.help_overlay = .{
+                        .topic = topic,
+                        .scroll_offset = 0,
+                        .previous_pane = prev_p,
+                    };
+                    return .{ .ok = "" };
+                } else {
+                    const msg = std.fmt.bufPrint(&self.diag_msg_buf, "Unknown help topic: {s}", .{topic_name}) catch "Unknown help topic";
+                    return .{ .err = .{ .message = msg } };
+                }
             },
             .ca_install => {
                 return .{ .err = .{ .message = "Not available in this build" } };
@@ -2220,7 +2240,7 @@ pub const App = struct {
             },
             .fuzzer_start => {
                 const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
-                ctrl.startAttack() catch |err| {
+                ctrl.startAttackWithStore(self.session_store) catch |err| {
                     return .{ .err = .{ .message = switch (err) {
                         error.AttackIdExhausted => "Attack ID space exhausted",
                         error.InvalidState => "Cannot start attack in current state",
@@ -2743,6 +2763,12 @@ pub const App = struct {
                 self.cancelSearch();
                 return;
             }
+            if (self.help_overlay) |help_ov| {
+                self.focus_ring.set(help_ov.previous_pane);
+                self.help_overlay = null;
+                self.status_message = null;
+                return;
+            }
             self.mode = .normal;
             self.dock.clear();
             self.key_accum.clear();
@@ -3098,6 +3124,12 @@ pub const App = struct {
     }
 
     pub fn moveDown(self: *App, count: usize) void {
+        if (self.help_overlay) |*help_ov| {
+            const vp_h = if (self.terminal.rows > 4) self.terminal.rows - 4 else 1;
+            const max_scroll = @import("views/help.zig").computeMaxScroll(help_ov.topic, vp_h);
+            help_ov.scroll_offset = @min(help_ov.scroll_offset + count, max_scroll);
+            return;
+        }
         if (self.active_tab == .repeater) {
             if (self.repeater_manager) |mgr| {
                 if (mgr.getSelectedTab()) |tab| {
@@ -3152,6 +3184,14 @@ pub const App = struct {
     }
 
     pub fn moveUp(self: *App, count: usize) void {
+        if (self.help_overlay) |*help_ov| {
+            if (help_ov.scroll_offset >= count) {
+                help_ov.scroll_offset -= count;
+            } else {
+                help_ov.scroll_offset = 0;
+            }
+            return;
+        }
         if (self.active_tab == .repeater) {
             if (self.repeater_manager) |mgr| {
                 if (mgr.getSelectedTab()) |tab| {
@@ -3208,6 +3248,10 @@ pub const App = struct {
     }
 
     pub fn jumpToTop(self: *App) void {
+        if (self.help_overlay) |*help_ov| {
+            help_ov.scroll_offset = 0;
+            return;
+        }
         if (self.active_tab == .fuzzer) {
             if (self.fuzzer_controller) |ctrl| {
                 switch (ctrl.model.active_pane) {
@@ -3234,6 +3278,11 @@ pub const App = struct {
     }
 
     pub fn jumpToBottom(self: *App) void {
+        if (self.help_overlay) |*help_ov| {
+            const vp_h = if (self.terminal.rows > 4) self.terminal.rows - 4 else 1;
+            help_ov.scroll_offset = @import("views/help.zig").computeMaxScroll(help_ov.topic, vp_h);
+            return;
+        }
         if (self.active_tab == .fuzzer) {
             if (self.fuzzer_controller) |ctrl| {
                 switch (ctrl.model.active_pane) {
@@ -3397,6 +3446,11 @@ pub const App = struct {
         else
             null;
 
+        const help_display: ?@import("view.zig").HelpOverlayDisplay = if (self.help_overlay) |hov| .{
+            .topic = hov.topic,
+            .scroll_offset = hov.scroll_offset,
+        } else null;
+
         try renderFullFrame(
             writer,
             self.terminal.cols,
@@ -3429,6 +3483,7 @@ pub const App = struct {
             resp_override,
             &self.scope,
             self.getActionContext(),
+            help_display,
         );
 
         _ = self.clipboard_output_queue.flush(posix.STDOUT_FILENO);

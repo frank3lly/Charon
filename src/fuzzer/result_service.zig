@@ -336,7 +336,10 @@ pub const ResultService = struct {
                                 .http => |h| {
                                     runtime.baseline_success = true;
                                     runtime.baseline_http = h;
-                                    self.spool.setBaseline(h) catch {};
+                                    self.spool.setBaseline(h) catch |err| {
+                                        self.publishError(runtime.plan.attack_id, err);
+                                        runtime.baseline_success = false;
+                                    };
                                 },
                                 .failed => {
                                     runtime.baseline_success = false;
@@ -360,10 +363,13 @@ pub const ResultService = struct {
                                 _ = runtime.counters.failed.fetchAdd(1, .release);
                             }
 
+                            var stored = true;
                             self.spool.recordEnvelope(env) catch |err| {
                                 self.publishError(env.attack_id, err);
                                 runtime.failAttack();
+                                stored = false;
                             };
+                            if (!stored) continue;
                             _ = runtime.counters.committed.fetchAdd(1, .release);
                         },
                     }
@@ -433,7 +439,11 @@ pub const ResultService = struct {
                         switch (msg) {
                             .fuzz => |env| {
                                 _ = runtime.counters.finished.fetchAdd(1, .release);
-                                self.spool.recordEnvelope(env) catch {};
+                                self.spool.recordEnvelope(env) catch |err| {
+                                    self.publishError(env.attack_id, err);
+                                    runtime.failAttack();
+                                    continue;
+                                };
                                 _ = runtime.counters.committed.fetchAdd(1, .release);
                             },
                             else => {},
@@ -542,4 +552,3 @@ test "ResultService standalone page request handling" {
         else => unreachable,
     }
 }
-

@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Charon Test Page</title>
+  <style>
+    :root {
+      --bg: #1a1b26;
+      --fg: #c0caf5;
+      --accent: #7aa2f7;
+      --border: #3b4261;
+      --success: #9ece6a;
+      --error: #f7768e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.5;
+      padding: 2rem;
+    }
+    h1 {
+      color: var(--accent);
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 0.5rem;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 1rem;
+      margin-top: 1.5rem;
+    }
+    .card {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 1rem;
+      background: #16161e;
+    }
+    .card h2 {
+      margin: 0 0 0.75rem;
+      font-size: 1rem;
+      color: var(--accent);
+    }
+    button, input {
+      background: #1a1b26;
+      border: 1px solid var(--border);
+      color: var(--fg);
+      padding: 0.4rem 0.75rem;
+      border-radius: 4px;
+      font: inherit;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    input { width: 100%; margin-bottom: 0.5rem; }
+    .row { display: flex; gap: 0.5rem; margin-bottom: 0.5rem; }
+    pre {
+      background: #0d0e12;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 0.5rem;
+      min-height: 60px;
+      max-height: 200px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+      font-size: 0.8rem;
+      margin: 0.5rem 0 0;
+    }
+  </style>
+</head>
+<body>
+  <h1>Charon Test Harness</h1>
+  <p>
+    This page fires requests through the browser's configured proxy. Charon must be
+    listening on <code>127.0.0.1:8080</code>; it cannot be selected as a proxy by
+    JavaScript. Serve this file over HTTP (not <code>file://</code>) and set the
+    upstream target below.
+  </p>
+  <div class="card">
+    <h2>Connection</h2>
+    <label for="target-origin">Target origin (the proxy will forward requests here)</label>
+    <input id="target-origin" type="url" value="http://127.0.0.1:3000"
+           placeholder="http://127.0.0.1:3000" />
+    <small id="connection-status"></small>
+  </div>
+
+  <div class="grid">
+
+    <div class="card">
+      <h2>GET (query params)</h2>
+      <div class="row">
+        <button onclick="get('/api/users?page=2&limit=25')">GET /api/users?page=2&amp;limit=25</button>
+      </div>
+      <button onclick="get('/api/items/42')">GET /api/items/42</button>
+      <pre id="out-get"></pre>
+    </div>
+
+    <div class="card">
+      <h2>POST (JSON)</h2>
+      <div class="row">
+        <input id="post-json" placeholder='{"name":"Alice","role":"admin"}' value='{"name":"Alice","role":"admin"}' />
+      </div>
+      <button onclick="postJson()">POST /api/users (JSON)</button>
+      <pre id="out-post-json"></pre>
+    </div>
+
+    <div class="card">
+      <h2>POST (form-urlencoded)</h2>
+      <div class="row">
+        <input id="post-form" placeholder="username=bob&password=hunter2" value="username=bob&password=hunter2" />
+      </div>
+      <button onclick="postForm()">POST /api/login (form)</button>
+      <pre id="out-post-form"></pre>
+    </div>
+
+    <div class="card">
+      <h2>PUT / PATCH / DELETE</h2>
+      <div class="row">
+        <button onclick="putReq()">PUT /api/users/42</button>
+        <button onclick="patchReq()">PATCH /api/users/42</button>
+        <button onclick="delReq()">DELETE /api/users/42</button>
+      </div>
+      <div class="row">
+        <button onclick="headReq()">HEAD /api/stats</button>
+        <button onclick="optionsReq()">OPTIONS /api/stats</button>
+      </div>
+      <pre id="out-methods"></pre>
+    </div>
+
+    <div class="card">
+      <h2>Redirect / 404</h2>
+      <div class="row">
+        <button onclick="redirectReq()">GET /redirect (302)</button>
+        <button onclick="notFound()">GET /api/nope (404)</button>
+      </div>
+      <button onclick="authReq()">GET /api/secret (401)</button>
+      <pre id="out-errors"></pre>
+    </div>
+
+    <div class="card">
+      <h2>Native form submission</h2>
+      <form id="native-form" method="POST">
+        <input name="field1" placeholder="field1" value="aaa" />
+        <input name="field2" placeholder="field2" value="bbb" />
+        <button type="submit">Submit (full page form POST)</button>
+      </form>
+    </div>
+
+  </div>
+
+  <script>
+    /*
+     * Keep the target origin separate from the page origin. Relative URLs
+     * otherwise go to the static server hosting this file (or fail entirely
+     * when opened with file://), so they never exercise the intended upstream.
+     * A ?target=https://host query parameter is useful for repeatable tests;
+     * the value is persisted for the next visit.
+     */
+    const targetInput = document.getElementById('target-origin');
+    const statusEl = document.getElementById('connection-status');
+    const queryTarget = new URLSearchParams(location.search).get('target');
+    let savedTarget = null;
+    try { savedTarget = localStorage.getItem('charon-test-target'); } catch (_) {}
+    if (queryTarget) targetInput.value = queryTarget;
+    else if (savedTarget) targetInput.value = savedTarget;
+
+    function targetOrigin() {
+      let value = targetInput.value.trim().replace(/\/+$/, '');
+      if (!/^https?:\/\//i.test(value)) throw new Error('Target origin must start with http:// or https://');
+      const parsed = new URL(value);
+      if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
+        throw new Error('Target origin must contain only scheme, host, and optional port');
+      }
+      try { localStorage.setItem('charon-test-target', parsed.origin); } catch (_) {}
+      return parsed.origin;
+    }
+
+    function endpoint(path) {
+      return new URL(path, targetOrigin()).href;
+    }
+
+    async function request(path, options) {
+      return fetch(endpoint(path), { cache: 'no-store', ...options });
+    }
+
+    function updateConnectionStatus() {
+      try {
+        statusEl.textContent = 'Requests will be sent to ' + targetOrigin() + ' via your browser proxy.';
+        statusEl.style.color = 'var(--success)';
+        document.getElementById('native-form').action = endpoint('/submit');
+      } catch (e) {
+        statusEl.textContent = e.message;
+        statusEl.style.color = 'var(--error)';
+      }
+    }
+    targetInput.addEventListener('change', updateConnectionStatus);
+    updateConnectionStatus();
+    if (location.protocol === 'file:') {
+      statusEl.textContent = 'Serve this file over HTTP before testing (for example: python3 -m http.server 9000 --directory test).';
+      statusEl.style.color = 'var(--error)';
+    }
+
+    function show(id, data) {
+      const el = document.getElementById(id);
+      el.textContent = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+    }
+
+    async function get(url) {
+      try {
+        const r = await request(url, { headers: { 'Accept': 'application/json' } });
+        const body = await r.text();
+        show('out-get', `${r.status} ${r.statusText}\n${body.slice(0, 1000)}`);
+      } catch (e) { show('out-get', 'ERROR: ' + e); }
+    }
+
+    async function postJson() {
+      const body = document.getElementById('post-json').value;
+      try {
+        const r = await request('/api/users', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body
+        });
+        show('out-post-json', `${r.status}\n${await r.text()}`);
+      } catch (e) { show('out-post-json', 'ERROR: ' + e); }
+    }
+
+    async function postForm() {
+      const body = document.getElementById('post-form').value;
+      try {
+        const r = await request('/api/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body
+        });
+        show('out-post-form', `${r.status}\n${await r.text()}`);
+      } catch (e) { show('out-post-form', 'ERROR: ' + e); }
+    }
+
+    async function putReq() {
+      try { const r = await request('/api/users/42', { method: 'PUT', body: JSON.stringify({name:'Updated'}) });
+      show('out-methods', `PUT: ${r.status}\n${await r.text()}`); } catch (e) { show('out-methods', 'ERROR: ' + e); }
+    }
+    async function patchReq() {
+      try { const r = await request('/api/users/42', { method: 'PATCH', body: JSON.stringify({age:30}) });
+      show('out-methods', `PATCH: ${r.status}\n${await r.text()}`); } catch (e) { show('out-methods', 'ERROR: ' + e); }
+    }
+    async function delReq() {
+      try { const r = await request('/api/users/42', { method: 'DELETE' });
+      show('out-methods', `DELETE: ${r.status}\n${await r.text()}`); } catch (e) { show('out-methods', 'ERROR: ' + e); }
+    }
+    async function headReq() {
+      try { const r = await request('/api/stats', { method: 'HEAD' });
+      show('out-methods', `HEAD: ${r.status} ${r.statusText}`); } catch (e) { show('out-methods', 'ERROR: ' + e); }
+    }
+    async function optionsReq() {
+      try { const r = await request('/api/stats', { method: 'OPTIONS' });
+      show('out-methods', `OPTIONS: ${r.status}\n${await r.text()}`); } catch (e) { show('out-methods', 'ERROR: ' + e); }
+    }
+
+    async function redirectReq() {
+      try { const r = await request('/redirect');
+      show('out-errors', `GET /redirect: ${r.status} ${r.statusText} -> ${r.url}`); } catch (e) { show('out-errors', 'ERROR: ' + e); }
+    }
+    async function notFound() {
+      try { const r = await request('/api/nope');
+      show('out-errors', `GET /api/nope: ${r.status}\n${await r.text()}`); } catch (e) { show('out-errors', 'ERROR: ' + e); }
+    }
+    async function authReq() {
+      try { const r = await request('/api/secret');
+      show('out-errors', `GET /api/secret: ${r.status}\n${await r.text()}`); } catch (e) { show('out-errors', 'ERROR: ' + e); }
+    }
+
+    // Fire a couple of requests automatically on load so history fills up immediately.
+    if (location.protocol !== 'file:') {
+      get('/api/users?page=1&limit=10');
+      postJson();
+    }
+  </script>
+</body>
+</html>

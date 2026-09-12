@@ -162,7 +162,8 @@ pub fn highlightMarkup(
                 const val_start = i;
                 while (i < bytes.len and
                     bytes[i] != ' ' and bytes[i] != '\t' and bytes[i] != '\r' and bytes[i] != '\n' and
-                    bytes[i] != '>' and bytes[i] != '/') : (i += 1) {}
+                    bytes[i] != '>' and bytes[i] != '/') : (i += 1)
+                {}
                 try addSpan(spans, allocator, base_offset + val_start, base_offset + i, .string);
                 state.state = .inside_tag;
             },
@@ -193,7 +194,8 @@ pub fn highlightMarkup(
                     const val_start = i;
                     while (i < bytes.len and
                         bytes[i] != ' ' and bytes[i] != '\t' and bytes[i] != '\r' and bytes[i] != '\n' and
-                        bytes[i] != '>' and bytes[i] != '/') : (i += 1) {}
+                        bytes[i] != '>' and bytes[i] != '/') : (i += 1)
+                    {}
                     try addSpan(spans, allocator, base_offset + val_start, base_offset + i, .string);
                     state.state = .inside_tag;
                 }

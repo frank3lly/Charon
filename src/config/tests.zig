@@ -260,7 +260,7 @@ test "Config: CLI flags precedence and error handling" {
     try std.testing.expectError(error.DuplicateFlag, load.parseCliArgs(&args_dup));
 
     // Unknown flag
-    const args_unknown = [_][]const u8{ "--bogus" };
+    const args_unknown = [_][]const u8{"--bogus"};
     try std.testing.expectError(error.UnknownFlag, load.parseCliArgs(&args_unknown));
 }
 
@@ -423,7 +423,7 @@ test "Config: Custom themes parsing and validation" {
     var invalid_hex_ct = [1]config_mod.model.CustomThemeConfig{.{
         .name = @constCast("ocean"),
         .extends = @constCast("dark"),
-        .colors = [_]?[7]u8{ "#0011ZZ".* } ++ [_]?[7]u8{null} ** 21,
+        .colors = [_]?[7]u8{"#0011ZZ".*} ++ [_]?[7]u8{null} ** 21,
     }};
     default_cfg.ui.custom_themes = &invalid_hex_ct;
     try std.testing.expect(validate.validateConfig(&default_cfg, false) != null);

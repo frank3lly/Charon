@@ -358,4 +358,3 @@ test "Column collapse priority" {
     try std.testing.expect(!vis_tiny.length);
     try std.testing.expect(vis_tiny.payload_width >= 12);
 }
-

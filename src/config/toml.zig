@@ -232,7 +232,7 @@ const Parser = struct {
                         self.current_table = .ui_colors;
                         self.seen_ui_colors_mask = 0;
                     } else if (std.mem.startsWith(u8, header_name, "ui.themes.")) {
-                        const sub = header_name["ui.themes.".len ..];
+                        const sub = header_name["ui.themes.".len..];
                         if (std.mem.endsWith(u8, sub, ".colors")) {
                             const th_name = sub[0 .. sub.len - ".colors".len];
                             if (th_name.len == 0 or std.mem.indexOfScalar(u8, th_name, '.') != null) {

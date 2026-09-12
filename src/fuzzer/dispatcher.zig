@@ -73,4 +73,3 @@ pub fn producerThreadMain(runtime: *AttackRuntime) void {
 pub fn resultWriterThreadMain(runtime: *AttackRuntime) void {
     runtime.result_service.run(runtime);
 }
-

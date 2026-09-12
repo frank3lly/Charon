@@ -136,11 +136,11 @@ test "Golden serialization: Proxy headers stripped and binary body preserved byt
 
     try input.appendSlice(
         "POST /upload HTTP/1.1\r\n" ++
-        "Host: files.example.com\r\n" ++
-        "Proxy-Connection: Keep-Alive\r\n" ++
-        "Proxy-Authorization: Basic c2VjcmV0\r\n" ++
-        "X-Custom: header\r\n" ++
-        "\r\n",
+            "Host: files.example.com\r\n" ++
+            "Proxy-Connection: Keep-Alive\r\n" ++
+            "Proxy-Authorization: Basic c2VjcmV0\r\n" ++
+            "X-Custom: header\r\n" ++
+            "\r\n",
     );
     try input.appendSlice(binary_body);
 
@@ -154,10 +154,10 @@ test "Golden serialization: Proxy headers stripped and binary body preserved byt
 
     try expected.writer().print(
         "POST /upload HTTP/1.1\r\n" ++
-        "Host: files.example.com\r\n" ++
-        "X-Custom: header\r\n" ++
-        "Content-Length: {d}\r\n" ++
-        "\r\n",
+            "Host: files.example.com\r\n" ++
+            "X-Custom: header\r\n" ++
+            "Content-Length: {d}\r\n" ++
+            "\r\n",
         .{binary_body.len},
     );
     try expected.appendSlice(binary_body);

@@ -320,4 +320,3 @@ test "spec 304: /payloads command arity and subcommands" {
     try std.testing.expectEqualStrings("1", res_cs.ok.args[2]);
     try std.testing.expectEqualStrings("3", res_cs.ok.args[3]);
 }
-

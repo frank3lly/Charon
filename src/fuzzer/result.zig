@@ -553,4 +553,3 @@ test "Record decode corruption detection" {
     std.mem.writeInt(u64, corrupt_buf[248..256], crc2, .little);
     try std.testing.expectError(error.ResultSpoolCorrupt, Record.decode(&corrupt_buf));
 }
-

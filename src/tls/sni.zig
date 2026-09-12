@@ -168,14 +168,14 @@ test "Extract SNI from valid ClientHello" {
         0x16, 0x03, 0x01, 0x00, 0x3f, // Record header (len 63)
         0x01, 0x00, 0x00, 0x3b, // Handshake header (ClientHello, len 59)
         0x03, 0x03, // Version TLS 1.2
-        0,    0,    0,    0,    0,    0,    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // Random 32 bytes
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // Random 32 bytes
         0x00, // Session ID len 0
         0x00, 0x02, 0x13, 0x01, // Cipher Suites (length 2, 1 suite)
         0x01, 0x00, // Compression (length 1, 1 method)
         0x00, 0x10, // Extensions length (16 bytes)
         0x00, 0x00, 0x00, 0x0c, // Extension: SNI (type 0, length 12)
         0x00, 0x0a, 0x00, 0x00, 0x07, // SNI List len 10, Type 0, Name len 7
-        'e',  'x',  'a',  'm',  'p',  'l',  'e', // "example"
+        'e', 'x', 'a', 'm', 'p', 'l', 'e', // "example"
     };
 
     const host = try extractSni(client_hello);

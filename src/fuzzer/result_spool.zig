@@ -120,7 +120,7 @@ pub const ResultSpool = struct {
         capture_envelopes: bool,
     ) ResultError!*ResultSpool {
         const base_dir = dir_path orelse (std.posix.getenv("TMPDIR") orelse "/tmp");
-        const pid = std.os.linux.getpid();
+        const pid = std.posix.system.getpid();
 
         const path = std.fmt.allocPrint(
             allocator,
@@ -422,4 +422,3 @@ test "ResultSpool lifecycle: create, write, read, duplicates, and cleanup" {
     const access_res = std.fs.accessAbsolute(spool_path, .{});
     try std.testing.expectError(error.FileNotFound, access_res);
 }
-

@@ -100,4 +100,3 @@ test {
     _ = @import("attack_test.zig");
     _ = @import("result_test.zig");
 }
-

@@ -289,5 +289,3 @@ test "Reject method longer than 16 chars" {
     const raw = "VERYLONGCUSTOMMETHODNAME / HTTP/1.1\r\nHost: example.com\r\n\r\n";
     try std.testing.expectError(error.InvalidRequestLine, parser.parse(raw));
 }
-
-

@@ -393,4 +393,3 @@ fn renderFuzzerTelemetry(writer: anytype, width: u16, info: TelemetryInfo, print
         try writer.writeAll(Theme.RESET);
     }
 }
-

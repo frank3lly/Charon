@@ -19,53 +19,53 @@ pub fn main() !void {
     }
 
     const cli_flags = Charon.config.load.parseCliArgs(args_list.items) catch |err| {
-        std.debug.print("Error parsing command-line arguments: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
+        const stderr = std.io.getStdErr().writer();
+        stderr.print("charon: error: {s}\nTry 'charon --help'.\n", .{@errorName(err)}) catch {};
+        std.process.exit(2);
     };
 
     if (cli_flags.show_help) {
-        std.debug.print(
-            \\Usage: charon [options]
-            \\
-            \\Options:
-            \\  --config PATH         Path to configuration file
-            \\  --host HOST           Proxy listen host [default: 127.0.0.1]
-            \\  --port N              Proxy listen port [default: 8080]
-            \\  --max-connections N   Maximum concurrent proxy connections [default: 1024]
-            \\  --ca-cert PATH        Path to CA certificate
-            \\  --ca-key PATH         Path to CA private key
-            \\  --insecure-upstream   Disable upstream TLS certificate verification
-            \\  --intercept           Start with intercept mode enabled
-            \\  --no-intercept        Start with intercept mode disabled
-            \\  --help, -h            Show this help text
-            \\  --version, -v         Show version information
-            \\
-        , .{});
+        const stdout = std.io.getStdOut().writer();
+        stdout.writeAll(Charon.config.load.USAGE_STRING) catch {};
         return;
     }
 
     if (cli_flags.show_version) {
-        std.debug.print("Charon v0.1.0\n", .{});
+        const stdout = std.io.getStdOut().writer();
+        stdout.writeAll("charon 0.1.0\n") catch {};
         return;
     }
 
     var loaded = Charon.config.load.loadConfiguration(allocator, cli_flags) catch |err| {
-        std.debug.print("Configuration error: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
+        const stderr = std.io.getStdErr().writer();
+        stderr.print("charon: configuration error: {s}\nTry 'charon --help'.\n", .{@errorName(err)}) catch {};
+        std.process.exit(2);
     };
-    defer loaded.deinit();
 
+    try Charon.shutdown.installSignalHandlers();
     Charon.config.reload.installSignalHandler();
+
+    var coord = Charon.shutdown.Coordinator{
+        .allocator = allocator,
+        .loaded_config = &loaded,
+    };
+    var clean_shutdown = false;
+    defer {
+        if (!clean_shutdown) {
+            _ = coord.teardown(.fatal_error);
+        }
+    }
 
     // 2. Initialize Root CA and Certificate Forge
     var root_ca = try Charon.crypto.RootCa.init(allocator);
-    defer root_ca.deinit(allocator);
+    coord.root_ca = &root_ca;
+    coord.ca_initialized = true;
 
     var cert_forge = Charon.crypto.CertificateForge.init(allocator, &root_ca);
-    defer cert_forge.deinit();
+    coord.cert_forge = &cert_forge;
 
     try Charon.tls.TlsEngine.initGlobal();
-    defer Charon.tls.TlsEngine.deinitGlobal();
+    coord.tls_global_initialized = true;
 
     Charon.proxy.ConnectHandler.init(&cert_forge);
 
@@ -75,19 +75,22 @@ pub fn main() !void {
         .max_request_bytes = loaded.config.history.max_request_bytes,
         .max_response_bytes = loaded.config.history.max_response_bytes,
     });
-    defer session_store.deinit();
+    coord.session_store = &session_store;
+    coord.session_store_initialized = true;
 
     var intercept_controller = try Charon.intercept.InterceptController.init(allocator, .{
         .enabled = loaded.config.intercept.enabled,
         .queue_capacity = loaded.config.intercept.queue_depth,
         .timeout_ns = if (loaded.config.intercept.held_timeout_ms == 0) null else loaded.config.intercept.held_timeout_ms * std.time.ns_per_ms,
     });
-    defer intercept_controller.deinit();
+    coord.intercept_controller = &intercept_controller;
+    coord.intercept_controller_initialized = true;
 
     // 4. Initialize Event Bus Ring Buffer
     const RB = Charon.event.RingBuffer(1024);
     const event_ring = try RB.init(allocator);
-    defer event_ring.deinit();
+    coord.event_ring = event_ring;
+    coord.event_ring_initialized = true;
 
     // 5. Initialize TCP Listener
     var listener = try Charon.net.TcpListener.init(allocator, .{
@@ -95,65 +98,74 @@ pub fn main() !void {
         .port = loaded.config.proxy.port,
         .max_connections = loaded.config.proxy.max_connections,
     });
-    defer listener.deinit();
+    coord.listener = &listener;
+    coord.listener_bound = true;
     try listener.start();
 
     // 6. Initialize TUI
-    var app: ?Charon.tui.App = null;
     var tui_app = try Charon.tui.App.init(allocator, loaded.config.proxy.port);
-    tui_app.terminal.enableRawMode() catch {};
+    try tui_app.terminal.enableRawMode();
+    coord.raw_mode_active = true;
     tui_app.intercept_controller = &intercept_controller;
     tui_app.listener = &listener;
     tui_app.session_store = &session_store;
     tui_app.event_ring = event_ring;
     tui_app.config.deinit();
     tui_app.config = try loaded.config.clone(allocator);
-    app = tui_app;
-
-    defer {
-        if (app) |*a| a.deinit();
-    }
+    coord.app = &tui_app;
+    coord.app_initialized = true;
 
     // 7. Main Coordination Loop
     var event_drain_buf: [32]Charon.event.Event = undefined;
 
     while (true) {
-        // A. Step network listener (10ms timeout)
+        // A. Check for shutdown signal or user quit request
+        if (Charon.shutdown.isShutdownRequested() or tui_app.should_quit) {
+            const reason = Charon.shutdown.getReason() orelse .user_quit;
+            const exit_code = coord.teardown(reason);
+            clean_shutdown = true;
+            std.process.exit(exit_code);
+        }
+
+        // B. Step network listener (10ms timeout)
         _ = try listener.tick(10);
 
         // Process any received client requests and forward
         for (listener.connections) |*conn| {
-            Charon.proxy.processConnection(&listener, conn, event_ring, &session_store, &intercept_controller, if (app) |*a| &a.scope else null);
+            Charon.proxy.processConnection(&listener, conn, event_ring, &session_store, &intercept_controller, &tui_app.scope);
         }
 
         // Sweep expired held requests
         const now_ns = std.time.nanoTimestamp();
         _ = intercept_controller.sweepExpired(now_ns, &listener, &session_store, event_ring);
 
-        // B. Drain new events from ring buffer into TUI app
+        // C. Drain new events from ring buffer into TUI app
         const read_count = event_ring.read(&event_drain_buf);
-        if (read_count > 0 and app != null) {
+        if (read_count > 0) {
             for (event_drain_buf[0..read_count]) |ev| {
-                try app.?.upsertEvent(ev);
+                try tui_app.upsertEvent(ev);
             }
         }
 
-        // C. Process TUI user input & redraw frame
-        if (app) |*a| {
-            const key = a.terminal.readKey();
-            if (key.key != .none) {
-                a.handleKey(key);
-            }
-            if (a.should_quit) break;
-            try a.draw();
+        // D. Process TUI user input & redraw frame
+        const key = tui_app.terminal.readKey();
+        if (key.key != .none) {
+            tui_app.handleKey(key);
         }
+        if (tui_app.should_quit or Charon.shutdown.isShutdownRequested()) {
+            const reason = Charon.shutdown.getReason() orelse .user_quit;
+            const exit_code = coord.teardown(reason);
+            clean_shutdown = true;
+            std.process.exit(exit_code);
+        }
+        try tui_app.draw();
 
-        // D. Transactional SIGHUP reload
+        // E. Transactional SIGHUP reload
         if (Charon.config.getAndClearReloadFlag()) {
             const ctx = Charon.config.reload.ReloadContext{
                 .current_session_count = session_store.len,
                 .current_held_intercept_count = intercept_controller.queue.len,
-                .current_repeater_tabs_count = if (app) |*a| if (a.repeater_manager) |r| r.tabs.items.len else 0 else 0,
+                .current_repeater_tabs_count = if (tui_app.repeater_manager) |r| r.tabs.items.len else 0,
                 .max_history_in_any_tab = 0,
                 .current_connections = listener.activeConnectionCount(),
                 .current_ca_cert_path = loaded.config.tls.ca_cert_path,
@@ -166,6 +178,20 @@ pub fn main() !void {
             switch (rel_res) {
                 .ok => |*cand| {
                     var c = cand.*;
+
+                    // Prepare every fallible app-owned candidate before mutating live state.
+                    var app_config = c.config.clone(allocator) catch {
+                        c.deinit();
+                        tui_app.status_message = "Reload failed: out of memory";
+                        continue;
+                    };
+                    var app_scope = Charon.scope.Scope.initFromConfig(allocator, c.config.scope) catch {
+                        app_config.deinit();
+                        c.deinit();
+                        tui_app.status_message = "Reload failed: invalid scope";
+                        continue;
+                    };
+
                     if (c.needs_listener_rebind) {
                         var new_listener = Charon.net.TcpListener.init(allocator, .{
                             .bind_address = c.config.proxy.host,
@@ -173,41 +199,41 @@ pub fn main() !void {
                             .max_connections = c.config.proxy.max_connections,
                         }) catch |err| {
                             std.log.err("Failed to bind replacement listener: {s}", .{@errorName(err)});
+                            app_scope.deinit();
+                            app_config.deinit();
                             c.deinit();
-                            if (app) |*a| a.status_message = "Reload failed: listener rebind error";
+                            tui_app.status_message = "Reload failed: listener rebind error";
                             continue;
                         };
                         new_listener.start() catch |err| {
                             std.log.err("Failed to start replacement listener: {s}", .{@errorName(err)});
                             new_listener.deinit();
+                            app_scope.deinit();
+                            app_config.deinit();
                             c.deinit();
-                            if (app) |*a| a.status_message = "Reload failed: listener start error";
+                            tui_app.status_message = "Reload failed: listener start error";
                             continue;
                         };
 
-                        // Atomic listener swap
                         listener.stop();
                         listener.deinit();
                         listener = new_listener;
-                        if (app) |*a| {
-                            a.listener = &listener;
-                            a.port = c.config.proxy.port;
-                        }
+                        coord.listener = &listener;
+                        tui_app.listener = &listener;
+                        tui_app.port = c.config.proxy.port;
                     }
 
                     loaded.config.deinit();
                     loaded.config = c.config;
-                    if (app) |*a| {
-                        a.config.deinit();
-                        a.config = loaded.config.clone(allocator) catch loaded.config;
-                        a.scope.deinit();
-                        a.scope = Charon.scope.Scope.initFromConfig(allocator, loaded.config.scope) catch Charon.scope.Scope.init(allocator);
-                        a.status_message = "Configuration reloaded";
-                    }
+                    tui_app.config.deinit();
+                    tui_app.config = app_config;
+                    tui_app.scope.deinit();
+                    tui_app.scope = app_scope;
+                    tui_app.status_message = "Configuration reloaded";
                 },
                 .err => |msg| {
                     std.log.err("Reload rejected: {s}", .{msg});
-                    if (app) |*a| a.status_message = msg;
+                    tui_app.status_message = msg;
                 },
             }
         }

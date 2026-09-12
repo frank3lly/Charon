@@ -74,9 +74,10 @@ test "extractSni error on non-ClientHello handshake" {
     // Record header (0x16) but Handshake Type is 0x02 (ServerHello)
     const server_hello = &[_]u8{
         0x16, 0x03, 0x03, 0x00, 0x10,
-        0x02, 0x00, 0x00, 0x0c,
-        0x03, 0x03,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x02, 0x00, 0x00, 0x0c, 0x03,
+        0x03, 0,    0,    0,    0,
+        0,    0,    0,    0,    0,
+        0,
     };
     try std.testing.expectError(error.NotClientHello, sni.extractSni(server_hello));
 }
@@ -123,8 +124,15 @@ test "extractSni error on truncated or corrupted buffers" {
     const corrupt_suites = &[_]u8{
         0x16, 0x03, 0x03, 0x00, 0x29, // Record len 41 (buffer len 46)
         0x01, 0x00, 0x00, 0x25, // Handshake len 37
-        0x03, 0x03,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x03, 0x03, 0,    0,
+        0,    0,    0,    0,
+        0,    0,    0,    0,
+        0,    0,    0,    0,
+        0,    0,    0,    0,
+        0,    0,    0,    0,
+        0,    0,    0,    0,
+        0,    0,    0,    0,
+        0,    0,
         0x00, // Session ID
         0xFF, 0xFF, // Bogus 65535 bytes cipher suite length
     };

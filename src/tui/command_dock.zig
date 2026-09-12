@@ -46,7 +46,7 @@ pub const CommandDock = struct {
         if (self.input_len + len > max_command_bytes) return;
 
         if (self.cursor_byte_offset < self.input_len) {
-            std.mem.copyBackwards(u8, self.input_buf[self.cursor_byte_offset + len .. self.input_len + len], self.input_buf[self.cursor_byte_offset .. self.input_len]);
+            std.mem.copyBackwards(u8, self.input_buf[self.cursor_byte_offset + len .. self.input_len + len], self.input_buf[self.cursor_byte_offset..self.input_len]);
         }
         @memcpy(self.input_buf[self.cursor_byte_offset .. self.cursor_byte_offset + len], buf[0..len]);
         self.input_len += len;
@@ -62,7 +62,7 @@ pub const CommandDock = struct {
         }
         const char_len = self.cursor_byte_offset - prev_start;
         if (self.cursor_byte_offset < self.input_len) {
-            std.mem.copyForwards(u8, self.input_buf[prev_start .. self.input_len - char_len], self.input_buf[self.cursor_byte_offset .. self.input_len]);
+            std.mem.copyForwards(u8, self.input_buf[prev_start .. self.input_len - char_len], self.input_buf[self.cursor_byte_offset..self.input_len]);
         }
         self.input_len -= char_len;
         self.cursor_byte_offset = prev_start;

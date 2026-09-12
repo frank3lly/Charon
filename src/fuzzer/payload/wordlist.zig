@@ -106,7 +106,7 @@ pub const WordlistSource = struct {
             rand_val = @intCast(std.time.nanoTimestamp());
         };
 
-        const pid = std.os.linux.getpid();
+        const pid = std.posix.system.getpid();
         const base_dir = temp_dir orelse "/tmp";
         const index_path = std.fmt.allocPrint(
             allocator,
