@@ -140,6 +140,7 @@ pub const EditAction = union(enum) {
     move_first_non_whitespace,
     move_word_forward,
     move_word_backward,
+    move_word_end,
     move_top,
     move_bottom,
     page_up,
@@ -472,6 +473,53 @@ pub const Editor = struct {
                     self.clampViewport(viewport_height, viewport_width);
                 }
             },
+            .move_word_end => {
+                // Vim 'e': move forward to the last character of the next word.
+                // A word is a maximal run of one character class
+                // (alphanumeric+underscore vs. everything else).
+                const cur = self.cursor();
+                const doc_len = self.document.buffer.len();
+                if (cur < doc_len) {
+                    var p = cur;
+                    // Finish the current word if the cursor is inside one.
+                    var b = self.document.buffer.byteAt(p).?;
+                    if (!(b == ' ' or b == '\t' or b == '\r' or b == '\n')) {
+                        const cur_is_wc = std.ascii.isAlphanumeric(b) or b == '_';
+                        while (p < doc_len) {
+                            b = self.document.buffer.byteAt(p).?;
+                            if (b == ' ' or b == '\t' or b == '\r' or b == '\n') break;
+                            const b_is_wc = std.ascii.isAlphanumeric(b) or b == '_';
+                            if (b_is_wc != cur_is_wc) break;
+                            p += 1;
+                        }
+                    }
+                    // Skip whitespace to the next word start.
+                    while (p < doc_len) {
+                        b = self.document.buffer.byteAt(p).?;
+                        if (b == ' ' or b == '\t' or b == '\r' or b == '\n') {
+                            p += 1;
+                        } else break;
+                    }
+                    // Scan to the last character of the word at p.
+                    if (p < doc_len) {
+                        const w_b = self.document.buffer.byteAt(p).?;
+                        const w_is_wc = std.ascii.isAlphanumeric(w_b) or w_b == '_';
+                        var end = p;
+                        while (end + 1 < doc_len) {
+                            const nb = self.document.buffer.byteAt(end + 1).?;
+                            if (nb == ' ' or nb == '\t' or nb == '\r' or nb == '\n') break;
+                            const nb_is_wc = std.ascii.isAlphanumeric(nb) or nb == '_';
+                            if (nb_is_wc != w_is_wc) break;
+                            end += 1;
+                        }
+                        const atom_len = try self.document.getAtomLengthAfter(end);
+                        const target = @min(end + atom_len, doc_len);
+                        try self.document.buffer.setCursor(target);
+                        self.preferred_column = self.currentColumn();
+                        self.clampViewport(viewport_height, viewport_width);
+                    }
+                }
+            },
             .page_up => {
                 const step = @max(1, viewport_height -| 1);
                 const cur_line = self.currentLine();
@@ -584,7 +632,7 @@ pub const Editor = struct {
 
         // Update visual selection cursor on motion
         switch (action) {
-            .move_left, .move_right, .move_up, .move_down, .move_home, .move_end, .move_first_non_whitespace, .move_word_forward, .move_word_backward, .move_top, .move_bottom, .page_up, .page_down => {
+            .move_left, .move_right, .move_up, .move_down, .move_home, .move_end, .move_first_non_whitespace, .move_word_forward, .move_word_backward, .move_word_end, .move_top, .move_bottom, .page_up, .page_down => {
                 if (self.selection) |*sel| {
                     sel.cursor = @intCast(self.cursor());
                     self.visual_anchor = sel.anchor;

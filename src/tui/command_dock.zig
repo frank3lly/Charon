@@ -13,14 +13,14 @@ pub const CommandDock = struct {
     input_buf: [max_command_bytes]u8 = undefined,
     input_len: usize = 0,
     cursor_byte_offset: usize = 0,
-    selected_suggestion: usize = 0,
+    selected_suggestion: ?usize = null,
 
     pub fn init() CommandDock {
         return .{
             .input_buf = undefined,
             .input_len = 0,
             .cursor_byte_offset = 0,
-            .selected_suggestion = 0,
+            .selected_suggestion = null,
         };
     }
 
@@ -33,7 +33,7 @@ pub const CommandDock = struct {
         @memcpy(self.input_buf[0..len], text[0..len]);
         self.input_len = len;
         self.cursor_byte_offset = len;
-        self.selected_suggestion = 0;
+        self.selected_suggestion = null;
     }
 
     pub fn appendChar(self: *CommandDock, ch: u21) void {
@@ -51,7 +51,7 @@ pub const CommandDock = struct {
         @memcpy(self.input_buf[self.cursor_byte_offset .. self.cursor_byte_offset + len], buf[0..len]);
         self.input_len += len;
         self.cursor_byte_offset += len;
-        self.selected_suggestion = 0;
+        self.selected_suggestion = null;
     }
 
     pub fn backspace(self: *CommandDock) void {
@@ -66,7 +66,7 @@ pub const CommandDock = struct {
         }
         self.input_len -= char_len;
         self.cursor_byte_offset = prev_start;
-        self.selected_suggestion = 0;
+        self.selected_suggestion = null;
     }
 
     pub fn deleteForward(self: *CommandDock) void {
@@ -76,7 +76,7 @@ pub const CommandDock = struct {
             std.mem.copyForwards(u8, self.input_buf[self.cursor_byte_offset .. self.input_len - len], self.input_buf[self.cursor_byte_offset + len .. self.input_len]);
         }
         self.input_len -= len;
-        self.selected_suggestion = 0;
+        self.selected_suggestion = null;
     }
 
     pub fn cursorLeft(self: *CommandDock) void {
@@ -109,7 +109,7 @@ pub const CommandDock = struct {
     pub fn clear(self: *CommandDock) void {
         self.input_len = 0;
         self.cursor_byte_offset = 0;
-        self.selected_suggestion = 0;
+        self.selected_suggestion = null;
     }
 };
 
@@ -205,9 +205,19 @@ pub fn renderDockRow(
         try writer.writeAll(Theme.RESET ++ Theme.BG);
         printed_cols += pl_len;
     } else {
-        const visible_len = @min(input_text.len, if (width > 45) width - 45 else (if (width > printed_cols) width - printed_cols else 0));
+        // The input buffer carries its own sigil ('/' or ':') because the
+        // parser needs it; the prompt symbol already shows the mode, so skip
+        // the duplicated first byte instead of rendering ": :docs".
+        var visible_text = input_text;
+        if ((mode == .action and visible_text.len > 0 and visible_text[0] == '/') or
+            (mode == .command and visible_text.len > 0 and visible_text[0] == ':'))
+        {
+            visible_text = visible_text[1..];
+        }
+        const max_input = if (width > 45) width - 45 else (if (width > printed_cols) width - printed_cols else 0);
+        const visible_len = @min(visible_text.len, max_input);
         try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD);
-        try writer.writeAll(input_text[0..visible_len]);
+        try writer.writeAll(visible_text[0..visible_len]);
         try writer.writeAll(Theme.RESET ++ Theme.BG);
         printed_cols += visible_len;
     }
@@ -234,49 +244,54 @@ pub fn renderDockRow(
     }
 }
 
-/// Renders the upward expanding suggestions overlay box directly above the dock
+/// Renders the suggestion block as in-stream frame rows (Spec 504 §3.1).
+/// Each row is written top-to-bottom with a trailing newline so the dock can
+/// be drawn immediately after. No absolute cursor positioning: the block is
+/// part of the frame, which is what keeps the dock visible on every redraw.
 pub fn renderSuggestionsOverlay(
     writer: anytype,
     width: u16,
-    dock_row: u16, // terminal row of Row 5 (1-indexed)
     suggestions: []const ActionItem,
-    selected_index: usize,
+    selected_index: ?usize,
 ) !void {
     if (suggestions.len == 0) return;
 
-    const max_show: usize = @min(suggestions.len, 8);
     var i: usize = 0;
-    while (i < max_show) : (i += 1) {
+    while (i < suggestions.len) : (i += 1) {
         const item = suggestions[i];
-        const is_selected = (i == selected_index);
+        const is_selected = if (selected_index) |sel| (i == sel) else false;
         const row_bg = if (is_selected) Theme.SELECTION_BG else Theme.SURFACE_RAISED;
-
-        const target_row = (dock_row - 1) - @as(u16, @intCast(max_show - 1 - i));
-        try writer.print("\x1b[{d};1H", .{target_row});
 
         try writer.writeAll(row_bg);
 
-        // Columns: Command (accent-strong), Description (text), Scope (muted)
+        // Columns: command (accent-strong), description (text), scope (muted).
+        // Clip each column to a fixed display width so a long usage string can
+        // never wrap and corrupt the block (Spec 504 §3.2).
         const scope_str = if (item.scope == .workspace) "WORKSPACE" else "GLOBAL";
 
-        try writer.print(" {s}{s:<20}{s} {s}{s:<40}{s} {s}{s:>10}{s} ", .{
-            Theme.FG_ACCENT_STRONG ++ Theme.BOLD,
-            item.command,
-            Theme.RESET ++ row_bg,
-            Theme.FG_TEXT,
-            item.description,
-            Theme.RESET ++ row_bg,
-            Theme.FG_MUTED,
-            scope_str,
-            Theme.RESET ++ row_bg,
-        });
+        const cmd_w: usize = 20;
+        const desc_w: usize = if (width > 40) @as(usize, width) - 40 else 10;
+        const scope_w: usize = 10;
 
-        const printed = 1 + 20 + 1 + 40 + 1 + 10 + 1;
+        try writer.writeAll(Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ " ");
+        const cmd_written = try cells.writeClipped(writer, item.command, cmd_w);
+        try writer.writeAll(Theme.RESET ++ row_bg);
+        if (cmd_written < cmd_w) try cells.spaces(writer, cmd_w - cmd_written);
+        try writer.writeAll(" " ++ Theme.FG_TEXT);
+        const desc_written = try cells.writeClipped(writer, item.description, desc_w);
+        try writer.writeAll(Theme.RESET ++ row_bg);
+        if (desc_written < desc_w) try cells.spaces(writer, desc_w - desc_written);
+        try writer.writeAll(" " ++ Theme.FG_MUTED);
+        const scope_written = try cells.writeClipped(writer, scope_str, scope_w);
+        try writer.writeAll(Theme.RESET ++ row_bg);
+        if (scope_written < scope_w) try cells.spaces(writer, scope_w - scope_written);
+        try writer.writeAll(" ");
+
+        // Pad the remainder of the row so the block has clean edges.
+        const printed: usize = 1 + cmd_w + 1 + desc_w + 1 + scope_w + 1;
         if (width > printed) {
-            for (0..(width - printed)) |_| {
-                try writer.writeByte(' ');
-            }
+            try cells.spaces(writer, width - printed);
         }
-        try writer.writeAll(Theme.RESET);
+        try writer.writeAll(Theme.RESET ++ "\r\n");
     }
 }

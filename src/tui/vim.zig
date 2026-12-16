@@ -194,9 +194,17 @@ pub fn mapSingleChar(ch: u8) Action {
 }
 
 pub fn handleKey(mode: Mode, key: KeyEvent, accum: *KeyAccumulator, current_ms: i64) Action {
-    if (mode != .normal) return .none;
+    if (mode != .normal and mode != .intercept) return .none;
 
-    if (key.modifiers.ctrl and (key.key == .enter or key.ch == 10 or key.ch == 13)) {
+    // Send gestures (Spec 505 §5.2–5.3): Ctrl+Enter via enhanced keyboard
+    // protocols, Ctrl-S as the documented legacy fallback. Alt+Enter is
+    // handled at the App level before mode dispatch so it also works in
+    // Insert mode.
+    if (key.key == .enter and (key.modifiers.ctrl or key.modifiers.alt)) {
+        accum.clear();
+        return .repeater_send;
+    }
+    if (key.modifiers.ctrl and (key.ch == 's' or key.ch == 'S')) {
         accum.clear();
         return .repeater_send;
     }

@@ -53,6 +53,8 @@ pub const App = struct {
     },
     mode: vim.Mode = .normal,
     key_accum: vim.KeyAccumulator = .{},
+    /// Pending 'g' chord inside an editor (gg = jump to buffer top).
+    editor_g_pending: bool = false,
     dock: CommandDock = CommandDock.init(),
     search_state: SearchState,
 
@@ -1736,6 +1738,9 @@ pub const App = struct {
                 return .{ .ok = "" };
             },
             .repeater_send => {
+                if (self.active_tab != .repeater) {
+                    return .{ .err = .{ .message = "Send is available in Repeater" } };
+                }
                 if (self.repeater_manager) |mgr| {
                     mgr.sendSelected() catch |err| {
                         if (err == error.ValidationFailed) {
@@ -2505,6 +2510,183 @@ pub const App = struct {
         }
     }
 
+    /// The editable buffer that owns Normal-mode keys, per Spec 505 §4.
+    /// Unlike getActiveEditor (Insert-mode target), this is focus-aware so
+    /// Proxy history keeps its list keys while a held request is not focused.
+    fn getNormalEditorTarget(self: *App) ?*@import("editor/mod.zig").Editor {
+        switch (self.active_tab) {
+            .repeater => {
+                if (self.focus_ring.active() != .request) return null;
+                if (self.repeater_manager) |mgr| {
+                    if (mgr.getSelectedTab()) |tab| return &tab.editor;
+                }
+                return null;
+            },
+            .fuzzer => {
+                if (self.fuzzer_controller) |ctrl| {
+                    if (ctrl.model.active_pane == .template) return &ctrl.model.editor;
+                }
+                return null;
+            },
+            .proxy => {
+                // Only the held request's pane routes editor keys; History
+                // keeps its list navigation and `x` keeps its intercept toggle.
+                if (self.focus_ring.active() != .request) return null;
+                if (self.intercept_controller) |ctrl| {
+                    if (ctrl.queue.len > 0) {
+                        if (ctrl.queue.peek(ctrl.selected_queue_index)) |held| {
+                            return self.held_editors.getPtr(held.request.exchange_id);
+                        }
+                    }
+                }
+                return null;
+            },
+            else => return null,
+        }
+    }
+
+    /// Routes one Normal-mode key to the focused editable buffer.
+    /// Returns true when the key was consumed by the editor.
+    fn routeEditorNormalKey(self: *App, ed: *@import("editor/mod.zig").Editor, key: KeyEvent) bool {
+        const vp_h: usize = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+        const vp_w: usize = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+
+        if (key.key != .char) {
+            // Arrow keys move the buffer cursor in an editor.
+            switch (key.key) {
+                .up => {
+                    _ = ed.applyAction(.move_up, vp_h, vp_w) catch false;
+                    return true;
+                },
+                .down => {
+                    _ = ed.applyAction(.move_down, vp_h, vp_w) catch false;
+                    return true;
+                },
+                .left => {
+                    _ = ed.applyAction(.move_left, vp_h, vp_w) catch false;
+                    return true;
+                },
+                .right => {
+                    _ = ed.applyAction(.move_right, vp_h, vp_w) catch false;
+                    return true;
+                },
+                else => return false,
+            }
+        }
+
+        if (key.modifiers.ctrl or key.modifiers.alt) return false;
+
+        // 'gg' chord: first g arms, second g jumps to the buffer top.
+        if (self.editor_g_pending) {
+            self.editor_g_pending = false;
+            if (key.ch == 'g' or key.ch == 'G') {
+                _ = ed.applyAction(.move_top, vp_h, vp_w) catch false;
+                return true;
+            }
+            // Non-matching second key: fall through and process it normally
+            // (Spec 306 §4); do not swallow the keystroke.
+        }
+
+        switch (key.ch) {
+            'h' => {
+                _ = ed.applyAction(.move_left, vp_h, vp_w) catch false;
+                return true;
+            },
+            'l' => {
+                _ = ed.applyAction(.move_right, vp_h, vp_w) catch false;
+                return true;
+            },
+            'j' => {
+                _ = ed.applyAction(.move_down, vp_h, vp_w) catch false;
+                return true;
+            },
+            'k' => {
+                _ = ed.applyAction(.move_up, vp_h, vp_w) catch false;
+                return true;
+            },
+            'w' => {
+                _ = ed.applyAction(.move_word_forward, vp_h, vp_w) catch false;
+                return true;
+            },
+            'b' => {
+                _ = ed.applyAction(.move_word_backward, vp_h, vp_w) catch false;
+                return true;
+            },
+            'e' => {
+                _ = ed.applyAction(.move_word_end, vp_h, vp_w) catch false;
+                return true;
+            },
+            '0' => {
+                _ = ed.applyAction(.move_home, vp_h, vp_w) catch false;
+                return true;
+            },
+            '^' => {
+                _ = ed.applyAction(.move_first_non_whitespace, vp_h, vp_w) catch false;
+                return true;
+            },
+            '$' => {
+                _ = ed.applyAction(.move_end, vp_h, vp_w) catch false;
+                return true;
+            },
+            'G' => {
+                _ = ed.applyAction(.move_bottom, vp_h, vp_w) catch false;
+                return true;
+            },
+            'g' => {
+                self.editor_g_pending = true;
+                return true;
+            },
+            'x' => {
+                // Spec 505 §4.5: in an editor, x deletes the character under
+                // the cursor; it does not toggle interception.
+                _ = ed.applyAction(.delete, vp_h, vp_w) catch false;
+                ed.dirty = true;
+                return true;
+            },
+            'i' => {
+                self.mode = .insert;
+                self.status_message = null;
+                return true;
+            },
+            'a' => {
+                _ = ed.applyAction(.move_right, vp_h, vp_w) catch false;
+                self.mode = .insert;
+                self.status_message = null;
+                return true;
+            },
+            'I' => {
+                _ = ed.applyAction(.move_first_non_whitespace, vp_h, vp_w) catch false;
+                self.mode = .insert;
+                self.status_message = null;
+                return true;
+            },
+            'A' => {
+                _ = ed.applyAction(.move_end, vp_h, vp_w) catch false;
+                self.mode = .insert;
+                self.status_message = null;
+                return true;
+            },
+            'o' => {
+                _ = ed.applyAction(.move_end, vp_h, vp_w) catch false;
+                _ = ed.applyAction(.{ .insert_codepoint = '\n' }, vp_h, vp_w) catch false;
+                ed.dirty = true;
+                self.mode = .insert;
+                self.status_message = null;
+                return true;
+            },
+            'O' => {
+                _ = ed.applyAction(.move_home, vp_h, vp_w) catch false;
+                _ = ed.applyAction(.{ .insert_codepoint = '\n' }, vp_h, vp_w) catch false;
+                _ = ed.applyAction(.move_up, vp_h, vp_w) catch false;
+                ed.dirty = true;
+                self.mode = .insert;
+                self.status_message = null;
+                return true;
+            },
+            else => return false,
+        }
+    }
+
     pub fn handleKey(self: *App, key: KeyEvent) void {
         // Confirmation modal handling (Spec 205 & 301)
         if (self.confirmation_modal) |conf| {
@@ -2594,12 +2776,18 @@ pub const App = struct {
             return;
         }
 
-        // Ctrl+Enter send from any mode in Repeater
-        if (key.modifiers.ctrl and (key.key == .enter or key.ch == 10 or key.ch == 13)) {
+        // Send gestures from any mode in Repeater (Spec 505 §5): Ctrl+Enter via
+        // enhanced keyboard protocols, Alt+Enter (ESC CR), and Ctrl-S as the
+        // documented legacy fallback.
+        if (key.key == .enter and (key.modifiers.ctrl or key.modifiers.alt)) {
             if (self.active_tab == .repeater) {
                 self.dispatchAction(.repeater_send);
                 return;
             }
+        }
+        if (key.modifiers.ctrl and (key.ch == 's' or key.ch == 'S') and self.active_tab == .repeater) {
+            self.dispatchAction(.repeater_send);
+            return;
         }
 
         // Insert mode handling
@@ -2807,29 +2995,12 @@ pub const App = struct {
         if (self.mode == .action or self.mode == .command) {
             switch (key.key) {
                 .enter => {
-                    const text = self.dock.getText();
-                    var scratch: [512]u8 = undefined;
-                    const ctx = self.getActionContext();
-                    const parse_res = @import("command.zig").parseCommand(text, ctx, &scratch);
-                    switch (parse_res) {
-                        .ok => |req| {
-                            self.command_history.push(text);
-                            self.mode = .normal;
-                            self.dock.clear();
-                            const cmd_res = self.executeAction(req);
-                            switch (cmd_res) {
-                                .ok => |msg| self.status_message = if (msg.len > 0) msg else null,
-                                .needs_confirmation => |conf| {
-                                    self.confirmation_modal = conf;
-                                    self.status_message = conf.prompt;
-                                },
-                                .err => |diag| self.status_message = diag.message,
-                            }
-                        },
-                        .err => |diag| {
-                            self.status_message = diag.message;
-                        },
+                    // Spec 504 §5.2: Enter accepts the highlighted suggestion
+                    // first; with no highlight it executes the typed text.
+                    if (self.dock.selected_suggestion != null) {
+                        if (self.acceptDockSuggestion()) return;
                     }
+                    self.executeDockCommand();
                     return;
                 },
                 .up => {
@@ -2875,40 +3046,19 @@ pub const App = struct {
                     }
                     return;
                 },
+                .tab => {
+                    // Spec 504 §5.1/§5.2: a physical Tab arrives as `.tab`,
+                    // not `.char('\t')`; route it through the same completion
+                    // state machine. Tab selects then cycles forward;
+                    // Shift+Tab cycles backward. No input rewriting on the
+                    // first Tab — the user sees the highlight first.
+                    self.cycleDockSuggestions(key.modifiers.shift);
+                    return;
+                },
                 .char => {
                     if (key.ch == '\t') {
-                        const sigil: u8 = if (self.mode == .action) '/' else ':';
-                        var reg_sugs: [8]@import("command.zig").RegistryEntry = undefined;
-                        const cur_text = self.dock.getText();
-                        const q_clean = if (cur_text.len > 0 and (cur_text[0] == '/' or cur_text[0] == ':')) cur_text[1..] else cur_text;
-                        const ctx = self.getActionContext();
-                        const s_count = @import("command.zig").getSuggestions(sigil, q_clean, ctx, &reg_sugs);
-
-                        if (s_count > 0) {
-                            if (key.modifiers.shift) {
-                                if (self.dock.selected_suggestion == 0) {
-                                    self.dock.selected_suggestion = s_count - 1;
-                                } else {
-                                    self.dock.selected_suggestion -= 1;
-                                }
-                            } else {
-                                const lcp = @import("command.zig").longestCommonPrefix(reg_sugs[0..s_count]);
-                                if (lcp.len > q_clean.len) {
-                                    var new_buf: [512]u8 = undefined;
-                                    const new_text = std.fmt.bufPrint(&new_buf, "{c}{s}", .{ sigil, lcp }) catch "";
-                                    self.dock.setText(new_text);
-                                } else if (s_count == 1) {
-                                    var new_buf: [512]u8 = undefined;
-                                    const new_text = std.fmt.bufPrint(&new_buf, "{c}{s}", .{ sigil, reg_sugs[0].name }) catch "";
-                                    self.dock.setText(new_text);
-                                    if (reg_sugs[0].arity != .exact or reg_sugs[0].arity.exact > 0) {
-                                        self.dock.appendChar(' ');
-                                    }
-                                } else {
-                                    self.dock.selected_suggestion = (self.dock.selected_suggestion + 1) % s_count;
-                                }
-                            }
-                        }
+                        // Synthetic Tab form (tests); same behavior.
+                        self.cycleDockSuggestions(key.modifiers.shift);
                         return;
                     }
                     self.dock.appendChar(key.ch);
@@ -2991,6 +3141,20 @@ pub const App = struct {
                     ctrl.model.template_dirty = true;
                     return;
                 }
+            }
+        }
+
+        // Spec 505 §4: when an editable text buffer has focus, Normal-mode
+        // keys belong to the editor (motions, x, i/a/I/A/o/O), not to global
+        // navigation. Keys not handled here fall through to the Vim FSM, so
+        // global bindings (1-5, gt/gT, Tab, Ctrl-w, /, :, q, Ctrl-c) still work.
+        if ((self.mode == .normal or self.mode == .intercept)) {
+            if (self.getNormalEditorTarget()) |ed| {
+                if (self.routeEditorNormalKey(ed, key)) {
+                    return;
+                }
+            } else {
+                self.editor_g_pending = false;
             }
         }
 
@@ -3319,6 +3483,113 @@ pub const App = struct {
         self.panes[0].scroll_offset = self.scroll_offset;
     }
 
+    /// Parses and executes the current dock text (Spec 504 §7): a successful
+    /// command is pushed to history, closes the dock, and returns to Normal;
+    /// a parse error keeps the dock open with the diagnostic visible.
+    fn executeDockCommand(self: *App) void {
+        const text = self.dock.getText();
+        var scratch: [512]u8 = undefined;
+        const ctx = self.getActionContext();
+        const parse_res = @import("command.zig").parseCommand(text, ctx, &scratch);
+        switch (parse_res) {
+            .ok => |req| {
+                self.command_history.push(text);
+                self.mode = .normal;
+                self.dock.clear();
+                const cmd_res = self.executeAction(req);
+                switch (cmd_res) {
+                    .ok => |msg| self.status_message = if (msg.len > 0) msg else null,
+                    .needs_confirmation => |conf| {
+                        self.confirmation_modal = conf;
+                        self.status_message = conf.prompt;
+                    },
+                    .err => |diag| self.status_message = diag.message,
+                }
+            },
+            .err => |diag| {
+                self.status_message = diag.message;
+            },
+        }
+    }
+
+    /// Spec 504 §5.2 Tab behavior: first Tab highlights the first suggestion
+    /// without rewriting the input; further Tabs cycle forward, Shift+Tab
+    /// cycles backward, wrapping at both ends.
+    fn cycleDockSuggestions(self: *App, shift: bool) void {
+        const sigil: u8 = if (self.mode == .action) '/' else ':';
+        const cur_text = self.dock.getText();
+        const q = if (cur_text.len > 0 and (cur_text[0] == '/' or cur_text[0] == ':')) cur_text[1..] else cur_text;
+        var reg_sugs: [8]@import("command.zig").RegistryEntry = undefined;
+        const ctx = self.getActionContext();
+        const count = @import("command.zig").getSuggestions(sigil, q, ctx, &reg_sugs);
+        if (count == 0) return;
+
+        if (self.dock.selected_suggestion) |sel| {
+            if (shift) {
+                self.dock.selected_suggestion = if (sel == 0) count - 1 else sel - 1;
+            } else {
+                self.dock.selected_suggestion = (sel + 1) % count;
+            }
+        } else {
+            self.dock.selected_suggestion = 0;
+        }
+    }
+
+    /// Spec 504 §5.2 Enter-with-selection behavior. Returns true when the
+    /// keystroke was consumed: either the no-argument command was executed, or
+    /// the canonical name was filled and the dock stays open at the argument
+    /// position. Returns false when there was no valid selection.
+    fn acceptDockSuggestion(self: *App) bool {
+        const sel = self.dock.selected_suggestion orelse return false;
+        const sigil: u8 = if (self.mode == .action) '/' else ':';
+        const cur_text = self.dock.getText();
+        const q = if (cur_text.len > 0 and (cur_text[0] == '/' or cur_text[0] == ':')) cur_text[1..] else cur_text;
+        var reg_sugs: [8]@import("command.zig").RegistryEntry = undefined;
+        const ctx = self.getActionContext();
+        const count = @import("command.zig").getSuggestions(sigil, q, ctx, &reg_sugs);
+        if (count == 0) {
+            self.dock.selected_suggestion = null;
+            return false;
+        }
+        const entry = reg_sugs[@min(sel, count - 1)];
+
+        // Fill the canonical name; this also clears the selection (setText).
+        var filled_buf: [512]u8 = undefined;
+        const filled = std.fmt.bufPrint(&filled_buf, "{c}{s}", .{ sigil, entry.name }) catch {
+            self.dock.selected_suggestion = null;
+            return false;
+        };
+        self.dock.setText(filled);
+
+        const min_args: usize = switch (entry.arity) {
+            .exact => |n| n,
+            .range => |r| r.min,
+        };
+        if (min_args == 0) {
+            // Complete command: execute immediately.
+            self.executeDockCommand();
+            return true;
+        }
+
+        // Command needs arguments: keep the dock open with the cursor ready.
+        self.dock.appendChar(' ');
+        return true;
+    }
+
+    /// Display column (0-based) where the dock caret should sit: after the
+    /// prompt (3 cells) plus the display width of the input before the cursor
+    /// (Spec 504 §3.3). The sigil byte is rendered by the prompt symbol, not
+    /// by the input, so it is excluded from the caret offset.
+    fn dockCursorColumn(self: *const App) usize {
+        if (self.mode != .action and self.mode != .command and self.mode != .search) return 0;
+        const text = self.dock.getText();
+        const cursor = @min(self.dock.cursor_byte_offset, text.len);
+        const has_sigil = (self.mode == .action and text.len > 0 and text[0] == '/') or
+            (self.mode == .command and text.len > 0 and text[0] == ':');
+        const prefix: []const u8 = if (has_sigil) text[1..cursor] else text[0..cursor];
+        return 3 + @import("cells.zig").width(prefix);
+    }
+
     pub fn draw(self: *App) !void {
         self.tick();
         self.terminal.updateSize();
@@ -3484,6 +3755,7 @@ pub const App = struct {
             &self.scope,
             self.getActionContext(),
             help_display,
+            self.dockCursorColumn(),
         );
 
         _ = self.clipboard_output_queue.flush(posix.STDOUT_FILENO);

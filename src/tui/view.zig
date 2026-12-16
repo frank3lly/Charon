@@ -104,7 +104,7 @@ pub fn renderFrame(
         .normal,
         "",
         &.{},
-        0,
+        null,
         true,
         false,
         0,
@@ -117,6 +117,7 @@ pub fn renderFrame(
         1,
         1,
         0,
+        null,
         null,
         null,
         null,
@@ -145,7 +146,7 @@ pub fn renderFullFrame(
     mode: vim.Mode,
     cmd_text: []const u8,
     suggestions: []const ActionItem,
-    suggestion_idx: usize,
+    suggestion_idx: ?usize,
     is_listening: bool,
     is_search_active: bool,
     match_current: usize,
@@ -165,6 +166,7 @@ pub fn renderFullFrame(
     scope: ?*const @import("../scope/mod.zig").Scope,
     action_context: ?@import("action.zig").ActionContext,
     help_overlay: ?HelpOverlayDisplay,
+    dock_cursor_col: ?usize,
 ) !void {
     // Hide cursor during render, then move to top-left
     try writer.writeAll("\x1b[?25l" ++ ANSI.CURSOR_HOME);
@@ -194,13 +196,27 @@ pub fn renderFullFrame(
     }
     try writer.writeAll("\r\n");
 
+    // Spec 504 §3.1: the suggestion block is part of the frame, not a
+    // post-frame overlay. It occupies the rows immediately above the dock and
+    // the workspace clips to the remaining height. Composing it in-stream is
+    // what stops the dock from flickering or being erased by ESC[J.
+    const sug_rows: u16 = blk: {
+        if (mode != .action and mode != .command) break :blk 0;
+        if (suggestions.len == 0) break :blk 0;
+        const max_visible: u16 = 8;
+        // Always leave at least 3 workspace rows readable.
+        const room = if (rows > 8) rows -| 8 else 0;
+        const capped = @min(@as(u16, @intCast(@min(suggestions.len, max_visible))), @max(room, 0));
+        break :blk capped;
+    };
+
     // Rows 3 to (rows - 2): Workspace View
-    const usable_workspace_height = if (rows > 4) rows - 4 else 1;
+    const usable_workspace_height = if (rows > 4) rows -| 4 -| sug_rows else 1;
     const workspace_rect = Rect{
         .x = 0,
         .y = 2,
         .width = cols,
-        .height = usable_workspace_height,
+        .height = @max(usable_workspace_height, 1),
     };
 
     const is_compact = (cols < 100);
@@ -314,20 +330,28 @@ pub fn renderFullFrame(
     try renderTelemetryBar(writer, cols, tele_info);
     try writer.writeAll("\r\n");
 
+    // Spec 504 §3.1: suggestion rows are composed inside the frame, between
+    // the telemetry bar and the dock. Never after the dock.
+    if (sug_rows > 0) {
+        try renderSuggestionsOverlay(writer, cols, suggestions[0..@min(suggestions.len, sug_rows)], suggestion_idx);
+    }
+
+    // Clear stale content from the dock row down (a previous frame may have
+    // had more suggestion rows), then draw the dock last so nothing erases it.
+    try writer.writeAll("\x1b[J");
+
     // Row rows: Command Dock
     try renderDockRow(writer, cols, mode, cmd_text, match_current, match_total);
 
-    // Overlay: If in action or command mode with suggestions, render upward above dock
-    if ((mode == .action or mode == .command) and suggestions.len > 0) {
-        try renderSuggestionsOverlay(writer, cols, rows, suggestions, suggestion_idx);
-    }
-
-    // Clear any stale content below the rendered frame
-    try writer.writeAll("\x1b[J");
-
-    // The editor renders its own reverse-video cursor cell. The hardware cursor
-    // is only useful in the dock, where it is positioned by terminal output.
+    // Position the hardware caret inside the dock input text (Spec 504 §3.3):
+    // the caret must sit where the next typed character lands, not at the
+    // bottom-right of the screen.
     if (mode == .action or mode == .command or mode == .search) {
+        if (dock_cursor_col) |col| {
+            try writer.print("\x1b[{d};{d}H", .{ rows, @min(col + 1, cols) });
+        } else {
+            try writer.print("\x1b[{d};1H", .{rows});
+        }
         try writer.writeAll("\x1b[?25h");
     }
 }

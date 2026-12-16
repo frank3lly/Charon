@@ -113,7 +113,14 @@ test "Repeater focus is scoped and request editor enters Insert mode" {
 
     // Editing through the public input dispatcher changes the selected tab's
     // owned request buffer and Escape returns to Normal mode.
+    // Spec 505 §4.5: 'i' enters Insert in an editor; 'e' is now a motion
+    // (end of word), not an insert trigger.
     app.handleKey(.{ .key = .char, .ch = 'e' });
+    try std.testing.expectEqual(@import("vim.zig").Mode.normal, app.mode);
+    try std.testing.expect(app.getActiveEditor().?.cursor() > 0);
+    _ = app.getActiveEditor().?.applyAction(.move_top, 40, 80) catch false;
+    try std.testing.expectEqual(@as(u32, 0), app.getActiveEditor().?.cursor());
+    app.handleKey(.{ .key = .char, .ch = 'i' });
     try std.testing.expectEqual(@import("vim.zig").Mode.insert, app.mode);
     app.handleKey(.{ .key = .char, .ch = 'X' });
     const editor = app.getActiveEditor().?;
@@ -375,4 +382,140 @@ test "TUI App: help overlay opens, scrolls, searches, and Esc restores focus" {
     app.handleKey(.{ .key = .escape });
     try std.testing.expect(app.help_overlay == null);
     try std.testing.expectEqual(@import("pane.zig").PaneType.response, app.focus_ring.active());
+}
+
+// Spec 504 §8: the suggestion block must be composed inside the frame and the
+// dock row must be drawn after the destructive clear. The pre-500 bug drew
+// suggestions with absolute cursor writes after the dock and then emitted
+// ESC[J, which erased the dock on every redraw.
+test "Command dock: suggestions compose in-frame and the dock is never erased" {
+    const action_bar_mod = @import("action_bar.zig");
+    const frame_view_mod = @import("view.zig");
+
+    var panes: [3]@import("pane.zig").Pane = .{
+        .{ .pane_type = .history },
+        .{ .pane_type = .request },
+        .{ .pane_type = .response },
+    };
+    const focus_ring = @import("pane.zig").FocusRing{};
+
+    const suggestions = [_]action_bar_mod.ActionItem{
+        .{
+            .command = ":scope list",
+            .label = "scope",
+            .shortcut = "[:scope list]",
+            .description = "TESTDESC_SCOPE_LIST",
+            .scope = .global,
+        },
+        .{
+            .command = ":theme <name>",
+            .label = "theme",
+            .shortcut = "[:theme]",
+            .description = "TESTDESC_THEME",
+            .scope = .global,
+        },
+    };
+
+    var buf: [65536]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try frame_view_mod.renderFullFrame(
+        fbs.writer(),
+        120,
+        40,
+        8080,
+        .proxy,
+        &panes,
+        &focus_ring,
+        &.{},
+        0,
+        .command,
+        ":",
+        &suggestions,
+        null,
+        true,
+        false,
+        0,
+        0,
+        "",
+        .passthrough,
+        null,
+        null,
+        null,
+        1,
+        1,
+        0,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+    );
+
+    const frame = fbs.getWritten();
+
+    // 1. Suggestions are rendered in-frame (before the destructive clear).
+    const clear_idx = std.mem.lastIndexOf(u8, frame, "\x1b[J") orelse return error.MissingClear;
+    const sug_idx = std.mem.indexOf(u8, frame, "TESTDESC_SCOPE_LIST") orelse return error.MissingSuggestion;
+    try std.testing.expect(sug_idx < clear_idx);
+
+    // 2. The dock row is drawn after the clear, so nothing can erase it.
+    const hint_idx = std.mem.indexOf(u8, frame, "Esc cancel") orelse return error.MissingDockHint;
+    try std.testing.expect(clear_idx < hint_idx);
+
+    // 3. No ESC[J after the dock row: the old bug cleared from the last
+    //    suggestion row through the dock on every redraw.
+    const after_hint = frame[hint_idx..];
+    try std.testing.expectEqual(@as(usize, 0), std.mem.indexOf(u8, after_hint, "\x1b[J") orelse 0);
+
+    // 4. Both suggestion descriptions survived (clipped, not dropped).
+    try std.testing.expect(std.mem.indexOf(u8, frame, "TESTDESC_THEME") != null);
+}
+
+// Spec 504 §5.2: Tab highlights the first suggestion without rewriting the
+// input; Enter with a highlight accepts it. No selection + Enter executes the
+// typed text.
+test "Command dock: Tab selects and Enter accepts the highlighted suggestion" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+
+    // Open the global command dock and type ':q' (completes to ':quit',
+    // a zero-argument command that executes immediately on accept).
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    try std.testing.expectEqual(@import("vim.zig").Mode.command, app.mode);
+    app.handleKey(.{ .key = .char, .ch = 'q' });
+    try std.testing.expectEqualStrings(":q", app.dock.getText());
+    try std.testing.expect(app.dock.selected_suggestion == null);
+
+    // Physical Tab (Key.tab) highlights the first suggestion and does not
+    // rewrite the input.
+    app.handleKey(.{ .key = .tab, .ch = '\t' });
+    try std.testing.expect(app.dock.selected_suggestion != null);
+    try std.testing.expectEqualStrings(":q", app.dock.getText());
+
+    // Enter accepts the highlighted suggestion; the zero-argument command
+    // executes and the dock closes back to Normal mode.
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expectEqual(@import("vim.zig").Mode.normal, app.mode);
+    try std.testing.expectEqualStrings("", app.dock.getText());
+    try std.testing.expect(app.should_quit);
+}
+
+// Spec 504 §5.2: typing filters suggestions and clears the highlight.
+test "Command dock: editing resets the suggestion highlight" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    app.handleKey(.{ .key = .char, .ch = 's' });
+    app.handleKey(.{ .key = .tab, .ch = '\t' });
+    try std.testing.expect(app.dock.selected_suggestion != null);
+
+    app.handleKey(.{ .key = .char, .ch = 'e' });
+    try std.testing.expectEqualStrings(":se", app.dock.getText());
+    try std.testing.expect(app.dock.selected_suggestion == null);
 }
