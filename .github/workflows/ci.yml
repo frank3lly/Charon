@@ -2,13 +2,14 @@ name: CI
 
 on:
   push:
-    branches: [ main, feature/* ]
+    branches: [ main ]
   pull_request:
     branches: [ main ]
 
 jobs:
-  build-and-test:
+  linux-debug:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,8 +22,17 @@ jobs:
       - name: Verify Zig version
         run: zig version
 
-      - name: Run unit tests
-        run: zig build test
+      - name: Install OpenSSL development files
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
+
+      - name: Check required files
+        run: zig build check-files
+
+      - name: Run unit tests (bounded)
+        run: timeout 600 zig build test --summary all
+
+      - name: Run integration tests
+        run: timeout 900 zig build test-integration --summary all
 
       - name: Build Debug executable
         run: zig build
@@ -30,10 +40,21 @@ jobs:
       - name: Build ReleaseSafe executable
         run: zig build -Doptimize=ReleaseSafe
 
-      - name: Check binary size
+      - name: Check documentation coverage
+        run: zig build check-docs
+
+      - name: Report binary truth
         run: |
-          DEBUG_SIZE=$(stat -c%s zig-out/bin/charon)
-          echo "Debug binary size: $DEBUG_SIZE bytes"
-          if [ $DEBUG_SIZE -gt 2097152 ]; then
-            echo "Warning: Debug binary exceeds 2 MB"
-          fi
+          file zig-out/bin/charon
+          ldd zig-out/bin/charon || true
+          stat -c 'binary size: %s bytes' zig-out/bin/charon
+
+      - name: Scan for forbidden silent failures (report-only baseline)
+        continue-on-error: true
+        run: |
+          ! grep -rnE 'catch[[:space:]]*\{\}|catch[[:space:]]+0([^0-9]|$)|catch[[:space:]]+null' src \
+            --include='*.zig' | grep -v '_test' | grep -v 'test.zig'
+
+      - name: Scan for merge debris
+        run: |
+          ! git ls-files | grep -E '\.(orig|rej)$'
