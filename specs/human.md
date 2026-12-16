@@ -28,9 +28,18 @@ You do not need to read all of it in one sitting. Pick a path:
 
 The one-sentence truth:
 
-> **The app is real, but it lives on an unmerged branch; the specs are real, but they
-> were never committed; and the UI drifted from the reference because nothing forced
-> the two to agree.**
+> **Update (Stage 500, in progress):** `main` is now the working application. The
+> stage branches were merged and tagged, the map is committed, the build is pinned to
+> Zig 0.14.0, the test suite runs in ~30 seconds, and the worst interaction bugs
+> (dock flicker, Ctrl+Enter, editor motions, intercept toggle, `:docs`) are fixed.
+> What remains — Proxy detail bytes, themes, Dashboard/Settings, async DNS, golden
+> frames — is listed with evidence in [`STATUS.md §4`](STATUS.md#4-defect-ledger).
+
+The pre-recovery truth, kept for context:
+
+> **The app was real, but it lived on an unmerged branch; the specs were real, but
+> they were never committed; and the UI drifted from the reference because nothing
+> forced the two to agree.**
 
 Everything else in this guide is detail.
 
@@ -98,7 +107,8 @@ Three workflows cover 90% of use:
 
 If you only remember five things:
 
-1. The app is on `300_fuzzer_polish`, not `main`.
+1. ~~The app is on `300_fuzzer_polish`, not `main`.~~ **Fixed:** `main` is the app;
+   the old branch is tag `stage-300`.
 2. The specs are in `specs/` and are the source of intent.
 3. The reference design is `desing-reference/charon-tui-proposal.html`.
 4. Zig **0.14.0** is the toolchain; `zig build` on `main` is not the app.
@@ -110,7 +120,11 @@ If you only remember five things:
 
 ### 3.1 The trunk is a decoy
 
-`main` contains five files:
+> **Update:** Stage 501 fixed this on 2026-12-16. `main` now contains the full
+> Stage 000–300 application; the branch chain was merged, tagged
+> (`stage-000` … `stage-300`), and deleted. This section stays as history.
+
+Before the recovery, `main` contained five files:
 
 ```
 .gitignore
@@ -134,12 +148,16 @@ The chain is clean: each branch is an ancestor of the next, and `300` contains a
 prior code. There are **no merge commits**. This is good news: recovering the trunk is
 a fast-forward, not an archaeology project.
 
-**What to run today:** `git switch 300_fuzzer_polish`. After Stage 501, it will be
-`main`.
+**What to run today:** `git switch main`. That is the app. (Before Stage 501 it was
+`git switch 300_fuzzer_polish` — that branch is now tag `stage-300`.)
 
 ### 3.2 The map was ignored
 
-Until this recovery pass, `.gitignore` ended with:
+> **Update:** the map is committed now — `specs/`, `docs/`, the design reference,
+> and the agent skill are tracked on `main`, and `.gitignore` no longer hides them.
+> This section stays as history.
+
+Until the recovery pass, `.gitignore` ended with:
 
 ```
 specs
@@ -708,16 +726,8 @@ looks plausible.
 
 ### 10.2 Get the app
 
-Today:
-
 ```bash
 cd ~/zig/Charon
-git switch 300_fuzzer_polish
-```
-
-After Stage 501:
-
-```bash
 git switch main
 ```
 
@@ -1380,7 +1390,7 @@ TRUTH
   600_agent_mode/          agent plan
 
 REMEMBER
-  The app is on 300_fuzzer_polish until Stage 501.
+  main is the app. Branch tips are tags (stage-000..stage-300).
   Zig 0.14.0. Specs are the map. Tests are the proof.
 ```
 

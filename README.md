@@ -9,16 +9,21 @@ terminal application.
 
 ## Current status (honest)
 
-The working application lives on the stage branch `300_fuzzer_polish`. The `main`
-branch is a stub until Stage 500 merges the stage chain. The specs and docs are now
-unignored and ready to commit, and [`specs/STATUS.md`](specs/STATUS.md) is the source
-of truth for what is real, partial, or broken.
+> **2026-12-16 — Stage 500 recovery landed on `main`.** The stage chain
+> (000–300) is merged, tagged (`stage-000`…`stage-300`), and the retired branches are
+> deleted. The build is pinned to Zig 0.14.0 and passes on a clean clone; the unit
+> suite runs in ~30 s (398/398, deadlock fixed) and integration passes. The worst
+> backlog bugs are fixed: dock flicker, Tab/Enter completion, editor motions,
+> Ctrl+Enter/Ctrl-S sends, intercept toggle reset, intercept rules, HEAD hangs,
+> HTTPS replay, the always-on option bar, literal FOCUS labels, and `:docs`.
+>
+> Still open, tracked with evidence in [`specs/STATUS.md §4`](specs/STATUS.md):
+> Proxy detail panes render synthetic bytes, themes are unwired, Dashboard/Settings
+> are placeholders, proxy DNS blocks the UI, and the golden-frame harness is unbuilt.
 
-- **Stage 500** — corrective recovery: trunk, build, design fidelity, command dock,
-  editors, intercept reset, docs, search, core correctness, quality gates.
-- **Stage 600** — agent mode: headless JSON control protocol.
-
-Do not start Stage 400 features until Stage 500 is green.
+- **Stage 500** — corrective recovery: trunk ✅, build ✅, dock ✅, editors ✅,
+  intercept ✅, docs ✅; design fidelity and quality gates in progress.
+- **Stage 600** — agent mode: headless JSON control protocol (specs ready).
 
 ## Build
 
@@ -52,11 +57,14 @@ fingerprint and install instructions.
 ## Test
 
 ```bash
-~/.zvm/0.14.0/zig build test
+~/.zvm/0.14.0/zig build test              # bounded unit suite (~30 s)
+~/.zvm/0.14.0/zig build test-integration  # fixtures, shutdown, acceptance
+~/.zvm/0.14.0/zig build check-files       # required files present
+~/.zvm/0.14.0/zig build check-docs        # man page / command coverage
 ```
 
-The default suite is known to hang on the Stage 300 branch (BUG-04); use `timeout` and
-see `specs/500_correction/502_build_and_toolchain.md`. Stage 508 makes the gates real.
+The suite deadlock (raw ANSI writes to a piped fd 1) is fixed; every raw terminal
+write is isatty-guarded. `test-scale` stays separate.
 
 ## Documentation
 

@@ -29,6 +29,24 @@ makes everything after it possible.
 
 ---
 
+## 1a. Progress (verified 2026-12-16)
+
+The trunk, build, and top interaction bugs are done. Current state with evidence:
+
+| Done | Remaining |
+|---|---|
+| 501 merged and tagged; debris removed; map committed | 503: Proxy detail panes still render synthetic bytes (BUG-21) |
+| 502: Zig 0.14.0 pinned; clean build; 398/398 unit tests in ~30 s; suite deadlock fixed | 503: theme manager unwired; Dashboard/Settings placeholders |
+| 504: dock composed in-frame; Tab/Shift-Tab/Enter; caret | 505: counts, dd/yy/p operators, undo stack |
+| 505: kitty/xterm key protocols; Ctrl+Enter/Ctrl-S/Alt+Enter send; editor motions | 508: golden-frame/PTY harness; real e2e fixture scenario |
+| 506: intercept reset, rules install, sweep exemption, state writeback | 509: text search rendering in focused panes |
+| 507: `:docs` tab with topic navigation | 510: async proxy DNS; >64 KiB transport; resolver join; partial-init terminal |
+
+Full per-bug state: [`STATUS.md §4`](../STATUS.md). Do not start Stage 400 or 600
+implementation while the §1a remaining column is non-empty.
+
+---
+
 ## 2. The failure modes this stage fixes
 
 ### 2.1 The trunk is a decoy
