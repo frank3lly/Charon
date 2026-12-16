@@ -95,14 +95,20 @@ pub const Terminal = struct {
         };
         self.raw_active = true;
 
-        // Enter alternate screen buffer and hide cursor
-        _ = posix.write(posix.STDOUT_FILENO, "\x1b[?1049h\x1b[?25l") catch {};
+        // Enter alternate screen buffer and hide cursor.
+        // Spec 502 (BUG-04): guard every raw terminal write with isatty so a
+        // piped Charon (and `zig build test`) never corrupts fd 1.
+        if (posix.isatty(posix.STDOUT_FILENO)) {
+            _ = posix.write(posix.STDOUT_FILENO, "\x1b[?1049h\x1b[?25l") catch {};
+        }
     }
 
     pub fn disableRawMode(self: *Terminal) void {
         if (!self.raw_active) return;
         // Show cursor and exit alternate screen buffer
-        _ = posix.write(posix.STDOUT_FILENO, "\x1b[?25h\x1b[?1049l") catch {};
+        if (posix.isatty(posix.STDOUT_FILENO)) {
+            _ = posix.write(posix.STDOUT_FILENO, "\x1b[?25h\x1b[?1049l") catch {};
+        }
         _ = posix.tcsetattr(posix.STDIN_FILENO, .FLUSH, self.orig_termios) catch {};
         self.raw_active = false;
     }

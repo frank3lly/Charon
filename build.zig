@@ -1,4 +1,48 @@
 const std = @import("std");
+const builtin = @import("builtin");
+
+// Charon requires Zig 0.14.x (see .zigversion). A 0.17 migration is a separate
+// project; fail with a readable message instead of API errors deep in the build.
+comptime {
+    if (builtin.zig_version.major != 0 or builtin.zig_version.minor != 14) {
+        @compileError("Charon requires Zig 0.14.x; found an incompatible compiler. See .zigversion");
+    }
+}
+
+/// Required files that a clean clone must contain before install can succeed.
+/// Spec 502 Section 3.2: fail early with an actionable message instead of a
+/// late "unable to update file" install error.
+const required_files = [_][]const u8{
+    "docs/charon.1",
+    "desing-reference/charon-tui-proposal.html",
+    "vendor/brotli/include/brotli/decode.h",
+    "src/root.zig",
+    "src/main.zig",
+    "tools/check_docs.zig",
+    "tests/integration/shutdown.zig",
+    "tests/integration/stage300.zig",
+};
+
+const CheckFilesStep = struct {
+    step: std.Build.Step,
+
+    fn make(step: *std.Build.Step, options: std.Build.Step.MakeOptions) anyerror!void {
+        _ = options;
+        var missing: usize = 0;
+        for (required_files) |path| {
+            std.fs.cwd().access(path, .{}) catch {
+                std.debug.print("charon: required file is missing: {s}\n", .{path});
+                missing += 1;
+            };
+        }
+        if (missing > 0) {
+            return step.fail(
+                "charon: {d} required file(s) missing; run 'git checkout main -- docs desing-reference vendor' or restore them from tag stage-300",
+                .{missing},
+            );
+        }
+    }
+};
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -29,6 +73,21 @@ pub fn build(b: *std.Build) void {
         },
         .flags = &.{"-O3"},
     });
+
+    // Check-files step: runs before install so a missing man page or reference
+    // fails with the message above, not a FileNotFound during install.
+    const check_files_step = b.allocator.create(CheckFilesStep) catch @panic("OOM");
+    check_files_step.* = .{
+        .step = std.Build.Step.init(.{
+            .id = .custom,
+            .name = "check-files",
+            .owner = b,
+            .makeFn = CheckFilesStep.make,
+        }),
+    };
+    const check_files = b.step("check-files", "Verify required files exist before install");
+    check_files.dependOn(&check_files_step.step);
+    b.getInstallStep().dependOn(&check_files_step.step);
 
     // Charon Library Module
     const mod = b.addModule("Charon", .{
@@ -90,7 +149,7 @@ pub fn build(b: *std.Build) void {
         run_cmd.addArgs(args);
     }
 
-    // Test Step
+    // Unit tests only (Spec 502 Section 3.4: `test` must be bounded)
     const mod_tests = b.addTest(.{
         .root_module = mod,
     });
@@ -101,11 +160,11 @@ pub fn build(b: *std.Build) void {
     });
     const run_exe_tests = b.addRunArtifact(exe_tests);
 
-    const test_step = b.step("test", "Run all unit tests");
+    const test_step = b.step("test", "Run unit tests (bounded; see also test-integration)");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
 
-    // Shutdown Integration Tests (Spec 311 Section 7)
+    // Integration tests (Spec 311 Section 7 and 11)
     const shutdown_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/integration/shutdown.zig"),
@@ -122,9 +181,7 @@ pub fn build(b: *std.Build) void {
     shutdown_tests.linkSystemLibrary("ssl");
     shutdown_tests.linkSystemLibrary("crypto");
     const run_shutdown_tests = b.addRunArtifact(shutdown_tests);
-    test_step.dependOn(&run_shutdown_tests.step);
 
-    // Stage 300 Integration Tests (Spec 311 Section 11)
     const stage300_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/integration/stage300.zig"),
@@ -141,7 +198,10 @@ pub fn build(b: *std.Build) void {
     stage300_tests.linkSystemLibrary("ssl");
     stage300_tests.linkSystemLibrary("crypto");
     const run_stage300_tests = b.addRunArtifact(stage300_tests);
-    test_step.dependOn(&run_stage300_tests.step);
+
+    const test_integration_step = b.step("test-integration", "Run integration tests (fixtures, shutdown, acceptance)");
+    test_integration_step.dependOn(&run_shutdown_tests.step);
+    test_integration_step.dependOn(&run_stage300_tests.step);
 
     // Benchmark Step (Spec 311 Section 10)
     const bench_exe = b.addExecutable(.{

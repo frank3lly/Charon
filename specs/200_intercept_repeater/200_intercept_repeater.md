@@ -2,7 +2,7 @@
 
 **Phase:** 2  
 **Timeline:** Weeks 11–16  
-**Status:** Implemented, unmerged — code on `200_intercept_repeater`; corrections tracked in Stage 500  
+**Status:** Implemented (merged into `main` in Stage 500; preserved by tag `stage-200`); corrections tracked in Stage 500  
 **PRD Reference:** [Phase 2: Intercept & Repeater](../PRD.md#phase-2-intercept--repeater-weeks-1116)  
 **Design Reference:** [Charon TUI proposal](../../desing-reference/charon-tui-proposal.html)  
 **Depends On:** [Stage 100 — MITM & Core TUI](../100_mitm_core_tui/100_mitm_core_tui.md)

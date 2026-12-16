@@ -2,7 +2,7 @@
 
 **Phase:** 3  
 **Timeline:** Weeks 17–24  
-**Status:** Implemented with known defects, unmerged — code on `300_fuzzer_polish`; recovery in Stage 500  
+**Status:** Implemented with known defects (merged into `main` in Stage 500; preserved by tag `stage-300`); recovery in Stage 500  
 **PRD Reference:** [Phase 3](../PRD.md#phase-3-fuzzer--polish-weeks-1724)  
 **Design Reference:** [Charon TUI proposal](../../desing-reference/charon-tui-proposal.html)  
 **Depends on:** [Stage 200](../200_intercept_repeater/200_intercept_repeater.md)

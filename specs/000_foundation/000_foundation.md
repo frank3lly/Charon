@@ -2,7 +2,7 @@
 
 **Phase:** 0  
 **Timeline:** Weeks 1–4  
-**Status:** Implemented, unmerged — code on `feature/100_foundation`; Stage 500 merges it into `main`  
+**Status:** Implemented (merged into `main` in Stage 500; preserved by tag `stage-000`)  
 **PRD Reference:** [Phase 0: Foundation](../PRD.md#phase-0-foundation-weeks-14)  
 **Comprehensive Code & Concepts Guide:** [GUIDE.md](GUIDE.md)
 

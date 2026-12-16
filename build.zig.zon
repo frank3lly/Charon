@@ -8,5 +8,12 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "vendor",
+        "tests",
+        "tools",
+        "bench",
+        "docs",
+        "desing-reference",
+        ".agents",
     },
 }

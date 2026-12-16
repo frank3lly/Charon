@@ -282,7 +282,9 @@ pub const Coordinator = struct {
         // Step 9: write final ANSI reset, show cursor, leave alternate screen,
         // and restore original termios through checked best-effort calls
         setPhase(.restore_terminal);
-        _ = posix.write(posix.STDOUT_FILENO, "\x1b[0m\x1b[?25h\x1b[?1049l") catch {};
+        if (posix.isatty(posix.STDOUT_FILENO)) {
+            _ = posix.write(posix.STDOUT_FILENO, "\x1b[0m\x1b[?25h\x1b[?1049l") catch {};
+        }
         self.raw_mode_active = false;
 
         // Step 10: close signal pipe and return exit code

@@ -50,6 +50,21 @@ pub const OutputQueue = struct {
     /// Flushes queued items to fd nonblockingly.
     /// Returns true if all queued items were completely written, false if WouldBlock remains.
     pub fn flush(self: *OutputQueue, fd: posix.fd_t) bool {
+        // Spec 502 (BUG-04): under `zig build test`, fd 1 is the build runner's
+        // IPC pipe, not a terminal. Writing OSC-52/ANSI bytes there corrupts
+        // the protocol and deadlocks the suite. Drop them when piped.
+        if (fd == posix.STDOUT_FILENO and !posix.isatty(posix.STDOUT_FILENO)) {
+            while (self.count > 0) {
+                const idx = self.head;
+                if (self.items[idx]) |item| {
+                    self.allocator.free(item.data);
+                    self.items[idx] = null;
+                }
+                self.head = (self.head + 1) % self.items.len;
+                self.count -= 1;
+            }
+            return true;
+        }
         while (self.count > 0) {
             const idx = self.head;
             var item = self.items[idx] orelse {
@@ -153,6 +168,13 @@ pub fn yank(
         allocator.free(seq);
         return .immediate;
     };
+
+    // Spec 502 (BUG-04): never write OSC-52 bytes into a non-terminal stdout.
+    // Report success without writing; a piped Charon has no clipboard path.
+    if (fd == posix.STDOUT_FILENO and !posix.isatty(posix.STDOUT_FILENO)) {
+        allocator.free(seq);
+        return .immediate;
+    }
 
     var written: usize = 0;
     while (written < seq.len) {

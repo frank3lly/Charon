@@ -3487,6 +3487,11 @@ pub const App = struct {
         );
 
         _ = self.clipboard_output_queue.flush(posix.STDOUT_FILENO);
-        _ = try posix.write(posix.STDOUT_FILENO, fbs.getWritten());
+        // Spec 502 (BUG-04): only write the frame to a real terminal. When
+        // stdout is a pipe (tests, `zig build test`), composing the frame is
+        // harmless but writing it would corrupt the consumer's stream.
+        if (posix.isatty(posix.STDOUT_FILENO)) {
+            _ = try posix.write(posix.STDOUT_FILENO, fbs.getWritten());
+        }
     }
 };

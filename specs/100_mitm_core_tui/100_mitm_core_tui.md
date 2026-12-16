@@ -2,7 +2,7 @@
 
 **Phase:** 1  
 **Timeline:** Weeks 5–10  
-**Status:** Implemented, unmerged — code on `100_mitm_core_tui`; UI corrections tracked in Stage 500  
+**Status:** Implemented (merged into `main` in Stage 500; preserved by tag `stage-100`); UI corrections tracked in Stage 500  
 **PRD Reference:** [Phase 1: MITM & Core TUI](../PRD.md#phase-1-mitm--core-tui-weeks-510)  
 **Depends On:** [Stage 000 — Foundation](../000_foundation/000_foundation.md)  
 **Comprehensive Code & Concepts Guide:** [GUIDE.md](GUIDE.md)

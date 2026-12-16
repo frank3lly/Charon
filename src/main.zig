@@ -158,7 +158,12 @@ pub fn main() !void {
             clean_shutdown = true;
             std.process.exit(exit_code);
         }
-        try tui_app.draw();
+        // Spec 503/508 (BUG-23): a frame that exceeds the render buffer keeps
+        // the previous frame and reports a UI error; it must never terminate
+        // the proxy.
+        tui_app.draw() catch |err| {
+            std.log.err("frame render failed: {s}", .{@errorName(err)});
+        };
 
         // E. Transactional SIGHUP reload
         if (Charon.config.getAndClearReloadFlag()) {
