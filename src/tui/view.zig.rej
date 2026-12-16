@@ -1,0 +1,11 @@
+--- src/tui/view.zig
++++ src/tui/view.zig
+@@ -406,7 +406,7 @@
+                     } else if (req_line == 2) {
+                         try writer.print(" {s}User-Agent:{s} charon/0.1.0", .{ Theme.FG_SYNTAX_KEY, Theme.RESET ++ Theme.SURFACE ++ Theme.FG_TEXT });
+-                        printed_line = 27;
++                        printed_line = " User-Agent: charon/0.1.0".len;
+                     } else if (req_line == 3 and ev.req_body_len > 0) {
+ 
+ 
+ 

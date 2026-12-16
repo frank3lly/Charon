@@ -1,0 +1,635 @@
+const std = @import("std");
+const action_mod = @import("../tui/action.zig");
+pub const ActionId = action_mod.ActionId;
+
+pub const HelpTopic = struct {
+    name: []const u8,
+    aliases: []const []const u8,
+    title: []const u8,
+    summary: []const u8,
+    body: []const u8,
+};
+
+pub const TopicActions = struct {
+    topic_name: []const u8,
+    actions: []const ActionId,
+};
+
+pub const TOPICS = [_]HelpTopic{
+    .{
+        .name = "index",
+        .aliases = &.{ "toc", "overview" },
+        .title = "Charon Help Index",
+        .summary = "Overview of documentation topics and quick start guidance",
+        .body =
+        \\# Charon Help
+        \\
+        \\Charon is a native terminal HTTP/HTTPS inspection proxy and resilience
+        \\testing tool designed for security engineers and developers.
+        \\
+        \\# Available Topics
+        \\
+        \\- index          This help overview and topic index
+        \\- proxy          HTTP/HTTPS capturing proxy, exchange history, and details
+        \\- intercept      Request interception gate, hold queue, and editing
+        \\- repeater       Manual request crafting, replay tabs, and response comparison
+        \\- fuzzer         Target resilience testing, Sniper and Battering Ram attacks
+        \\- payloads       Wordlist files, character sets, and parameter markers
+        \\- results        Attack results table, paging, metrics, and sorting
+        \\- visual         Vim-like visual character and line selection modes
+        \\- commands       Command dock usage, ':' commands, and '/' actions
+        \\- filter         View-only predicate filtering over captured history
+        \\- scope          Pre-capture include and exclude rules, TCP tunneling
+        \\- themes         Visual themes, semantic tokens, and color modes
+        \\- decompression  Transparent gzip, deflate, and Brotli decoding
+        \\- config         TOML configuration files, flags, and runtime reload
+        \\- export         Exporting captured sessions to HAR and JSONL formats
+        \\- clipboard      OSC 52 terminal clipboard integration and copy actions
+        \\- keys           Keyboard navigation, Vim motions, and global shortcuts
+        \\- security       Local Root CA authority, certificate forging, and safety
+        \\
+        \\# Usage
+        \\
+        \\To view a specific topic, type the help command followed by the topic name:
+        \\
+        \\    :help <topic>
+        \\
+        \\Press Escape to close this help screen and return to the active workspace.
+        ,
+    },
+    .{
+        .name = "proxy",
+        .aliases = &.{ "history", "traffic" },
+        .title = "Proxy Workspace",
+        .summary = "Capturing and inspecting downstream HTTP and HTTPS traffic",
+        .body =
+        \\# Proxy Workspace
+        \\
+        \\The Proxy workspace captures HTTP/1.1 and HTTPS connections passing through
+        \\the Charon listener. Traffic is recorded in an append-only in-memory
+        \\session store without writing sensitive credentials to disk.
+        \\
+        \\# Panes
+        \\
+        \\- History:  Chronological table of captured HTTP exchanges
+        \\- Request:  Raw wire representation of the selected HTTP request
+        \\- Response: Raw wire or decoded body representation of the response
+        \\
+        \\# Operations
+        \\
+        \\- Navigate exchanges with j/k or arrow keys
+        \\- Switch panes with Tab or Ctrl+W followed by h/j/k/l
+        \\- Send request to Repeater for editing and manual replay
+        \\- Send request to Fuzzer as a baseline attack template
+        \\- Clear all captured sessions from memory
+        \\
+        \\# Related Commands
+        \\
+        \\    /repeater
+        \\    /fuzzer
+        \\    :clear
+        \\    :port <number>
+        ,
+    },
+    .{
+        .name = "intercept",
+        .aliases = &.{ "gate", "hold" },
+        .title = "Request Interception Gate",
+        .summary = "Holding, inspecting, editing, forwarding, and dropping requests",
+        .body =
+        \\# Intercept Gate
+        \\
+        \\When interception is enabled, matching requests are held in memory before
+        \\reaching the upstream server. You can inspect wire bytes, modify headers
+        \\or parameters, forward requests individually, or drop them entirely.
+        \\
+        \\# Queue Management
+        \\
+        \\- Forward:     Send current held request upstream
+        \\- Drop:        Close connection immediately without sending upstream
+        \\- Forward All: Flush all held requests in FIFO order
+        \\- Edit:        Open request editor in Insert mode for modification
+        \\- Next/Prev:   Navigate through pending held requests in queue
+        \\
+        \\# Auto-Forward Timeout
+        \\
+        \\A configurable timeout ensures held requests are automatically forwarded
+        \\if not acted upon, preventing client timeouts during debugging.
+        \\
+        \\# Related Actions
+        \\
+        \\    /intercept
+        \\    /forward
+        \\    /drop
+        \\    /forward-all
+        \\    /edit
+        ,
+    },
+    .{
+        .name = "repeater",
+        .aliases = &.{ "replay", "tabs" },
+        .title = "Repeater Workspace",
+        .summary = "Manual request crafting, replay instances, and history",
+        .body =
+        \\# Repeater Workspace
+        \\
+        \\Repeater enables iterative request manipulation and replaying. Each tab
+        \\maintains its own request buffer, response viewer, and execution history.
+        \\
+        \\# Features
+        \\
+        \\- Multiple tabs: Isolate independent testing workflows
+        \\- History: Toggle past replayed requests and responses per tab
+        \\- Raw/Pretty: Toggle raw byte viewing and formatted display
+        \\- Diff: Compare responses across different replayed requests
+        \\- Decompression: Automatic decoding of compressed response bodies
+        \\
+        \\# Key Actions
+        \\
+        \\- Ctrl+Enter or /send to dispatch request
+        \\- /new to create a clean empty tab
+        \\- /history to toggle instance execution history
+        \\- /raw to toggle wire bytes versus decoded body
+        \\
+        \\# Related Actions
+        \\
+        \\    /send
+        \\    /new
+        \\    /history
+        \\    /raw
+        \\    /pretty
+        \\    /diff
+        ,
+    },
+    .{
+        .name = "fuzzer",
+        .aliases = &.{ "attack", "fuzz" },
+        .title = "Fuzzer Resilience Engine",
+        .summary = "Automated parameter injection and service resilience testing",
+        .body =
+        \\# Fuzzer Engine
+        \\
+        \\Charon includes an integrated fuzzer for testing web application resilience
+        \\against malformed, unexpected, or high-volume parameter injections.
+        \\
+        \\# Attack Modes
+        \\
+        \\- Sniper: Replaces marked positions one by one using a single payload set
+        \\- Battering Ram: Injects the identical payload into all positions simultaneously
+        \\
+        \\# Workflow
+        \\
+        \\1. Clone request from Proxy or Repeater into Fuzzer Template pane
+        \\2. Set insertion markers around parameters using visual selection or §
+        \\3. Select attack mode and load wordlist file or generate payloads
+        \\4. Configure worker concurrency and optional per-request delay
+        \\5. Start attack and inspect streaming results in the Results table
+        \\
+        \\# Controls
+        \\
+        \\    /start
+        \\    /pause
+        \\    /resume
+        \\    /cancel
+        ,
+    },
+    .{
+        .name = "payloads",
+        .aliases = &.{ "wordlist", "markers" },
+        .title = "Payload Sources and Positions",
+        .summary = "Configuring injection markers, wordlists, and generators",
+        .body =
+        \\# Injection Markers
+        \\
+        \\Parameters to fuzz are delimited by marker characters (§). You can toggle
+        \\markers around selected text or type them directly into the request template.
+        \\
+        \\# Wordlist Sources
+        \\
+        \\- Simple Wordlist: Plain text file with one payload per line
+        \\- Character Set:   Permutations of alphanumeric or custom symbols
+        \\- Number Range:    Sequential integers with step and format padding
+        \\
+        \\# Memory Efficiency
+        \\
+        \\Wordlists are indexed into line offsets rather than loaded wholly into RAM.
+        \\Large dictionary files with millions of entries operate within a fixed
+        \\resident buffer under 256 KiB.
+        \\
+        \\# Related Commands
+        \\
+        \\    /position
+        \\    /positions clear
+        \\    /positions validate
+        \\    /payloads <source>
+        ,
+    },
+    .{
+        .name = "results",
+        .aliases = &.{ "spool", "table" },
+        .title = "Fuzzer Results Table",
+        .summary = "Managing, inspecting, filtering, and sorting attack responses",
+        .body =
+        \\# Results Table
+        \\
+        \\Attack responses stream directly into an append-only disk spool with a memory
+        \\cache window. Millions of results can be indexed without exhausting heap.
+        \\
+        \\# Metrics Tracked
+        \\
+        \\- Status Code: HTTP status returned by target
+        \\- Response Length: Byte count of response headers and body
+        \\- Duration: Round-trip response time in milliseconds
+        \\- Errors: Transport failures, timeouts, and connection drops
+        \\
+        \\# Sorting and Filtering
+        \\
+        \\Use the sort command or column header shortcuts to sort results by status,
+        \\duration, or size to identify anomalies and potential vulnerabilities.
+        \\
+        \\# Related Commands
+        \\
+        \\    /sort <column> [asc|desc]
+        ,
+    },
+    .{
+        .name = "visual",
+        .aliases = &.{ "select", "yank" },
+        .title = "Visual Selection Mode",
+        .summary = "Vim-style text selection and clipboard copying",
+        .body =
+        \\# Visual Modes
+        \\
+        \\Charon provides modal text selection across all request and response viewers:
+        \\
+        \\- Character Visual ('v'): Select text character by character
+        \\- Line Visual ('V'):      Select whole lines
+        \\
+        \\# Navigation in Visual Mode
+        \\
+        \\All standard Vim motions operate while in visual mode:
+        \\
+        \\- h/j/k/l: Move cursor left, down, up, right
+        \\- w/b:     Jump word forward, backward
+        \\- 0/$:     Jump to start, end of line
+        \\- g/G:     Jump to top, bottom of document
+        \\
+        \\# Copying Text
+        \\
+        \\Press 'y' to copy the active selection to system clipboard via OSC 52.
+        \\
+        \\# Related Actions
+        \\
+        \\    /yank
+        ,
+    },
+    .{
+        .name = "commands",
+        .aliases = &.{ "dock", "actions" },
+        .title = "Command Dock and Actions",
+        .summary = "Using ex-commands with ':' and contextual actions with '/'",
+        .body =
+        \\# Command Dock
+        \\
+        \\The command dock at the bottom of the screen offers two operational modes:
+        \\
+        \\# Action Mode ('/')
+        \\
+        \\Press '/' to open the action dock. Actions execute contextual operations
+        \\relevant to the active workspace (e.g., /forward, /send, /start).
+        \\Type to filter suggestions, use Tab or Up/Down to choose, Enter to run.
+        \\
+        \\# Command Mode (':')
+        \\
+        \\Press ':' to open the ex-command dock. Commands configure settings, export
+        \\files, filter traffic, and manage application state (e.g., :help, :quit).
+        \\
+        \\# Command History
+        \\
+        \\Use Up and Down arrow keys in the dock to navigate through command history.
+        \\Press Escape to cancel the dock without executing.
+        ,
+    },
+    .{
+        .name = "filter",
+        .aliases = &.{ "query", "history-filter" },
+        .title = "History Predicate Filtering",
+        .summary = "Non-destructive view-only filtering of captured exchanges",
+        .body =
+        \\# History Filter
+        \\
+        \\The filter predicate narrows the visible exchanges in the Proxy history table
+        \\without deleting records or altering session store data.
+        \\
+        \\# Fields and Operators
+        \\
+        \\- host:         host=*.api.com, host!=static.test, host~^api[0-9]+
+        \\- method:       method=GET, method!=POST
+        \\- status:       status=200, status=400..499, status!=500
+        \\- content_type: content_type=json, content_type=html, content_type=form
+        \\- path:         path=/v1/login, path~^/admin/.*
+        \\- error_state:  error_state=true, error_state=false
+        \\
+        \\# Commands
+        \\
+        \\    :filter <expression>
+        \\    :filter clear
+        \\    /filter <expression>
+        ,
+    },
+    .{
+        .name = "scope",
+        .aliases = &.{ "target", "include", "exclude" },
+        .title = "Target Capture Scope",
+        .summary = "Pre-capture include/exclude rules and CONNECT tunneling",
+        .body =
+        \\# Capture Scope
+        \\
+        \\Scope rules determine whether incoming traffic is captured into SessionStore
+        \\or forwarded transparently before identity allocation.
+        \\
+        \\# Precedence
+        \\
+        \\- Exclude rules always win over include rules
+        \\- When include rules exist, only matching hosts are captured
+        \\- When include rules are empty, all hosts are captured unless excluded
+        \\
+        \\# Out-of-Scope Forwarding
+        \\
+        \\- Plain HTTP: Forwarded upstream without allocating an ExchangeId or Event
+        \\- HTTPS CONNECT: Returns 200 and transitions into byte-transparent TCP tunnel
+        \\  without certificate forging, TLS termination, or byte inspection
+        \\
+        \\# Commands
+        \\
+        \\    :scope add [include|exclude] <pattern>
+        \\    :scope remove [include|exclude] <pattern>
+        \\    :scope clear <include|exclude|all>
+        \\    :scope list
+        ,
+    },
+    .{
+        .name = "themes",
+        .aliases = &.{ "colors", "style" },
+        .title = "Themes and Color Modes",
+        .summary = "Semantic color tokens, TrueColor, and 16-color ANSI support",
+        .body =
+        \\# Color System
+        \\
+        \\Charon uses semantic design tokens mapped to 24-bit TrueColor RGB palettes
+        \\with automatic detection and high-contrast 16-color ANSI fallbacks.
+        \\
+        \\# Built-In Themes
+        \\
+        \\- default: High-contrast dark theme optimized for terminals
+        \\- light:   Crisp light background for bright environments
+        \\- dracula: Classic purple and pink syntax styling
+        \\- nord:    Cool arctic blue palette
+        \\- solarized: Low-contrast designer palette
+        \\
+        \\# Commands
+        \\
+        \\    :theme <name>
+        \\    :set ui.theme <name>
+        \\    :set ui.color_mode <auto|truecolor|ansi16>
+        ,
+    },
+    .{
+        .name = "decompression",
+        .aliases = &.{ "brotli", "gzip", "deflate" },
+        .title = "Response Decompression",
+        .summary = "Transparent on-demand decoding of gzip, deflate, and Brotli",
+        .body =
+        \\# Response Decompression
+        \\
+        \\Responses encoded with gzip, deflate, or Brotli are captured verbatim on
+        \\the wire, preserving exact byte integrity for security analysis.
+        \\
+        \\# Viewing Modes
+        \\
+        \\- Decoded View: Body is decompressed on demand and rendered in viewer
+        \\- Wire View:    Displays raw compressed payload bytes as transmitted
+        \\
+        \\# Toggle Action
+        \\
+        \\Use the /raw action in Proxy or Repeater response pane to toggle between
+        \\decompressed content and raw wire bytes.
+        \\
+        \\# Commands
+        \\
+        \\    /raw
+        ,
+    },
+    .{
+        .name = "config",
+        .aliases = &.{ "options", "toml", "reload" },
+        .title = "Configuration and Live Reload",
+        .summary = "TOML configuration file, CLI overrides, and SIGHUP reload",
+        .body =
+        \\# Configuration File
+        \\
+        \\Charon loads settings from ~/.config/charon/config.toml or the file
+        \\specified by the --config command-line option.
+        \\
+        \\# Key Sections
+        \\
+        \\- [proxy]:     Listening host, port, and maximum concurrent connections
+        \\- [tls]:       Root CA certificate and key paths, upstream TLS validation
+        \\- [intercept]: Default enabled state, queue capacity, auto-forward timeout
+        \\- [scope]:     Default include and exclude host pattern lists
+        \\- [ui]:        Theme name, color mode, and layout preferences
+        \\
+        \\# Live Reload
+        \\
+        \\Send SIGHUP to the Charon process to trigger a transactional reload:
+        \\
+        \\    kill -HUP <pid>
+        \\
+        \\Invalid configuration changes are rejected without dropping connections.
+        ,
+    },
+    .{
+        .name = "export",
+        .aliases = &.{ "har", "jsonl", "save" },
+        .title = "Session Exporting",
+        .summary = "Exporting captured HTTP exchanges to HAR and JSONL formats",
+        .body =
+        \\# Session Export
+        \\
+        \\Captured sessions can be exported to standard formats for analysis, sharing,
+        \\or offline automated testing.
+        \\
+        \\# Formats Supported
+        \\
+        \\- HAR (HTTP Archive v1.2): Standard format compatible with browsers
+        \\- JSONL: Line-delimited JSON objects for streaming pipelines and jq
+        \\
+        \\# Atomic Writes
+        \\
+        \\Export files are written to temporary files and atomically renamed upon
+        \\successful completion, preventing corrupted partial files.
+        \\
+        \\# Commands
+        \\
+        \\    :export har <filename>
+        \\    :export jsonl <filename>
+        \\    :write <filename>
+        ,
+    },
+    .{
+        .name = "clipboard",
+        .aliases = &.{ "osc52", "copy" },
+        .title = "Clipboard Integration",
+        .summary = "OSC 52 terminal clipboard copy integration",
+        .body =
+        \\# Clipboard Architecture
+        \\
+        \\Charon copies text directly to your system clipboard using the standard
+        \\ANSI OSC 52 escape sequence supported by modern terminal emulators.
+        \\
+        \\# Features
+        \\
+        \\- Works over SSH and inside tmux without external clipboard utilities
+        \\- Large copy payloads are chunked safely through bounded write buffers
+        \\- Visual mode 'y' copies active selection
+        \\- /yank action in command dock copies focused pane content
+        \\
+        \\# Fallback
+        \\
+        \\If the terminal does not support OSC 52, yanked text remains stored in
+        \\the internal Charon register for in-app navigation and search.
+        ,
+    },
+    .{
+        .name = "keys",
+        .aliases = &.{ "keybindings", "shortcuts", "vim" },
+        .title = "Keyboard Navigation and Shortcuts",
+        .summary = "Vim motions, pane cycling, workspace switching, and hotkeys",
+        .body =
+        \\# Workspaces
+        \\
+        \\- 1..5:        Switch to Dashboard, Proxy, Repeater, Fuzzer, Settings
+        \\- Ctrl+6:      Toggle between current and previous workspace
+        \\
+        \\# Navigation
+        \\
+        \\- j/k:         Move down / up in tables and lists
+        \\- h/l:         Move left / right or scroll horizontally
+        \\- g/G:         Jump to first / last line
+        \\- Ctrl+D / U:  Scroll half page down / up
+        \\- Tab:         Cycle forward through panes in active workspace
+        \\- Shift+Tab:   Cycle backward through panes in active workspace
+        \\- Ctrl+W + dir:Move focus in specified direction (h/j/k/l)
+        \\
+        \\# Search
+        \\
+        \\- /find <q>:   Search within current pane or history table
+        \\- n / N:       Jump to next / previous search match
+        ,
+    },
+    .{
+        .name = "security",
+        .aliases = &.{ "tls", "ca", "certs" },
+        .title = "Security Architecture",
+        .summary = "Local Root CA authority, leaf certificate forging, and safety",
+        .body =
+        \\# Security Model
+        \\
+        \\Charon generates a unique, local Root Certificate Authority (CA) upon first
+        \\run, stored with 0600 file permissions in ~/.local/share/charon/.
+        \\
+        \\# Certificate Forging
+        \\
+        \\- Leaf certificates are dynamically forged with exact Subject Alternative
+        \\  Names (SANs) extracted from client TLS ClientHello SNI
+        \\- Certificates are cached in memory for rapid repeated connections
+        \\- CA private keys never leave local host memory or storage
+        \\
+        \\# Out-of-Scope Isolation
+        \\
+        \\Out-of-scope HTTPS CONNECT requests bypass TLS termination entirely,
+        \\guaranteeing that untargeted connections (e.g. banking, personal traffic)
+        \\are never decrypted or inspected.
+        \\
+        \\# Commands
+        \\
+        \\    :ca install
+        \\    :ca regen
+        ,
+    },
+};
+
+pub const TOPIC_ACTIONS = [_]TopicActions{
+    .{
+        .topic_name = "index",
+        .actions = &.{ .help, .app_quit },
+    },
+    .{
+        .topic_name = "proxy",
+        .actions = &.{ .proxy_open_repeater, .fuzzer_open_from_proxy, .sessions_clear, .proxy_port },
+    },
+    .{
+        .topic_name = "intercept",
+        .actions = &.{ .intercept_toggle, .intercept_forward, .intercept_drop, .intercept_forward_all, .intercept_edit, .intercept_previous, .intercept_next },
+    },
+    .{
+        .topic_name = "repeater",
+        .actions = &.{ .repeater_send, .repeater_new, .repeater_history, .toggle_raw, .repeater_pretty, .repeater_diff, .repeater_redirects },
+    },
+    .{
+        .topic_name = "fuzzer",
+        .actions = &.{ .fuzzer_start, .fuzzer_pause, .fuzzer_resume, .fuzzer_cancel },
+    },
+    .{
+        .topic_name = "payloads",
+        .actions = &.{ .fuzzer_mark_position, .fuzzer_clear_positions, .fuzzer_validate_positions, .fuzzer_load_wordlist },
+    },
+    .{
+        .topic_name = "results",
+        .actions = &.{.fuzzer_sort},
+    },
+    .{
+        .topic_name = "visual",
+        .actions = &.{.yank},
+    },
+    .{
+        .topic_name = "commands",
+        .actions = &.{ .help, .app_quit },
+    },
+    .{
+        .topic_name = "filter",
+        .actions = &.{ .proxy_filter, .global_filter },
+    },
+    .{
+        .topic_name = "scope",
+        .actions = &.{ .proxy_scope, .scope_add, .scope_remove, .scope_clear, .scope_list },
+    },
+    .{
+        .topic_name = "themes",
+        .actions = &.{.theme_select},
+    },
+    .{
+        .topic_name = "decompression",
+        .actions = &.{.toggle_raw},
+    },
+    .{
+        .topic_name = "config",
+        .actions = &.{.config_set},
+    },
+    .{
+        .topic_name = "export",
+        .actions = &.{ .export_write, .export_har, .export_jsonl },
+    },
+    .{
+        .topic_name = "clipboard",
+        .actions = &.{.yank},
+    },
+    .{
+        .topic_name = "keys",
+        .actions = &.{.proxy_find},
+    },
+    .{
+        .topic_name = "security",
+        .actions = &.{ .ca_install, .ca_regen },
+    },
+};

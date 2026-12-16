@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, feature/* ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.14.0
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.14.0
+
+      - name: Verify Zig version
+        run: zig version
+
+      - name: Run unit tests
+        run: zig build test
+
+      - name: Build Debug executable
+        run: zig build
+
+      - name: Build ReleaseSafe executable
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Check binary size
+        run: |
+          DEBUG_SIZE=$(stat -c%s zig-out/bin/charon)
+          echo "Debug binary size: $DEBUG_SIZE bytes"
+          if [ $DEBUG_SIZE -gt 2097152 ]; then
+            echo "Warning: Debug binary exceeds 2 MB"
+          fi

@@ -1,0 +1,378 @@
+const std = @import("std");
+const app_mod = @import("app.zig");
+const view_mod = @import("view.zig");
+const terminal_mod = @import("terminal.zig");
+const cells = @import("cells.zig");
+const Event = @import("../event/event.zig").Event;
+
+const App = app_mod.App;
+const ANSI = view_mod.ANSI;
+const formatSize = view_mod.formatSize;
+const renderFrame = view_mod.renderFrame;
+fn visibleRowWidth(row: []const u8) usize {
+    var plain: [4096]u8 = undefined;
+    var plain_len: usize = 0;
+    var i: usize = 0;
+    while (i < row.len) {
+        if (row[i] == 0x1b and i + 1 < row.len and row[i + 1] == '[') {
+            i += 2;
+            while (i < row.len) : (i += 1) {
+                if (row[i] >= 0x40 and row[i] <= 0x7e) {
+                    i += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        plain[plain_len] = row[i];
+        plain_len += 1;
+        i += 1;
+    }
+    return cells.width(plain[0..plain_len]);
+}
+
+fn expectExactFrameSize(frame: []const u8, expected_width: usize, expected_rows: usize) !void {
+    var rows = std.mem.splitSequence(u8, frame, "\r\n");
+    var count: usize = 0;
+    while (rows.next()) |row| {
+        if (count == expected_rows and row.len == 0) break;
+        const actual_width = visibleRowWidth(row);
+        if (actual_width != expected_width) {
+            std.debug.print("frame row {d}: expected {d} cells, got {d}\n", .{ count + 1, expected_width, actual_width });
+        }
+        try std.testing.expectEqual(expected_width, actual_width);
+        count += 1;
+    }
+    try std.testing.expectEqual(expected_rows, count);
+}
+
+test "TUI App navigation updates selection and scroll" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+
+    // Populate mock events
+    var i: usize = 0;
+    while (i < 30) : (i += 1) {
+        var ev = Event.init();
+        ev.id = i;
+        ev.setMethod("GET");
+        ev.setHost("example.com");
+        ev.setPath("/test");
+        ev.status = 200;
+        try app.events.append(ev);
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), app.selected_index);
+    app.handleKey(.{ .key = .char, .ch = 'j' });
+    try std.testing.expectEqual(@as(usize, 1), app.selected_index);
+    app.handleKey(.{ .key = .down });
+    try std.testing.expectEqual(@as(usize, 2), app.selected_index);
+    app.handleKey(.{ .key = .up });
+    try std.testing.expectEqual(@as(usize, 1), app.selected_index);
+    app.handleKey(.{ .key = .char, .ch = 'G' });
+    try std.testing.expectEqual(@as(usize, 29), app.selected_index);
+    app.handleKey(.{ .key = .char, .ch = 'g' });
+    app.handleKey(.{ .key = .char, .ch = 'g' });
+    try std.testing.expectEqual(@as(usize, 0), app.selected_index);
+}
+
+test "Quit handling requires :q or Ctrl-C" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+
+    app.handleKey(.{ .key = .char, .ch = 'q' });
+    try std.testing.expect(!app.should_quit);
+
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    app.handleKey(.{ .key = .char, .ch = 'q' });
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expect(app.should_quit);
+
+    app.should_quit = false;
+    app.handleKey(.{ .key = .ctrl_c });
+    try std.testing.expect(app.should_quit);
+}
+
+test "Repeater focus is scoped and request editor enters Insert mode" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+
+    // Workspace switching must not carry Proxy's History pane into Repeater.
+    app.handleKey(.{ .key = .char, .ch = '3' });
+    try std.testing.expectEqual(@import("tab_bar.zig").Tab.repeater, app.active_tab);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.request, app.focus_ring.active());
+
+    // A physical Tab event cycles only the two Repeater panes.
+    app.handleKey(.{ .key = .tab, .ch = '\t' });
+    try std.testing.expectEqual(@import("pane.zig").PaneType.response, app.focus_ring.active());
+    app.handleKey(.{ .key = .tab, .ch = '\t' });
+    try std.testing.expectEqual(@import("pane.zig").PaneType.request, app.focus_ring.active());
+
+    // Editing through the public input dispatcher changes the selected tab's
+    // owned request buffer and Escape returns to Normal mode.
+    app.handleKey(.{ .key = .char, .ch = 'e' });
+    try std.testing.expectEqual(@import("vim.zig").Mode.insert, app.mode);
+    app.handleKey(.{ .key = .char, .ch = 'X' });
+    const editor = app.getActiveEditor().?;
+    try std.testing.expect(editor.dirty);
+    const bytes = try editor.document.buffer.toOwnedSlice(allocator);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("XGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", bytes);
+    app.handleKey(.{ .key = .escape });
+    try std.testing.expectEqual(@import("vim.zig").Mode.normal, app.mode);
+}
+
+test "focus input is ignored by workspaces without panes" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+
+    app.handleKey(.{ .key = .char, .ch = '1' });
+    const original = app.focus_ring.active();
+    app.handleKey(.{ .key = .tab, .ch = '\t' });
+    app.handleKey(.{ .key = .char, .ch = 'w', .modifiers = .{ .ctrl = true } });
+    app.handleKey(.{ .key = .char, .ch = 'l' });
+    try std.testing.expectEqual(original, app.focus_ring.active());
+}
+test "View renderFrame writes valid ANSI without panic" {
+    var buffer: [16384]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buffer);
+    const writer = fbs.writer();
+
+    var sample_events: [2]Event = undefined;
+    sample_events[0] = Event.init();
+    sample_events[0].id = 1;
+    sample_events[0].setMethod("GET");
+    sample_events[0].setHost("example.com");
+    sample_events[0].setPath("/index.html");
+    sample_events[0].status = 200;
+    sample_events[0].res_body_len = 1024;
+
+    sample_events[1] = Event.init();
+    sample_events[1].id = 2;
+    sample_events[1].setMethod("POST");
+    sample_events[1].setHost("api.example.com");
+    sample_events[1].setPath("/submit");
+    sample_events[1].status = 500;
+    sample_events[1].res_body_len = 500;
+
+    try renderFrame(writer, 120, 24, 8080, &sample_events, 0, 0);
+    const written = fbs.getWritten();
+    try std.testing.expect(written.len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, written, "CHARON") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "8080") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "example.com") != null);
+}
+
+test "renderer emits exact compact and full terminal dimensions" {
+    var sample = Event.init();
+    sample.id = 42;
+    sample.setMethod("CONNECT");
+    sample.setHost("an-intentionally-very-long-subdomain-for-clipping.example.com");
+    sample.setPath("/an/intentionally/very/long/path/that/must/not/wrap/across/terminal/rows?query=value");
+    sample.status = 200;
+    sample.res_body_len = 8192;
+    var events = [_]Event{sample};
+
+    const dimensions = [_][2]u16{ .{ 80, 24 }, .{ 120, 30 } };
+    for (dimensions) |size| {
+        var buffer: [131072]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buffer);
+        try renderFrame(fbs.writer(), size[0], size[1], 8080, &events, 0, 0);
+        try expectExactFrameSize(fbs.getWritten(), size[0], size[1]);
+    }
+}
+
+test "formatSize formatting utility" {
+    var buf: [16]u8 = undefined;
+
+    try std.testing.expectEqualStrings("500B", formatSize(&buf, 500));
+    try std.testing.expectEqualStrings("1.0K", formatSize(&buf, 1024));
+    try std.testing.expectEqualStrings("1.5K", formatSize(&buf, 1536));
+    try std.testing.expectEqualStrings("2.0M", formatSize(&buf, 2 * 1024 * 1024));
+}
+
+test "statusColor helper" {
+    try std.testing.expectEqualStrings(ANSI.FG_GREEN, ANSI.statusColor(200));
+    try std.testing.expectEqualStrings(ANSI.FG_CYAN, ANSI.statusColor(302));
+    try std.testing.expectEqualStrings(ANSI.FG_YELLOW, ANSI.statusColor(404));
+    try std.testing.expectEqualStrings(ANSI.FG_RED, ANSI.statusColor(500));
+    try std.testing.expectEqualStrings(ANSI.FG_YELLOW, ANSI.statusColor(null));
+}
+
+test "TUI App: filter rebuild, selection preservation, and clear" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+
+    // Populate mock events: 1 (200), 2 (404), 3 (200), 4 (500), 5 (200)
+    const statuses = [_]u16{ 200, 404, 200, 500, 200 };
+    for (statuses, 1..) |st, id| {
+        var ev = Event.init();
+        ev.id = id;
+        ev.setMethod("GET");
+        ev.setHost("api.test");
+        ev.setPath("/item");
+        ev.status = st;
+        try app.events.append(ev);
+    }
+
+    try std.testing.expectEqual(@as(usize, 5), app.getVisibleCount());
+
+    // Select index 1 (ID 2 with status 404)
+    app.selected_index = 1;
+    try std.testing.expectEqual(@as(?u64, 2), app.getSelectedExchangeId());
+
+    // Apply filter: status=200
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    const filter_cmd = ":filter status=200";
+    for (filter_cmd[1..]) |c| {
+        app.handleKey(.{ .key = .char, .ch = c });
+    }
+    app.handleKey(.{ .key = .enter });
+
+    // Step rebuild in tick
+    app.tick();
+
+    // Visible should now be [1, 3, 5] (count 3)
+    try std.testing.expectEqual(@as(usize, 3), app.getVisibleCount());
+    const vis = app.getVisibleEvents();
+    try std.testing.expectEqual(@as(u64, 1), vis[0].id);
+    try std.testing.expectEqual(@as(u64, 3), vis[1].id);
+    try std.testing.expectEqual(@as(u64, 5), vis[2].id);
+
+    // ID 2 was filtered out -> next higher visible ID is 3 (at index 1)
+    try std.testing.expectEqual(@as(?u64, 3), app.getSelectedExchangeId());
+    try std.testing.expectEqual(@as(usize, 1), app.selected_index);
+
+    // Filter clear
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    const clear_cmd = ":filter clear";
+    for (clear_cmd[1..]) |c| {
+        app.handleKey(.{ .key = .char, .ch = c });
+    }
+    app.handleKey(.{ .key = .enter });
+    app.tick();
+
+    try std.testing.expectEqual(@as(usize, 5), app.getVisibleCount());
+    try std.testing.expect(app.active_filter == null);
+}
+
+test "TUI App: scope commands add, remove, list, clear" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+
+    // 1. :scope add *.example.com
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    const cmd1 = ":scope add *.example.com";
+    for (cmd1[1..]) |c| {
+        app.handleKey(.{ .key = .char, .ch = c });
+    }
+    app.handleKey(.{ .key = .enter });
+
+    try std.testing.expect(app.scope.isInScope("api.example.com"));
+    try std.testing.expect(!app.scope.isInScope("other.com"));
+
+    // 2. :scope add exclude test.example.com
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    const cmd2 = ":scope add exclude test.example.com";
+    for (cmd2[1..]) |c| {
+        app.handleKey(.{ .key = .char, .ch = c });
+    }
+    app.handleKey(.{ .key = .enter });
+
+    try std.testing.expect(!app.scope.isInScope("test.example.com"));
+    try std.testing.expect(app.scope.isInScope("api.example.com"));
+
+    // 3. :scope remove exclude test.example.com
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    const cmd3 = ":scope remove exclude test.example.com";
+    for (cmd3[1..]) |c| {
+        app.handleKey(.{ .key = .char, .ch = c });
+    }
+    app.handleKey(.{ .key = .enter });
+
+    try std.testing.expect(app.scope.isInScope("test.example.com"));
+
+    // 4. :scope clear all
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    const cmd4 = ":scope clear all";
+    for (cmd4[1..]) |c| {
+        app.handleKey(.{ .key = .char, .ch = c });
+    }
+    app.handleKey(.{ .key = .enter });
+
+    try std.testing.expectEqual(@as(usize, 0), app.scope.includes.len);
+    try std.testing.expectEqual(@as(usize, 0), app.scope.excludes.len);
+    // Empty scope includes all
+    try std.testing.expect(app.scope.isInScope("anything.com"));
+}
+
+test "TUI App: help overlay opens, scrolls, searches, and Esc restores focus" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+
+    // Set initial focus to response pane
+    app.focus_ring.set(.response);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.response, app.focus_ring.active());
+
+    // 1. Open help index via :help
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    const cmd1 = ":help";
+    for (cmd1[1..]) |c| {
+        app.handleKey(.{ .key = .char, .ch = c });
+    }
+    app.handleKey(.{ .key = .enter });
+
+    try std.testing.expect(app.help_overlay != null);
+    try std.testing.expectEqualStrings("index", app.help_overlay.?.topic.name);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.response, app.help_overlay.?.previous_pane);
+    try std.testing.expectEqual(@as(usize, 0), app.help_overlay.?.scroll_offset);
+
+    // 2. Scroll down and up
+    app.handleKey(.{ .key = .char, .ch = 'j' });
+    try std.testing.expectEqual(@as(usize, 1), app.help_overlay.?.scroll_offset);
+    app.handleKey(.{ .key = .char, .ch = 'k' });
+    try std.testing.expectEqual(@as(usize, 0), app.help_overlay.?.scroll_offset);
+
+    // 3. Jump to bottom and top
+    app.handleKey(.{ .key = .char, .ch = 'G' });
+    try std.testing.expect(app.help_overlay.?.scroll_offset > 0);
+    const bottom_offset = app.help_overlay.?.scroll_offset;
+    _ = bottom_offset;
+    app.handleKey(.{ .key = .char, .ch = 'g' });
+    app.handleKey(.{ .key = .char, .ch = 'g' });
+    try std.testing.expectEqual(@as(usize, 0), app.help_overlay.?.scroll_offset);
+
+    // 4. Open specific topic :help fuzzer
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    const cmd2 = ":help fuzzer";
+    for (cmd2[1..]) |c| {
+        app.handleKey(.{ .key = .char, .ch = c });
+    }
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expect(app.help_overlay != null);
+    try std.testing.expectEqualStrings("fuzzer", app.help_overlay.?.topic.name);
+
+    // 5. Unknown topic returns error and keeps prior view
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    const cmd3 = ":help invalid_topic_xyz";
+    for (cmd3[1..]) |c| {
+        app.handleKey(.{ .key = .char, .ch = c });
+    }
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expect(app.status_message != null);
+    try std.testing.expectEqualStrings("Unknown help topic: invalid_topic_xyz", app.status_message.?);
+    try std.testing.expect(app.help_overlay != null);
+    try std.testing.expectEqualStrings("fuzzer", app.help_overlay.?.topic.name);
+
+    // 6. Escape closes help overlay and restores previous focus
+    app.handleKey(.{ .key = .escape });
+    try std.testing.expect(app.help_overlay == null);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.response, app.focus_ring.active());
+}

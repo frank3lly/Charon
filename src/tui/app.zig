@@ -1,0 +1,3492 @@
+const std = @import("std");
+const posix = std.posix;
+const terminal_mod = @import("terminal.zig");
+const view_mod = @import("view.zig");
+const Event = @import("../event/event.zig").Event;
+const pane_mod = @import("pane.zig");
+const Pane = pane_mod.Pane;
+const PaneType = pane_mod.PaneType;
+const FocusRing = pane_mod.FocusRing;
+const vim = @import("vim.zig");
+const tab_bar = @import("tab_bar.zig");
+const Tab = tab_bar.Tab;
+const action_bar = @import("action_bar.zig");
+const ActionItem = action_bar.ActionItem;
+const command_dock = @import("command_dock.zig");
+const CommandDock = command_dock.CommandDock;
+const search = @import("search.zig");
+const SearchState = search.SearchState;
+
+const Terminal = terminal_mod.Terminal;
+const KeyEvent = terminal_mod.KeyEvent;
+const renderFullFrame = view_mod.renderFullFrame;
+const selection = @import("selection.zig");
+const clipboard = @import("clipboard.zig");
+const editor_mod = @import("editor/mod.zig");
+const Editor = editor_mod.Editor;
+const Viewer = selection.Viewer;
+const VisualKind = selection.VisualKind;
+const VisualSelection = selection.VisualSelection;
+
+pub const HelpOverlay = struct {
+    topic: *const @import("../help/mod.zig").HelpTopic,
+    scroll_offset: usize = 0,
+    previous_pane: @import("pane.zig").PaneType = .history,
+};
+
+pub const App = struct {
+    allocator: std.mem.Allocator,
+    terminal: Terminal,
+    events: std.ArrayList(Event),
+    selected_index: usize = 0,
+    scroll_offset: usize = 0,
+    should_quit: bool = false,
+    port: u16,
+    is_listening: bool = true,
+
+    active_tab: Tab = .proxy,
+    focus_ring: FocusRing = .{},
+    panes: [3]Pane = .{
+        .{ .pane_type = .history, .focused = true },
+        .{ .pane_type = .request, .focused = false },
+        .{ .pane_type = .response, .focused = false },
+    },
+    mode: vim.Mode = .normal,
+    key_accum: vim.KeyAccumulator = .{},
+    dock: CommandDock = CommandDock.init(),
+    search_state: SearchState,
+
+    help_overlay: ?HelpOverlay = null,
+    intercept_controller: ?*@import("../intercept/controller.zig").InterceptController = null,
+    listener: ?*@import("../net/listener.zig").TcpListener = null,
+    session_store: ?*@import("../session/store.zig").SessionStore = null,
+    event_ring: ?*@import("../event/ring_buffer.zig").RingBuffer(1024) = null,
+    status_message: ?[]const u8 = null,
+    diag_msg_buf: [256]u8 = undefined,
+    workspace_label_buf: [32]u8 = undefined,
+    held_editors: std.AutoHashMap(u64, @import("editor/mod.zig").Editor),
+    repeater_manager: ?*@import("../repeater/mod.zig").RepeaterManager = null,
+    repeater_response_scroll_offset: usize = 0,
+    confirmation_prompt: ?ConfirmationType = null,
+    command_history: @import("command.zig").CommandHistory = @import("command.zig").CommandHistory.init(),
+    confirmation_modal: ?@import("command.zig").Confirmation = null,
+    repeater_follow_redirects: bool = false,
+    export_manager: @import("../export/mod.zig").ExportManager,
+    export_status_buf: ?[]u8 = null,
+    config: @import("../config/mod.zig").Config,
+    theme_manager: @import("theme.zig").ThemeManager,
+    fuzzer_controller: ?*@import("../fuzzer/controller.zig").FuzzerController = null,
+    clipboard_output_queue: clipboard.OutputQueue,
+    proxy_request_viewer: selection.Viewer,
+    proxy_response_viewer: selection.Viewer,
+    repeater_response_viewer: selection.Viewer,
+    loaded_proxy_req_ex_id: ?u64 = null,
+    loaded_proxy_res_ex_id: ?u64 = null,
+    loaded_rep_res_id: ?u32 = null,
+    loaded_rep_res_gen: u32 = 0,
+    decompression_service: ?*@import("../decompress/mod.zig").DecompressionService = null,
+    decompression_cache: @import("../decompress/mod.zig").DecompressionCache,
+    proxy_response_show_raw: bool = false,
+    repeater_response_show_raw: bool = false,
+    proxy_is_decoded: bool = false,
+    repeater_is_decoded: bool = false,
+    proxy_decoded_header_buf: [64]u8 = undefined,
+    proxy_decoded_header_len: usize = 0,
+    repeater_decoded_header_buf: [64]u8 = undefined,
+    repeater_decoded_header_len: usize = 0,
+    active_decode_generation: u64 = 0,
+    proxy_decoded_response: ?[]u8 = null,
+    repeater_decoded_response: ?[]u8 = null,
+
+    // Scope & Filter (Spec 310)
+    scope: @import("../scope/mod.zig").Scope,
+    active_filter: ?@import("../filter/mod.zig").CompiledFilter = null,
+    visible_exchange_ids: std.ArrayList(u64),
+    visible_events: std.ArrayList(Event),
+    filter_generation: u64 = 0,
+    filter_rebuild_generation: u64 = 0,
+    filter_rebuild_in_progress: bool = false,
+    filter_rebuild_idx: usize = 0,
+    filter_rebuild_candidate: std.ArrayList(u64),
+    filter_total_sessions: usize = 0,
+    filter_rebuild_prev_selected_id: ?u64 = null,
+
+    pub const ConfirmationType = enum {
+        discard_unsent_edits,
+        cancel_active_send,
+        replace_unsent_edits,
+    };
+
+    pub fn init(allocator: std.mem.Allocator, port: u16) !App {
+        var fuzzer_ctrl: ?*@import("../fuzzer/controller.zig").FuzzerController = null;
+        if (allocator.create(@import("../fuzzer/controller.zig").FuzzerController)) |fc| {
+            if (@import("../fuzzer/controller.zig").FuzzerController.init(allocator)) |inited| {
+                fc.* = inited;
+                fuzzer_ctrl = fc;
+            } else |_| {
+                allocator.destroy(fc);
+            }
+        } else |_| {}
+
+        const clip_q = clipboard.OutputQueue.init(allocator);
+        var proxy_req_v = try selection.Viewer.init(allocator, "");
+        errdefer proxy_req_v.deinit();
+        var proxy_res_v = try selection.Viewer.init(allocator, "");
+        errdefer proxy_res_v.deinit();
+        var rep_res_v = try selection.Viewer.init(allocator, "");
+        errdefer rep_res_v.deinit();
+
+        var cfg = try @import("../config/mod.zig").Config.initDefault(allocator);
+        errdefer cfg.deinit();
+
+        const theme_mod = @import("theme.zig");
+        const theme_mode = theme_mod.ColorMode.fromString(cfg.ui.color_mode) orelse .auto;
+        var theme_mgr = try theme_mod.ThemeManager.init(allocator, cfg.ui.theme, theme_mode);
+        errdefer theme_mgr.deinit(allocator);
+
+        var app_scope = @import("../scope/mod.zig").Scope.initFromConfig(allocator, cfg.scope) catch @import("../scope/mod.zig").Scope.init(allocator);
+        errdefer app_scope.deinit();
+
+        return .{
+            .allocator = allocator,
+            .terminal = try Terminal.init(),
+            .events = std.ArrayList(Event).init(allocator),
+            .selected_index = 0,
+            .scroll_offset = 0,
+            .should_quit = false,
+            .port = port,
+            .is_listening = true,
+            .active_tab = .proxy,
+            .focus_ring = .{},
+            .panes = .{
+                .{ .pane_type = .history, .focused = true },
+                .{ .pane_type = .request, .focused = false },
+                .{ .pane_type = .response, .focused = false },
+            },
+            .mode = .normal,
+            .key_accum = .{},
+            .dock = CommandDock.init(),
+            .search_state = SearchState.init(allocator),
+            .intercept_controller = null,
+            .listener = null,
+            .session_store = null,
+            .event_ring = null,
+            .status_message = null,
+            .diag_msg_buf = undefined,
+            .workspace_label_buf = undefined,
+            .held_editors = std.AutoHashMap(u64, @import("editor/mod.zig").Editor).init(allocator),
+            .repeater_manager = @import("../repeater/mod.zig").RepeaterManager.init(allocator) catch null,
+            .repeater_response_scroll_offset = 0,
+            .confirmation_prompt = null,
+            .export_manager = @import("../export/mod.zig").ExportManager.init(allocator),
+            .export_status_buf = null,
+            .config = cfg,
+            .theme_manager = theme_mgr,
+            .fuzzer_controller = fuzzer_ctrl,
+            .clipboard_output_queue = clip_q,
+            .proxy_request_viewer = proxy_req_v,
+            .proxy_response_viewer = proxy_res_v,
+            .repeater_response_viewer = rep_res_v,
+            .loaded_proxy_req_ex_id = null,
+            .loaded_proxy_res_ex_id = null,
+            .loaded_rep_res_id = null,
+            .loaded_rep_res_gen = 0,
+            .decompression_service = if (cfg.decompression.enabled) @import("../decompress/mod.zig").DecompressionService.init(allocator) catch null else null,
+            .decompression_cache = @import("../decompress/mod.zig").DecompressionCache.init(allocator, cfg.decompression.cache_bytes),
+            .proxy_response_show_raw = false,
+            .repeater_response_show_raw = false,
+            .proxy_is_decoded = false,
+            .repeater_is_decoded = false,
+            .proxy_decoded_header_len = 0,
+            .repeater_decoded_header_len = 0,
+            .active_decode_generation = 0,
+            .proxy_decoded_response = null,
+            .repeater_decoded_response = null,
+            .scope = app_scope,
+            .active_filter = null,
+            .visible_exchange_ids = std.ArrayList(u64).init(allocator),
+            .visible_events = std.ArrayList(Event).init(allocator),
+            .filter_generation = 0,
+            .filter_rebuild_generation = 0,
+            .filter_rebuild_in_progress = false,
+            .filter_rebuild_idx = 0,
+            .filter_rebuild_candidate = std.ArrayList(u64).init(allocator),
+            .filter_total_sessions = 0,
+        };
+    }
+
+    pub fn deinit(self: *App) void {
+        self.scope.deinit();
+        if (self.active_filter) |*f| f.deinit();
+        self.visible_exchange_ids.deinit();
+        self.visible_events.deinit();
+        self.filter_rebuild_candidate.deinit();
+        if (self.decompression_service) |svc| {
+            svc.shutdown();
+            self.decompression_service = null;
+        }
+        self.decompression_cache.deinit();
+        self.terminal.disableRawMode();
+        self.events.deinit();
+        self.search_state.deinit();
+        var it = self.held_editors.valueIterator();
+        while (it.next()) |ed| {
+            ed.deinit();
+        }
+        self.held_editors.deinit();
+        if (self.repeater_manager) |mgr| {
+            mgr.deinit();
+            self.repeater_manager = null;
+        }
+        if (self.export_status_buf) |buf| {
+            self.allocator.free(buf);
+            self.export_status_buf = null;
+        }
+        if (self.fuzzer_controller) |fc| {
+            fc.deinit();
+            self.allocator.destroy(fc);
+            self.fuzzer_controller = null;
+        }
+        self.clipboard_output_queue.deinit();
+        self.proxy_request_viewer.deinit();
+        self.proxy_response_viewer.deinit();
+        self.repeater_response_viewer.deinit();
+        self.export_manager.deinit();
+        self.theme_manager.deinit(self.allocator);
+        if (self.proxy_decoded_response) |buf| {
+            self.allocator.free(buf);
+            self.proxy_decoded_response = null;
+        }
+        if (self.repeater_decoded_response) |buf| {
+            self.allocator.free(buf);
+            self.repeater_decoded_response = null;
+        }
+        self.config.deinit();
+    }
+
+    pub fn getActiveEditor(self: *App) ?*@import("editor/mod.zig").Editor {
+        if (self.active_tab == .repeater) {
+            if (self.repeater_manager) |mgr| {
+                if (mgr.getSelectedTab()) |tab| {
+                    return &tab.editor;
+                }
+            }
+            return null;
+        }
+        if (self.active_tab == .fuzzer) {
+            if (self.fuzzer_controller) |ctrl| {
+                if (ctrl.model.active_pane == .template) {
+                    return &ctrl.model.editor;
+                }
+            }
+            return null;
+        }
+        if (self.intercept_controller) |ctrl| {
+            if (ctrl.queue.len > 0) {
+                if (ctrl.queue.peek(ctrl.selected_queue_index)) |held| {
+                    return self.held_editors.getPtr(held.request.exchange_id);
+                }
+            }
+        }
+        return null;
+    }
+
+    pub const ActiveTextPane = union(enum) {
+        editor: *Editor,
+        viewer: *Viewer,
+
+        pub fn startVisual(self: ActiveTextPane, kind: VisualKind) void {
+            switch (self) {
+                .editor => |ed| ed.startVisual(kind),
+                .viewer => |v| v.startVisual(kind),
+            }
+        }
+
+        pub fn clearVisual(self: ActiveTextPane) void {
+            switch (self) {
+                .editor => |ed| ed.clearVisual(),
+                .viewer => |v| v.clearVisual(),
+            }
+        }
+
+        pub fn isVisualActive(self: ActiveTextPane) bool {
+            return switch (self) {
+                .editor => |ed| ed.isVisualActive(),
+                .viewer => |v| v.isVisualActive(),
+            };
+        }
+
+        pub fn setVisualKind(self: ActiveTextPane, kind: VisualKind) void {
+            switch (self) {
+                .editor => |ed| if (ed.selection) |*s| {
+                    s.kind = kind;
+                },
+                .viewer => |v| if (v.selection) |*s| {
+                    s.kind = kind;
+                },
+            }
+        }
+
+        pub fn getVisualRange(self: ActiveTextPane) ?selection.Range {
+            return switch (self) {
+                .editor => |ed| ed.getVisualRange(),
+                .viewer => |v| v.getVisualRange(),
+            };
+        }
+
+        pub fn getSelection(self: ActiveTextPane) ?VisualSelection {
+            return switch (self) {
+                .editor => |ed| ed.selection,
+                .viewer => |v| v.selection,
+            };
+        }
+
+        pub fn getDocument(self: ActiveTextPane) *const editor_mod.Document {
+            return switch (self) {
+                .editor => |ed| &ed.document,
+                .viewer => |v| &v.document,
+            };
+        }
+
+        pub fn applyAction(
+            self: ActiveTextPane,
+            action: @import("editor/editor.zig").EditAction,
+            vp_lines: usize,
+            vp_cols: usize,
+        ) void {
+            switch (self) {
+                .editor => |ed| {
+                    _ = ed.applyAction(action, vp_lines, vp_cols) catch false;
+                },
+                .viewer => |v| {
+                    v.applyAction(action, vp_lines, vp_cols);
+                },
+            }
+        }
+    };
+
+    pub fn getActiveTextPane(self: *App) ?ActiveTextPane {
+        switch (self.active_tab) {
+            .repeater => {
+                if (self.repeater_manager) |mgr| {
+                    if (mgr.getSelectedTab()) |tab| {
+                        if (self.focus_ring.active() == .request) {
+                            return .{ .editor = &tab.editor };
+                        } else if (self.focus_ring.active() == .response and !tab.history_open) {
+                            if (self.loaded_rep_res_id != tab.id or self.loaded_rep_res_gen != tab.generation) {
+                                self.loaded_rep_res_id = tab.id;
+                                self.loaded_rep_res_gen = tab.generation;
+                                self.updateRepeaterResponseView();
+                            }
+                            return .{ .viewer = &self.repeater_response_viewer };
+                        }
+                    }
+                }
+                return null;
+            },
+            .fuzzer => {
+                if (self.fuzzer_controller) |ctrl| {
+                    if (ctrl.model.active_pane == .template) {
+                        return .{ .editor = &ctrl.model.editor };
+                    }
+                }
+                return null;
+            },
+            .proxy => {
+                if (self.focus_ring.active() == .request) {
+                    if (self.intercept_controller) |ctrl| {
+                        if (ctrl.queue.len > 0) {
+                            if (ctrl.queue.peek(ctrl.selected_queue_index)) |held| {
+                                if (self.held_editors.getPtr(held.request.exchange_id)) |ed| {
+                                    return .{ .editor = ed };
+                                }
+                            }
+                        }
+                    }
+                    if (self.getSelectedExchangeId()) |ex_id| {
+                        if (self.loaded_proxy_req_ex_id != ex_id) {
+                            if (self.session_store) |store| {
+                                if (store.get(ex_id)) |ex| {
+                                    self.proxy_request_viewer.setContent(ex.request_raw) catch {};
+                                    self.loaded_proxy_req_ex_id = ex_id;
+                                }
+                            }
+                        }
+                        return .{ .viewer = &self.proxy_request_viewer };
+                    }
+                } else if (self.focus_ring.active() == .response) {
+                    if (self.getSelectedExchangeId()) |ex_id| {
+                        if (self.loaded_proxy_res_ex_id != ex_id) {
+                            self.loaded_proxy_res_ex_id = ex_id;
+                            self.updateProxyResponseView();
+                        }
+                        return .{ .viewer = &self.proxy_response_viewer };
+                    }
+                }
+                return null;
+            },
+            else => return null,
+        }
+    }
+
+    pub fn yankVisualSelection(self: *App, pane: ActiveTextPane) @import("command.zig").CommandResult {
+        const sel = pane.getSelection() orelse return .{ .err = .{ .message = "No visual selection" } };
+        const doc = pane.getDocument();
+        if (sel.document_revision != doc.revision) {
+            pane.clearVisual();
+            self.mode = .normal;
+            self.status_message = "Stale selection";
+            return .{ .err = .{ .message = "Stale selection" } };
+        }
+        const rng = sel.normalizedRange(doc) catch |err| {
+            pane.clearVisual();
+            self.mode = .normal;
+            self.status_message = @errorName(err);
+            return .{ .err = .{ .message = @errorName(err) } };
+        };
+        const count = rng.end - rng.start;
+        if (count == 0) {
+            self.status_message = "Selection is empty";
+            return .{ .err = .{ .message = "Selection is empty" } };
+        }
+        if (count > self.config.clipboard.max_bytes) {
+            self.status_message = "Selection exceeds clipboard limit (102400 bytes)";
+            return .{ .err = .{ .message = "Selection exceeds clipboard limit (102400 bytes)" } };
+        }
+        const out_buf = self.allocator.alloc(u8, count) catch return .{ .err = .{ .message = "Out of memory" } };
+        defer self.allocator.free(out_buf);
+        doc.buffer.copyRange(out_buf, rng.start, rng.end) catch |err| {
+            self.status_message = @errorName(err);
+            return .{ .err = .{ .message = @errorName(err) } };
+        };
+
+        const res = clipboard.yank(
+            self.allocator,
+            out_buf,
+            &self.config.clipboard,
+            null,
+            &self.clipboard_output_queue,
+            posix.STDOUT_FILENO,
+        ) catch |err| switch (err) {
+            error.SelectionTooLarge => {
+                self.status_message = "Selection exceeds clipboard limit (102400 bytes)";
+                return .{ .err = .{ .message = "Selection exceeds clipboard limit (102400 bytes)" } };
+            },
+            error.ClipboardDisabled => {
+                pane.clearVisual();
+                self.mode = .normal;
+                self.status_message = "Clipboard is disabled";
+                return .{ .err = .{ .message = "Clipboard is disabled" } };
+            },
+            error.ClipboardUnsupported => {
+                pane.clearVisual();
+                self.mode = .normal;
+                self.status_message = "Clipboard unsupported in this terminal";
+                return .{ .err = .{ .message = "Clipboard unsupported in this terminal" } };
+            },
+            else => {
+                pane.clearVisual();
+                self.mode = .normal;
+                self.status_message = @errorName(err);
+                return .{ .err = .{ .message = @errorName(err) } };
+            },
+        };
+
+        pane.clearVisual();
+        self.mode = .normal;
+
+        const is_resp = (self.focus_ring.active() == .response);
+        const is_decoded = if (is_resp) (if (self.active_tab == .proxy) (self.proxy_is_decoded and !self.proxy_response_show_raw) else (self.repeater_is_decoded and !self.repeater_response_show_raw)) else false;
+        const suffix = if (is_resp) (if (is_decoded) " (decoded)" else " (wire)") else "";
+
+        const msg = switch (res) {
+            .immediate => std.fmt.bufPrint(&self.diag_msg_buf, "Yanked {d} bytes{s}", .{ count, suffix }) catch "Yanked",
+            .queued => std.fmt.bufPrint(&self.diag_msg_buf, "Yank queued: {d} bytes{s}", .{ count, suffix }) catch "Yank queued",
+        };
+        self.status_message = msg;
+        return .{ .ok = msg };
+    }
+
+    pub fn yankDocument(self: *App, pane: ActiveTextPane) @import("command.zig").CommandResult {
+        const doc = pane.getDocument();
+        const count = doc.buffer.len();
+        if (count == 0) {
+            self.status_message = "Document is empty";
+            return .{ .err = .{ .message = "Document is empty" } };
+        }
+        if (count > self.config.clipboard.max_bytes) {
+            self.status_message = "Selection exceeds clipboard limit (102400 bytes)";
+            return .{ .err = .{ .message = "Selection exceeds clipboard limit (102400 bytes)" } };
+        }
+        const out_buf = self.allocator.alloc(u8, count) catch return .{ .err = .{ .message = "Out of memory" } };
+        defer self.allocator.free(out_buf);
+        doc.buffer.copyRange(out_buf, 0, count) catch |err| {
+            self.status_message = @errorName(err);
+            return .{ .err = .{ .message = @errorName(err) } };
+        };
+
+        const res = clipboard.yank(
+            self.allocator,
+            out_buf,
+            &self.config.clipboard,
+            null,
+            &self.clipboard_output_queue,
+            posix.STDOUT_FILENO,
+        ) catch |err| switch (err) {
+            error.SelectionTooLarge => {
+                self.status_message = "Selection exceeds clipboard limit (102400 bytes)";
+                return .{ .err = .{ .message = "Selection exceeds clipboard limit (102400 bytes)" } };
+            },
+            error.ClipboardDisabled => {
+                self.status_message = "Clipboard is disabled";
+                return .{ .err = .{ .message = "Clipboard is disabled" } };
+            },
+            error.ClipboardUnsupported => {
+                self.status_message = "Clipboard unsupported in this terminal";
+                return .{ .err = .{ .message = "Clipboard unsupported in this terminal" } };
+            },
+            else => {
+                self.status_message = @errorName(err);
+                return .{ .err = .{ .message = @errorName(err) } };
+            },
+        };
+
+        const is_resp = (self.focus_ring.active() == .response);
+        const is_decoded = if (is_resp) (if (self.active_tab == .proxy) (self.proxy_is_decoded and !self.proxy_response_show_raw) else (self.repeater_is_decoded and !self.repeater_response_show_raw)) else false;
+        const suffix = if (is_resp) (if (is_decoded) " (decoded)" else " (wire)") else "";
+
+        const msg = switch (res) {
+            .immediate => std.fmt.bufPrint(&self.diag_msg_buf, "Yanked {d} bytes{s}", .{ count, suffix }) catch "Yanked",
+            .queued => std.fmt.bufPrint(&self.diag_msg_buf, "Yank queued: {d} bytes{s}", .{ count, suffix }) catch "Yank queued",
+        };
+        self.status_message = msg;
+        return .{ .ok = msg };
+    }
+
+    fn yankFuzzerResult(self: *App) @import("command.zig").CommandResult {
+        const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+        const cp = ctrl.model.results.current_page orelse return .{ .err = .{ .message = "No result selected" } };
+        const sel = ctrl.model.results.selected_view_row;
+        if (sel < cp.first_row or sel >= cp.first_row + cp.rows.len) {
+            return .{ .err = .{ .message = "No result selected" } };
+        }
+        const row = &cp.rows[sel - cp.first_row];
+        const preview = row.payloadPreview();
+        if (preview.len == 0) {
+            return .{ .err = .{ .message = "Payload is empty" } };
+        }
+        const res = clipboard.yank(
+            self.allocator,
+            preview,
+            &self.config.clipboard,
+            null,
+            &self.clipboard_output_queue,
+            posix.STDOUT_FILENO,
+        ) catch |err| switch (err) {
+            error.SelectionTooLarge => return .{ .err = .{ .message = "Selection exceeds clipboard limit (102400 bytes)" } },
+            error.ClipboardDisabled => return .{ .err = .{ .message = "Clipboard is disabled" } },
+            error.ClipboardUnsupported => return .{ .err = .{ .message = "Clipboard unsupported in this terminal" } },
+            else => return .{ .err = .{ .message = @errorName(err) } },
+        };
+
+        const is_truncated = (row.payload_length > row.payload_display_len);
+        var msg_buf: [80]u8 = undefined;
+        const msg = if (is_truncated)
+            (std.fmt.bufPrint(&msg_buf, "Yanked payload preview (truncated: {d}/{d} bytes)", .{ row.payload_display_len, row.payload_length }) catch "Yanked payload preview (truncated)")
+        else switch (res) {
+            .immediate => (std.fmt.bufPrint(&msg_buf, "Yanked {d} bytes", .{preview.len}) catch "Yanked"),
+            .queued => (std.fmt.bufPrint(&msg_buf, "Yank queued: {d} bytes", .{preview.len}) catch "Yank queued"),
+        };
+        self.status_message = std.fmt.bufPrint(&self.diag_msg_buf, "{s}", .{msg}) catch "Yanked";
+        return .{ .ok = self.status_message.? };
+    }
+
+    pub fn toggleRawDisplay(self: *App) @import("command.zig").CommandResult {
+        if (self.active_tab == .proxy) {
+            self.proxy_response_show_raw = !self.proxy_response_show_raw;
+            self.updateProxyResponseView();
+            const is_raw = self.proxy_response_show_raw;
+            return .{ .ok = if (is_raw) "Raw display enabled" else "Decoded display enabled" };
+        } else if (self.active_tab == .repeater) {
+            self.repeater_response_show_raw = !self.repeater_response_show_raw;
+            self.updateRepeaterResponseView();
+            const is_raw = self.repeater_response_show_raw;
+            return .{ .ok = if (is_raw) "Raw display enabled" else "Decoded display enabled" };
+        } else {
+            return .{ .err = .{ .message = "Raw toggle only applies to response panes" } };
+        }
+    }
+
+    pub fn getProxyResponseBadge(self: *const App) ?[]const u8 {
+        if (self.proxy_is_decoded and !self.proxy_response_show_raw and self.proxy_decoded_header_len > 0) {
+            return self.proxy_decoded_header_buf[0..self.proxy_decoded_header_len];
+        }
+        return null;
+    }
+
+    pub fn getRepeaterResponseBadge(self: *const App) ?[]const u8 {
+        if (self.repeater_is_decoded and !self.repeater_response_show_raw and self.repeater_decoded_header_len > 0) {
+            return self.repeater_decoded_header_buf[0..self.repeater_decoded_header_len];
+        }
+        return null;
+    }
+
+    pub fn getVisibleEvents(self: *const App) []const Event {
+        if (self.active_filter != null) {
+            return self.visible_events.items;
+        }
+        return self.events.items;
+    }
+
+    pub fn getVisibleCount(self: *const App) usize {
+        if (self.active_filter != null) {
+            return self.visible_exchange_ids.items.len;
+        }
+        return self.events.items.len;
+    }
+
+    pub fn getSelectedEvent(self: *const App) ?*const Event {
+        if (self.active_filter != null) {
+            if (self.visible_events.items.len == 0 or self.selected_index >= self.visible_events.items.len) return null;
+            return &self.visible_events.items[self.selected_index];
+        }
+        if (self.events.items.len == 0 or self.selected_index >= self.events.items.len) return null;
+        return &self.events.items[self.selected_index];
+    }
+
+    pub fn getSelectedExchangeId(self: *const App) ?u64 {
+        if (self.getSelectedEvent()) |ev| return ev.id;
+        return null;
+    }
+
+    pub fn triggerFilterRebuild(self: *App) void {
+        const prev_id: ?u64 = if (self.visible_events.items.len > 0)
+            if (self.selected_index < self.visible_events.items.len) self.visible_events.items[self.selected_index].id else null
+        else if (self.events.items.len > 0)
+            if (self.selected_index < self.events.items.len) self.events.items[self.selected_index].id else null
+        else
+            null;
+        self.filter_rebuild_prev_selected_id = prev_id;
+
+        self.filter_generation +%= 1;
+        self.filter_rebuild_generation = self.filter_generation;
+        self.filter_rebuild_candidate.clearRetainingCapacity();
+        self.filter_rebuild_idx = 0;
+        self.filter_total_sessions = self.events.items.len;
+
+        if (self.events.items.len == 0) {
+            self.visible_exchange_ids.clearRetainingCapacity();
+            self.visible_events.clearRetainingCapacity();
+            self.filter_rebuild_in_progress = false;
+            self.selected_index = 0;
+            self.clearProxyViewers();
+            return;
+        }
+
+        self.filter_rebuild_in_progress = true;
+        self.stepFilterRebuild();
+    }
+
+    pub fn stepFilterRebuild(self: *App) void {
+        if (!self.filter_rebuild_in_progress) return;
+        if (self.filter_rebuild_generation != self.filter_generation) return;
+
+        const max_batch: usize = 2048;
+        const total = self.events.items.len;
+        const end_idx = @min(self.filter_rebuild_idx + max_batch, total);
+
+        const filter_predicate = @import("../filter/predicate.zig");
+
+        for (self.events.items[self.filter_rebuild_idx..end_idx]) |ev| {
+            if (self.active_filter) |*f| {
+                const item = if (self.session_store) |store| blk: {
+                    if (store.get(ev.id)) |ex| {
+                        break :blk filter_predicate.SessionItem.fromExchange(ex);
+                    }
+                    break :blk filter_predicate.SessionItem.fromEvent(&ev);
+                } else filter_predicate.SessionItem.fromEvent(&ev);
+
+                if (item.matches(f)) {
+                    self.filter_rebuild_candidate.append(ev.id) catch {};
+                }
+            } else {
+                self.filter_rebuild_candidate.append(ev.id) catch {};
+            }
+        }
+
+        self.filter_rebuild_idx = end_idx;
+
+        if (end_idx >= total) {
+            self.finishFilterRebuild();
+        }
+    }
+
+    pub fn finishFilterRebuild(self: *App) void {
+        self.filter_rebuild_in_progress = false;
+        const prev_selected_id = self.filter_rebuild_prev_selected_id;
+
+        if (self.active_filter == null) {
+            self.visible_exchange_ids.clearRetainingCapacity();
+            self.visible_events.clearRetainingCapacity();
+            if (prev_selected_id) |prev_id| {
+                for (self.events.items, 0..) |ev, i| {
+                    if (ev.id == prev_id) {
+                        self.selected_index = i;
+                        self.reloadProxySelectedExchange();
+                        return;
+                    }
+                }
+            }
+            if (self.events.items.len > 0 and self.selected_index >= self.events.items.len) {
+                self.selected_index = self.events.items.len - 1;
+            }
+            self.reloadProxySelectedExchange();
+            return;
+        }
+
+        self.visible_exchange_ids.clearRetainingCapacity();
+        self.visible_exchange_ids.appendSlice(self.filter_rebuild_candidate.items) catch {};
+
+        self.visible_events.clearRetainingCapacity();
+        for (self.visible_exchange_ids.items) |id| {
+            for (self.events.items) |ev| {
+                if (ev.id == id) {
+                    self.visible_events.append(ev) catch {};
+                    break;
+                }
+            }
+        }
+
+        self.updateSelectionAfterFilter(prev_selected_id);
+    }
+
+    pub fn updateSelectionAfterFilter(self: *App, prev_selected_id: ?u64) void {
+        if (self.visible_exchange_ids.items.len == 0) {
+            self.selected_index = 0;
+            self.clearProxyViewers();
+            return;
+        }
+
+        const prev_id = prev_selected_id orelse {
+            self.selected_index = 0;
+            self.reloadProxySelectedExchange();
+            return;
+        };
+
+        // 1. Preserve selection if still visible
+        for (self.visible_exchange_ids.items, 0..) |id, i| {
+            if (id == prev_id) {
+                self.selected_index = i;
+                self.reloadProxySelectedExchange();
+                return;
+            }
+        }
+
+        // 2. Select next higher visible ID
+        for (self.visible_exchange_ids.items, 0..) |id, i| {
+            if (id > prev_id) {
+                self.selected_index = i;
+                self.reloadProxySelectedExchange();
+                return;
+            }
+        }
+
+        // 3. Select previous visible ID -> last visible item
+        self.selected_index = self.visible_exchange_ids.items.len - 1;
+        self.reloadProxySelectedExchange();
+    }
+
+    pub fn reloadProxySelectedExchange(self: *App) void {
+        if (self.getSelectedExchangeId()) |ex_id| {
+            if (self.session_store) |store| {
+                if (store.get(ex_id)) |ex| {
+                    self.proxy_request_viewer.setContent(ex.request_raw) catch {};
+                    self.loaded_proxy_req_ex_id = ex_id;
+                } else {
+                    self.proxy_request_viewer.setContent("") catch {};
+                    self.loaded_proxy_req_ex_id = null;
+                }
+            }
+            self.loaded_proxy_res_ex_id = ex_id;
+            self.updateProxyResponseView();
+        } else {
+            self.clearProxyViewers();
+        }
+    }
+
+    pub fn clearProxyViewers(self: *App) void {
+        self.loaded_proxy_req_ex_id = null;
+        self.loaded_proxy_res_ex_id = null;
+        self.proxy_request_viewer.setContent("") catch {};
+        self.proxy_response_viewer.setContent("") catch {};
+        self.proxy_is_decoded = false;
+        self.proxy_decoded_header_len = 0;
+        if (self.proxy_decoded_response) |old| {
+            self.allocator.free(old);
+            self.proxy_decoded_response = null;
+        }
+    }
+
+    pub fn updateProxyResponseView(self: *App) void {
+        const ex_id = self.getSelectedExchangeId() orelse {
+            self.clearProxyViewers();
+            return;
+        };
+        const store = self.session_store orelse return;
+        const ex = store.get(ex_id) orelse {
+            self.clearProxyViewers();
+            return;
+        };
+
+        const raw = ex.response_raw orelse {
+            self.proxy_response_viewer.setContent("") catch {};
+            self.proxy_is_decoded = false;
+            self.proxy_decoded_header_len = 0;
+            if (self.proxy_decoded_response) |old| {
+                self.allocator.free(old);
+                self.proxy_decoded_response = null;
+            }
+            return;
+        };
+
+        if (self.proxy_response_show_raw) {
+            self.proxy_response_viewer.setContent(raw) catch {};
+            return;
+        }
+
+        if (!self.config.decompression.enabled) {
+            self.proxy_response_viewer.setContent(raw) catch {};
+            self.proxy_is_decoded = false;
+            self.proxy_decoded_header_len = 0;
+            return;
+        }
+
+        const body_offset = @import("../decompress/mod.zig").findHttpBodyOffset(raw) orelse {
+            self.proxy_response_viewer.setContent(raw) catch {};
+            self.proxy_is_decoded = false;
+            self.proxy_decoded_header_len = 0;
+            return;
+        };
+        const headers_part = raw[0..body_offset];
+        const body_wire = raw[body_offset..];
+
+        var header_vals: [4][]const u8 = undefined;
+        var header_count: usize = 0;
+        var line_it = std.mem.splitScalar(u8, headers_part, '\n');
+        while (line_it.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \r\t");
+            if (trimmed.len >= 17 and std.ascii.eqlIgnoreCase(trimmed[0..17], "content-encoding:")) {
+                if (header_count < 4) {
+                    header_vals[header_count] = std.mem.trim(u8, trimmed[17..], " \t");
+                    header_count += 1;
+                }
+            }
+        }
+
+        if (header_count == 0) {
+            self.proxy_response_viewer.setContent(raw) catch {};
+            self.proxy_is_decoded = false;
+            self.proxy_decoded_header_len = 0;
+            return;
+        }
+
+        const parse_res = @import("../decompress/mod.zig").parseContentEncoding(header_vals[0..header_count]) catch |err| {
+            self.proxy_response_viewer.setContent(raw) catch {};
+            self.proxy_is_decoded = false;
+            self.proxy_decoded_header_len = 0;
+            self.status_message = @errorName(err);
+            return;
+        };
+
+        if (parse_res.reverse_count == 0) {
+            self.proxy_response_viewer.setContent(raw) catch {};
+            self.proxy_is_decoded = false;
+            self.proxy_decoded_header_len = 0;
+            return;
+        }
+
+        if (ex.response_truncated) {
+            self.proxy_response_viewer.setContent(raw) catch {};
+            self.proxy_is_decoded = false;
+            self.proxy_decoded_header_len = 0;
+            self.status_message = "Cannot decode a truncated response";
+            return;
+        }
+
+        if (body_wire.len > self.config.decompression.max_input_bytes) {
+            self.proxy_response_viewer.setContent(raw) catch {};
+            self.proxy_is_decoded = false;
+            self.proxy_decoded_header_len = 0;
+            self.status_message = "OutputLimitExceeded";
+            return;
+        }
+
+        var body_digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(body_wire, &body_digest, .{});
+        const coding_digest = @import("../decompress/mod.zig").computeCodingDigest(parse_res.getCodings());
+        const key = @import("../decompress/mod.zig").DecodeKey{
+            .exchange_id = ex_id,
+            .body_digest = body_digest,
+            .coding_digest = coding_digest,
+        };
+
+        if (self.decompression_cache.get(key)) |cached| {
+            self.applyDecodedResponseToProxy(headers_part, cached.bytes, parse_res.getCodings());
+            return;
+        }
+
+        self.proxy_response_viewer.setContent(raw) catch {};
+        self.proxy_is_decoded = false;
+        self.proxy_decoded_header_len = 0;
+
+        if (self.decompression_service) |svc| {
+            self.active_decode_generation += 1;
+            const limits = @import("../decompress/mod.zig").DecodeLimits{
+                .max_input_bytes = self.config.decompression.max_input_bytes,
+                .max_output_bytes = self.config.decompression.max_output_bytes,
+                .max_expansion_ratio = self.config.decompression.max_expansion_ratio,
+            };
+            _ = svc.submit(
+                key,
+                self.active_decode_generation,
+                body_wire,
+                parse_res.getReverseCodings(),
+                limits,
+            ) catch {};
+        }
+    }
+
+    pub fn updateRepeaterResponseView(self: *App) void {
+        const mgr = self.repeater_manager orelse return;
+        const tab = mgr.getSelectedTab() orelse return;
+        const resp = tab.response orelse {
+            self.repeater_response_viewer.setContent("") catch {};
+            self.repeater_is_decoded = false;
+            self.repeater_decoded_header_len = 0;
+            if (self.repeater_decoded_response) |old| {
+                self.allocator.free(old);
+                self.repeater_decoded_response = null;
+            }
+            return;
+        };
+
+        const raw = resp.raw;
+
+        if (self.repeater_response_show_raw) {
+            self.repeater_response_viewer.setContent(raw) catch {};
+            return;
+        }
+
+        if (!self.config.decompression.enabled) {
+            self.repeater_response_viewer.setContent(raw) catch {};
+            self.repeater_is_decoded = false;
+            self.repeater_decoded_header_len = 0;
+            return;
+        }
+
+        const body_offset = @import("../decompress/mod.zig").findHttpBodyOffset(raw) orelse {
+            self.repeater_response_viewer.setContent(raw) catch {};
+            self.repeater_is_decoded = false;
+            self.repeater_decoded_header_len = 0;
+            return;
+        };
+        const headers_part = raw[0..body_offset];
+        const body_wire = raw[body_offset..];
+
+        var header_vals: [4][]const u8 = undefined;
+        var header_count: usize = 0;
+        var line_it = std.mem.splitScalar(u8, headers_part, '\n');
+        while (line_it.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \r\t");
+            if (trimmed.len >= 17 and std.ascii.eqlIgnoreCase(trimmed[0..17], "content-encoding:")) {
+                if (header_count < 4) {
+                    header_vals[header_count] = std.mem.trim(u8, trimmed[17..], " \t");
+                    header_count += 1;
+                }
+            }
+        }
+
+        if (header_count == 0) {
+            self.repeater_response_viewer.setContent(raw) catch {};
+            self.repeater_is_decoded = false;
+            self.repeater_decoded_header_len = 0;
+            return;
+        }
+
+        const parse_res = @import("../decompress/mod.zig").parseContentEncoding(header_vals[0..header_count]) catch |err| {
+            self.repeater_response_viewer.setContent(raw) catch {};
+            self.repeater_is_decoded = false;
+            self.repeater_decoded_header_len = 0;
+            self.status_message = @errorName(err);
+            return;
+        };
+
+        if (parse_res.reverse_count == 0) {
+            self.repeater_response_viewer.setContent(raw) catch {};
+            self.repeater_is_decoded = false;
+            self.repeater_decoded_header_len = 0;
+            return;
+        }
+
+        if (resp.truncated) {
+            self.repeater_response_viewer.setContent(raw) catch {};
+            self.repeater_is_decoded = false;
+            self.repeater_decoded_header_len = 0;
+            self.status_message = "Cannot decode a truncated response";
+            return;
+        }
+
+        if (body_wire.len > self.config.decompression.max_input_bytes) {
+            self.repeater_response_viewer.setContent(raw) catch {};
+            self.repeater_is_decoded = false;
+            self.repeater_decoded_header_len = 0;
+            self.status_message = "OutputLimitExceeded";
+            return;
+        }
+
+        const pseudo_ex_id = (@as(u64, 1) << 63) | @as(u64, tab.id);
+        var body_digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(body_wire, &body_digest, .{});
+        const coding_digest = @import("../decompress/mod.zig").computeCodingDigest(parse_res.getCodings());
+        const key = @import("../decompress/mod.zig").DecodeKey{
+            .exchange_id = pseudo_ex_id,
+            .body_digest = body_digest,
+            .coding_digest = coding_digest,
+        };
+
+        if (self.decompression_cache.get(key)) |cached| {
+            self.applyDecodedResponseToRepeater(headers_part, cached.bytes, parse_res.getCodings());
+            return;
+        }
+
+        self.repeater_response_viewer.setContent(raw) catch {};
+        self.repeater_is_decoded = false;
+        self.repeater_decoded_header_len = 0;
+
+        if (self.decompression_service) |svc| {
+            self.active_decode_generation += 1;
+            const limits = @import("../decompress/mod.zig").DecodeLimits{
+                .max_input_bytes = self.config.decompression.max_input_bytes,
+                .max_output_bytes = self.config.decompression.max_output_bytes,
+                .max_expansion_ratio = self.config.decompression.max_expansion_ratio,
+            };
+            _ = svc.submit(
+                key,
+                self.active_decode_generation,
+                body_wire,
+                parse_res.getReverseCodings(),
+                limits,
+            ) catch {};
+        }
+    }
+
+    fn applyDecodedResponseToProxy(
+        self: *App,
+        headers_part: []const u8,
+        decoded_body: []const u8,
+        codings: []const @import("../decompress/mod.zig").ContentCoding,
+    ) void {
+        const full = self.allocator.alloc(u8, headers_part.len + decoded_body.len) catch return;
+        @memcpy(full[0..headers_part.len], headers_part);
+        @memcpy(full[headers_part.len..], decoded_body);
+
+        if (self.proxy_decoded_response) |old| {
+            self.allocator.free(old);
+        }
+        self.proxy_decoded_response = full;
+
+        var codings_buf: [32]u8 = undefined;
+        const codings_str = @import("../decompress/mod.zig").formatCodingsUpper(&codings_buf, codings);
+        const badge = std.fmt.bufPrint(&self.proxy_decoded_header_buf, "Decoded {s} · DISPLAY ONLY", .{codings_str}) catch "Decoded · DISPLAY ONLY";
+        self.proxy_decoded_header_len = badge.len;
+        self.proxy_is_decoded = true;
+
+        if (!self.proxy_response_show_raw) {
+            self.proxy_response_viewer.setContent(full) catch {};
+        }
+    }
+
+    fn applyDecodedResponseToRepeater(
+        self: *App,
+        headers_part: []const u8,
+        decoded_body: []const u8,
+        codings: []const @import("../decompress/mod.zig").ContentCoding,
+    ) void {
+        const full = self.allocator.alloc(u8, headers_part.len + decoded_body.len) catch return;
+        @memcpy(full[0..headers_part.len], headers_part);
+        @memcpy(full[headers_part.len..], decoded_body);
+
+        if (self.repeater_decoded_response) |old| {
+            self.allocator.free(old);
+        }
+        self.repeater_decoded_response = full;
+
+        var codings_buf: [32]u8 = undefined;
+        const codings_str = @import("../decompress/mod.zig").formatCodingsUpper(&codings_buf, codings);
+        const badge = std.fmt.bufPrint(&self.repeater_decoded_header_buf, "Decoded {s} · DISPLAY ONLY", .{codings_str}) catch "Decoded · DISPLAY ONLY";
+        self.repeater_decoded_header_len = badge.len;
+        self.repeater_is_decoded = true;
+
+        if (!self.repeater_response_show_raw) {
+            self.repeater_response_viewer.setContent(full) catch {};
+        }
+    }
+
+    fn applyOneShotDecodedResponse(
+        self: *App,
+        exchange_id: u64,
+        decoded_bytes: []const u8,
+        codings: []const @import("../decompress/mod.zig").ContentCoding,
+    ) void {
+        if ((exchange_id & (@as(u64, 1) << 63)) != 0) {
+            const tab_id: u32 = @truncate(exchange_id);
+            if (self.repeater_manager) |mgr| {
+                if (mgr.getSelectedTab()) |tab| {
+                    if (tab.id == tab_id) {
+                        if (tab.response) |*resp| {
+                            if (@import("../decompress/mod.zig").findHttpBodyOffset(resp.raw)) |offset| {
+                                self.applyDecodedResponseToRepeater(resp.raw[0..offset], decoded_bytes, codings);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if (self.getSelectedExchangeId() == exchange_id) {
+                if (self.session_store) |store| {
+                    if (store.get(exchange_id)) |ex| {
+                        if (ex.response_raw) |raw| {
+                            if (@import("../decompress/mod.zig").findHttpBodyOffset(raw)) |offset| {
+                                self.applyDecodedResponseToProxy(raw[0..offset], decoded_bytes, codings);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn refreshVisibleResponseAfterDecode(self: *App, exchange_id: u64) void {
+        if ((exchange_id & (@as(u64, 1) << 63)) != 0) {
+            const tab_id: u32 = @truncate(exchange_id);
+            if (self.repeater_manager) |mgr| {
+                if (mgr.getSelectedTab()) |tab| {
+                    if (tab.id == tab_id) {
+                        self.updateRepeaterResponseView();
+                    }
+                }
+            }
+        } else {
+            if (self.getSelectedExchangeId() == exchange_id) {
+                self.updateProxyResponseView();
+            }
+        }
+    }
+
+    pub fn handleDecompressionCompletion(self: *App, result: @import("../decompress/mod.zig").DecodeResult) void {
+        var res = result;
+        defer res.deinit();
+
+        if (self.decompression_service) |svc| {
+            if (svc.isGenerationStale(res.generation)) return;
+        }
+
+        if (res.result) |*decoded| {
+            const cached = self.decompression_cache.put(res.key, decoded.*) catch false;
+            if (cached) {
+                res.result = error.Cancelled;
+                self.refreshVisibleResponseAfterDecode(res.key.exchange_id);
+            } else {
+                self.applyOneShotDecodedResponse(res.key.exchange_id, decoded.bytes, decoded.codings_removed);
+            }
+        } else |err| {
+            self.status_message = @errorName(err);
+            self.refreshVisibleResponseAfterDecode(res.key.exchange_id);
+        }
+    }
+
+    // Switch workspaces while keeping focus on a pane that actually exists in
+    // the destination workspace. Repeater has only Request and Response.
+    pub fn setActiveTab(self: *App, tab: Tab) void {
+        self.active_tab = tab;
+        self.help_overlay = null;
+        if (tab == .repeater and self.focus_ring.active() == .history) {
+            self.focus_ring.set(.request);
+        }
+    }
+
+    fn cycleFocus(self: *App, backwards: bool) void {
+        switch (self.active_tab) {
+            .proxy => if (backwards) self.focus_ring.prev() else self.focus_ring.next(),
+            .repeater => switch (self.focus_ring.active()) {
+                .request => self.focus_ring.set(.response),
+                .response, .history => self.focus_ring.set(.request),
+            },
+            .fuzzer => {
+                if (self.fuzzer_controller) |ctrl| {
+                    const is_compact = (self.terminal.cols < self.config.ui.compact_width or self.terminal.rows < 12);
+                    if (is_compact) {
+                        if (backwards) ctrl.model.cycleCompactBackward() else ctrl.model.cycleCompactForward();
+                    } else {
+                        ctrl.model.cycleFocus(backwards);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn moveFocus(self: *App, direction: enum { left, right, up, down }) void {
+        switch (self.active_tab) {
+            .proxy => switch (direction) {
+                .left => self.focus_ring.focusLeft(),
+                .right => self.focus_ring.focusRight(),
+                .up => self.focus_ring.focusUp(),
+                .down => self.focus_ring.focusDown(),
+            },
+            .repeater => switch (direction) {
+                .left => self.focus_ring.set(.request),
+                .right => self.focus_ring.set(.response),
+                .up, .down => {},
+            },
+            .fuzzer => {
+                if (self.fuzzer_controller) |ctrl| {
+                    if (ctrl.model.active_pane == .payload_config and (direction == .left or direction == .right)) {
+                        if (direction == .left) {
+                            ctrl.cycleFieldBackward() catch {};
+                        } else {
+                            ctrl.cycleFieldForward() catch {};
+                        }
+                        return;
+                    }
+                    const is_compact = (self.terminal.cols < self.config.ui.compact_width or self.terminal.rows < 12);
+                    if (is_compact) {
+                        switch (direction) {
+                            .right, .down => ctrl.model.cycleCompactForward(),
+                            .left, .up => ctrl.model.cycleCompactBackward(),
+                        }
+                    } else {
+                        ctrl.model.moveFocus(switch (direction) {
+                            .left => .left,
+                            .right => .right,
+                            .up => .up,
+                            .down => .down,
+                        });
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    pub fn getWorkspaceLabel(self: *App) []const u8 {
+        if (self.active_tab == .repeater) {
+            const inst = if (self.repeater_manager) |mgr| mgr.selected_index + 1 else 1;
+            const tot = if (self.repeater_manager) |mgr| mgr.tabs.items.len else 1;
+            return std.fmt.bufPrint(&self.workspace_label_buf, "REPEATER {d}/{d}", .{ inst, tot }) catch "REPEATER";
+        }
+        if (self.active_tab == .fuzzer) {
+            return "FUZZER";
+        }
+        return self.active_tab.actionLabel();
+    }
+
+    pub fn triggerReload(self: *App) void {
+        const ctx = @import("../config/mod.zig").ReloadContext{
+            .current_session_count = if (self.session_store) |s| s.len else 0,
+            .current_held_intercept_count = if (self.intercept_controller) |c| c.queue.len else 0,
+            .current_repeater_tabs_count = if (self.repeater_manager) |r| r.tabs.items.len else 0,
+            .max_history_in_any_tab = 0,
+            .current_connections = if (self.listener) |l| l.activeConnectionCount() else 0,
+            .current_ca_cert_path = self.config.tls.ca_cert_path,
+            .current_ca_key_path = self.config.tls.ca_key_path,
+            .current_host = self.config.proxy.host,
+            .current_port = self.port,
+        };
+
+        const res = @import("../config/mod.zig").prepareReload(self.allocator, null, .{}, ctx);
+        switch (res) {
+            .ok => |*cand| {
+                const c = cand.*;
+                self.config.deinit();
+                self.config = c.config;
+                self.scope.deinit();
+                self.scope = @import("../scope/mod.zig").Scope.initFromConfig(self.allocator, self.config.scope) catch @import("../scope/mod.zig").Scope.init(self.allocator);
+                self.decompression_cache.setCapacity(self.config.decompression.cache_bytes);
+                self.status_message = "Configuration reloaded";
+            },
+            .err => |msg| {
+                self.status_message = msg;
+            },
+        }
+    }
+
+    pub fn tick(self: *App) void {
+        if (@import("../config/mod.zig").getAndClearReloadFlag()) {
+            self.triggerReload();
+        }
+        if (self.filter_rebuild_in_progress) {
+            self.stepFilterRebuild();
+        }
+        if (self.decompression_service) |svc| {
+            while (svc.pollCompletion()) |res| {
+                self.handleDecompressionCompletion(res);
+            }
+        }
+        if (self.repeater_manager) |mgr| {
+            mgr.tick();
+        }
+        if (self.export_manager.pollOutcome()) |oc| {
+            defer oc.deinit(self.allocator);
+            if (self.export_status_buf) |old| self.allocator.free(old);
+            self.export_status_buf = self.allocator.dupe(u8, oc.message) catch null;
+            self.status_message = self.export_status_buf;
+        }
+        if (self.fuzzer_controller) |ctrl| {
+            ctrl.tick();
+            if (ctrl.pollIndexing()) |err| {
+                self.status_message = @errorName(err);
+            }
+        }
+    }
+
+    pub fn upsertEvent(self: *App, event: Event) !void {
+        var found = false;
+        for (self.events.items) |*existing| {
+            if (existing.id == event.id) {
+                existing.* = event;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            try self.events.append(event);
+        }
+
+        if (self.active_filter != null) {
+            self.triggerFilterRebuild();
+        }
+    }
+
+    pub fn getProxyState(self: *const App) @import("action_bar.zig").ProxyState {
+        if (self.intercept_controller) |ctrl| {
+            if (ctrl.queue.len > 0) {
+                return .intercept_held;
+            } else if (ctrl.enabled) {
+                return .intercept_empty;
+            }
+        }
+        return .passthrough;
+    }
+
+    pub fn getActionContext(self: *const App) @import("command.zig").ActionContext {
+        const held_len = if (self.intercept_controller) |ctrl| ctrl.queue.len else 0;
+        const has_held = (held_len > 0);
+        const editable = if (self.intercept_controller) |ctrl| blk: {
+            if (ctrl.queue.peek(ctrl.selected_queue_index)) |h| {
+                if (@import("editor/mod.zig").checkEligibility(h.request.raw)) |_| {
+                    break :blk true;
+                } else |_| {
+                    break :blk false;
+                }
+            }
+            break :blk false;
+        } else false;
+        const sends = if (self.repeater_manager) |mgr| blk: {
+            if (mgr.getSelectedTab()) |tab| {
+                break :blk tab.history.items.len;
+            }
+            break :blk @as(usize, 0);
+        } else 0;
+        const has_dirty = if (self.repeater_manager) |mgr| blk: {
+            for (mgr.tabs.items) |tab| {
+                if (tab.dirty) break :blk true;
+            }
+            break :blk false;
+        } else false;
+
+        const fuzzer_st = if (self.fuzzer_controller) |c| c.model.state else .draft;
+
+        return .{
+            .workspace = self.active_tab,
+            .is_response_pane = (self.focus_ring.active() == .response),
+            .held_queue_len = held_len,
+            .has_held_request = has_held,
+            .held_request_editable = editable,
+            .has_captured_request = (self.events.items.len > 0),
+            .repeater_successful_sends = sends,
+            .repeater_has_dirty_tabs = has_dirty,
+            .fuzzer_state = fuzzer_st,
+            .filter_active = (self.active_filter != null),
+            .filter_term_count = if (self.active_filter) |f| f.terms.len else 0,
+            .scope_include_count = self.scope.includes.len,
+            .scope_exclude_count = self.scope.excludes.len,
+        };
+    }
+
+    pub fn executeAction(self: *App, request: @import("command.zig").ActionRequest) @import("command.zig").CommandResult {
+        switch (request.id) {
+            .workspace_dashboard => {
+                self.setActiveTab(.dashboard);
+                return .{ .ok = "" };
+            },
+            .workspace_proxy => {
+                self.setActiveTab(.proxy);
+                return .{ .ok = "" };
+            },
+            .workspace_repeater => {
+                self.setActiveTab(.repeater);
+                return .{ .ok = "" };
+            },
+            .workspace_fuzzer => {
+                self.setActiveTab(.fuzzer);
+                return .{ .ok = "" };
+            },
+            .workspace_settings => {
+                self.setActiveTab(.settings);
+                return .{ .ok = "" };
+            },
+            .yank => {
+                if (self.getActiveTextPane()) |pane| {
+                    if (pane.isVisualActive()) {
+                        return self.yankVisualSelection(pane);
+                    }
+                    return self.yankDocument(pane);
+                }
+                if (self.active_tab == .fuzzer) {
+                    if (self.fuzzer_controller) |ctrl| {
+                        if (ctrl.model.active_pane == .results) {
+                            return self.yankFuzzerResult();
+                        }
+                    }
+                }
+                return .{ .err = .{ .message = "Yank requires a text pane" } };
+            },
+            .toggle_raw => {
+                return self.toggleRawDisplay();
+            },
+            .focus_next_pane => {
+                self.cycleFocus(false);
+                return .{ .ok = "" };
+            },
+            .intercept_toggle => {
+                if (self.intercept_controller) |ctrl| {
+                    if (self.listener) |l| {
+                        if (self.event_ring) |ring| {
+                            _ = ctrl.toggle(l, self.session_store, ring);
+                            return .{ .ok = if (ctrl.enabled) "Interception enabled" else "Interception disabled" };
+                        }
+                    }
+                }
+                return .{ .err = .{ .message = "Interceptor not initialized" } };
+            },
+            .intercept_forward => {
+                if (self.intercept_controller) |ctrl| {
+                    if (ctrl.queue.len == 0) {
+                        return .{ .err = .{ .message = "No intercepted request" } };
+                    }
+                    const held_ptr = ctrl.queue.peekMut(ctrl.selected_queue_index) orelse {
+                        return .{ .err = .{ .message = "No intercepted request" } };
+                    };
+                    const ex_id = held_ptr.request.exchange_id;
+                    var prepared_opt: ?@import("../http/mod.zig").PreparedRequest = null;
+                    var is_modified = false;
+
+                    if (self.held_editors.getPtr(ex_id)) |ed| {
+                        const editor_bytes = ed.document.buffer.toOwnedSlice(self.allocator) catch {
+                            return .{ .err = .{ .message = "Out of memory" } };
+                        };
+                        defer self.allocator.free(editor_bytes);
+
+                        const source: @import("../http/mod.zig").SourceTarget = .{
+                            .scheme = held_ptr.request.scheme,
+                            .host = held_ptr.request.host,
+                            .port = held_ptr.request.port,
+                        };
+
+                        const res = @import("../http/mod.zig").prepareRequest(self.allocator, editor_bytes, source);
+                        switch (res) {
+                            .err => |diag| {
+                                self.mode = .intercept;
+                                const msg = @import("../http/mod.zig").formatDiagnostic(diag, &self.diag_msg_buf);
+                                return .{ .err = .{ .message = msg } };
+                            },
+                            .ok => |prep| {
+                                prepared_opt = prep;
+                                is_modified = ed.dirty;
+                            },
+                        }
+                    }
+
+                    if (prepared_opt) |prep| {
+                        if (self.session_store) |store| {
+                            store.updateRequest(
+                                ex_id,
+                                prep.scheme,
+                                prep.host,
+                                prep.port,
+                                prep.wire,
+                                is_modified,
+                            ) catch {};
+                        }
+                        if (self.held_editors.fetchRemove(ex_id)) |kv| {
+                            var val = kv.value;
+                            val.deinit();
+                        }
+                    }
+
+                    const listener = self.listener orelse return .{ .err = .{ .message = "Listener not initialized" } };
+                    const event_ring = self.event_ring orelse return .{ .err = .{ .message = "Event ring not initialized" } };
+                    if (prepared_opt) |prep| {
+                        _ = ctrl.forwardHeldWithPrepared(prep, listener, self.session_store, event_ring);
+                    } else {
+                        _ = ctrl.forwardHeld(listener, self.session_store, event_ring);
+                    }
+                    self.mode = if (ctrl.queue.len > 0) .intercept else .normal;
+                    return .{ .ok = "Forwarded request" };
+                }
+                return .{ .err = .{ .message = "Intercept controller not initialized" } };
+            },
+            .intercept_drop => {
+                if (self.intercept_controller) |ctrl| {
+                    if (ctrl.queue.len == 0) return .{ .err = .{ .message = "No intercepted request" } };
+                    if (ctrl.queue.peek(ctrl.selected_queue_index)) |held| {
+                        if (self.held_editors.fetchRemove(held.request.exchange_id)) |kv| {
+                            var val = kv.value;
+                            val.deinit();
+                        }
+                    }
+                    const listener = self.listener orelse return .{ .err = .{ .message = "Listener not initialized" } };
+                    const event_ring = self.event_ring orelse return .{ .err = .{ .message = "Event ring not initialized" } };
+                    _ = ctrl.dropHeld(listener, self.session_store, event_ring);
+                    self.mode = if (ctrl.queue.len > 0) .intercept else .normal;
+                    return .{ .ok = "Dropped request" };
+                }
+                return .{ .err = .{ .message = "Intercept controller not initialized" } };
+            },
+            .intercept_forward_all => {
+                if (self.intercept_controller) |ctrl| {
+                    if (ctrl.queue.len == 0) return .{ .err = .{ .message = "Queue is empty" } };
+                    var it = self.held_editors.valueIterator();
+                    while (it.next()) |ed| ed.deinit();
+                    self.held_editors.clearRetainingCapacity();
+                    const listener = self.listener orelse return .{ .err = .{ .message = "Listener not initialized" } };
+                    const event_ring = self.event_ring orelse return .{ .err = .{ .message = "Event ring not initialized" } };
+                    _ = ctrl.forwardAll(listener, self.session_store, event_ring);
+                    self.mode = .normal;
+                    return .{ .ok = "Forwarded all held requests" };
+                }
+                return .{ .err = .{ .message = "Intercept controller not initialized" } };
+            },
+            .intercept_edit => {
+                if (self.active_tab == .repeater) {
+                    if (self.focus_ring.active() == .request) {
+                        self.mode = .insert;
+                    }
+                    return .{ .ok = "" };
+                }
+                if (self.active_tab == .fuzzer) {
+                    if (self.fuzzer_controller) |ctrl| {
+                        if (ctrl.model.active_pane == .template) {
+                            if (ctrl.model.state.isActive()) {
+                                return .{ .err = .{ .message = "Pause is not sufficient; cancel the attack before changing configuration" } };
+                            }
+                            if (ctrl.model.state.isTerminal()) {
+                                if (!(ctrl.beforeConfigOrTemplateEdit() catch false)) {
+                                    if (ctrl.model.confirmation) |conf| {
+                                        return .{ .needs_confirmation = .{
+                                            .prompt = conf.prompt,
+                                            .action = .fuzzer_mark_position,
+                                        } };
+                                    }
+                                }
+                            }
+                            self.mode = .insert;
+                        }
+                    }
+                    return .{ .ok = "" };
+                }
+                if (self.intercept_controller) |ctrl| {
+                    if (ctrl.queue.len == 0) return .{ .err = .{ .message = "No intercepted request" } };
+                    const held_ptr = ctrl.queue.peek(ctrl.selected_queue_index) orelse return .{ .err = .{ .message = "No intercepted request" } };
+                    const ex_id = held_ptr.request.exchange_id;
+                    if (self.held_editors.getPtr(ex_id)) |_| {
+                        self.focus_ring.set(.request);
+                        self.panes[0].focused = false;
+                        self.panes[1].focused = true;
+                        self.panes[2].focused = false;
+                        self.mode = .insert;
+                        return .{ .ok = "" };
+                    } else {
+                        editor_mod.checkEligibility(held_ptr.request.raw) catch |err| {
+                            return .{ .err = .{ .message = editor_mod.getEligibilityErrorMessage(err) } };
+                        };
+                        var ed = editor_mod.Editor.init(self.allocator, held_ptr.request.raw, 1024 * 1024) catch |err| {
+                            return .{ .err = .{ .message = @errorName(err) } };
+                        };
+                        self.held_editors.put(ex_id, ed) catch {
+                            ed.deinit();
+                            return .{ .err = .{ .message = "Out of memory" } };
+                        };
+                        self.focus_ring.set(.request);
+                        self.panes[0].focused = false;
+                        self.panes[1].focused = true;
+                        self.panes[2].focused = false;
+                        self.mode = .insert;
+                        return .{ .ok = "" };
+                    }
+                }
+                return .{ .err = .{ .message = "No intercepted request" } };
+            },
+            .intercept_previous => {
+                if (self.intercept_controller) |ctrl| {
+                    if (ctrl.queue.len > 0) {
+                        ctrl.selected_queue_index = if (ctrl.selected_queue_index == 0) ctrl.queue.len - 1 else ctrl.selected_queue_index - 1;
+                        return .{ .ok = "" };
+                    }
+                }
+                return .{ .err = .{ .message = "No held requests" } };
+            },
+            .intercept_next => {
+                if (self.intercept_controller) |ctrl| {
+                    if (ctrl.queue.len > 0) {
+                        ctrl.selected_queue_index = (ctrl.selected_queue_index + 1) % ctrl.queue.len;
+                        return .{ .ok = "" };
+                    }
+                }
+                return .{ .err = .{ .message = "No held requests" } };
+            },
+            .proxy_open_repeater => {
+                if (self.repeater_manager) |mgr| {
+                    var cloned = false;
+                    if (self.intercept_controller) |ctrl| {
+                        if (ctrl.queue.len > 0) {
+                            if (ctrl.queue.peek(ctrl.selected_queue_index)) |held| {
+                                if (self.session_store) |store| {
+                                    _ = mgr.createFromExchange(held.request.exchange_id, store) catch |err| {
+                                        return .{ .err = .{ .message = switch (err) {
+                                            error.RequestTruncated => "Cannot clone: request was truncated",
+                                            error.ExchangeEvicted => "Cannot clone: exchange was evicted",
+                                            else => @errorName(err),
+                                        } } };
+                                    };
+                                    cloned = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!cloned and self.getSelectedExchangeId() != null) {
+                        const ex_id = self.getSelectedExchangeId().?;
+                        if (self.session_store) |store| {
+                            _ = mgr.createFromExchange(ex_id, store) catch |err| {
+                                return .{ .err = .{ .message = switch (err) {
+                                    error.RequestTruncated => "Cannot clone: request was truncated",
+                                    error.ExchangeEvicted => "Cannot clone: exchange was evicted",
+                                    else => @errorName(err),
+                                } } };
+                            };
+                            cloned = true;
+                        }
+                    }
+                }
+                self.setActiveTab(.repeater);
+                return .{ .ok = "Cloned to Repeater" };
+            },
+            .proxy_find => {
+                if (request.args.len == 0) return .{ .err = .{ .message = "/find <query>" } };
+                self.beginSearch(self.focusedSearchTarget()) catch {};
+                _ = self.search_state.appendSlice(request.args[0]);
+                self.updateSearchMatches() catch {};
+                self.commitSearch();
+                return .{ .ok = "Search committed" };
+            },
+            .proxy_filter, .global_filter => {
+                if (request.args.len == 0) {
+                    if (self.active_filter) |f| {
+                        return .{ .ok = f.source };
+                    } else {
+                        return .{ .ok = "Filter: none" };
+                    }
+                }
+                if (request.args.len == 1 and std.mem.eql(u8, request.args[0], "clear")) {
+                    if (self.active_filter) |*f| {
+                        f.deinit();
+                        self.active_filter = null;
+                    }
+                    self.triggerFilterRebuild();
+                    return .{ .ok = "Filter cleared" };
+                }
+
+                const filter_mod = @import("../filter/mod.zig");
+                const parse_res = filter_mod.parseFilter(self.allocator, request.located_args);
+                switch (parse_res) {
+                    .ok => |compiled| {
+                        if (self.active_filter) |*f| f.deinit();
+                        self.active_filter = compiled;
+                        self.triggerFilterRebuild();
+                        return .{ .ok = "Filter applied" };
+                    },
+                    .err => |diag| {
+                        return .{ .err = .{ .message = diag.message, .offset = diag.offset } };
+                    },
+                }
+            },
+            .proxy_scope => {
+                self.setActiveTab(.settings);
+                return .{ .ok = "" };
+            },
+            .repeater_send => {
+                if (self.repeater_manager) |mgr| {
+                    mgr.sendSelected() catch |err| {
+                        if (err == error.ValidationFailed) {
+                            return .{ .err = .{ .message = mgr.last_diagnostic orelse "Validation failed" } };
+                        } else if (err == error.RequestAlreadyInFlight) {
+                            return .{ .err = .{ .message = "A request is already in flight" } };
+                        } else {
+                            return .{ .err = .{ .message = @errorName(err) } };
+                        }
+                    };
+                    self.repeater_response_scroll_offset = 0;
+                    return .{ .ok = "Request sent" };
+                }
+                return .{ .err = .{ .message = "Repeater not initialized" } };
+            },
+            .repeater_new => {
+                if (self.repeater_manager) |mgr| {
+                    _ = mgr.createEmpty() catch |err| {
+                        return .{ .err = .{ .message = @errorName(err) } };
+                    };
+                    return .{ .ok = "Created empty Repeater tab" };
+                }
+                return .{ .err = .{ .message = "Repeater not initialized" } };
+            },
+            .repeater_history => {
+                if (self.repeater_manager) |mgr| {
+                    if (mgr.getSelectedTab()) |tab| {
+                        tab.history_open = !tab.history_open;
+                        tab.history_selection = 0;
+                        return .{ .ok = if (tab.history_open) "History opened" else "History closed" };
+                    }
+                }
+                return .{ .err = .{ .message = "No Repeater tab selected" } };
+            },
+            .repeater_pretty => {
+                return .{ .err = .{ .message = "Not available in this build" } };
+            },
+            .repeater_diff => {
+                return .{ .err = .{ .message = "Not available in this build" } };
+            },
+            .repeater_redirects => {
+                self.repeater_follow_redirects = !self.repeater_follow_redirects;
+                return .{ .ok = if (self.repeater_follow_redirects) "Redirects: on (not followed in Stage 200)" else "Redirects: off" };
+            },
+            .repeater_previous => {
+                if (self.repeater_manager) |mgr| {
+                    mgr.selectPrev();
+                    return .{ .ok = "" };
+                }
+                return .{ .err = .{ .message = "Repeater not initialized" } };
+            },
+            .repeater_next => {
+                if (self.repeater_manager) |mgr| {
+                    mgr.selectNext();
+                    return .{ .ok = "" };
+                }
+                return .{ .err = .{ .message = "Repeater not initialized" } };
+            },
+            .repeater_close => {
+                if (self.repeater_manager) |mgr| {
+                    mgr.closeTab(mgr.selected_index, false) catch |err| {
+                        if (err == error.DirtyRequiresConfirmation or err == error.ActiveSendRequiresConfirmation) {
+                            return .{ .needs_confirmation = .{ .prompt = "Discard unsent edits? [y/N]", .action = .repeater_close } };
+                        }
+                        return .{ .err = .{ .message = @errorName(err) } };
+                    };
+                    return .{ .ok = "Closed Repeater tab" };
+                }
+                return .{ .err = .{ .message = "Repeater not initialized" } };
+            },
+            .app_quit => {
+                const ctx = self.getActionContext();
+                if (ctx.repeater_has_dirty_tabs) {
+                    return .{ .needs_confirmation = .{ .prompt = "Quit and discard unsent edits? [y/N]", .action = .app_quit } };
+                }
+                self.should_quit = true;
+                return .{ .ok = "Quitting..." };
+            },
+            .export_write => {
+                const target_path: []const u8 = if (request.args.len > 0)
+                    request.args[0]
+                else blk: {
+                    if (self.export_manager.last_successful_path) |p| {
+                        break :blk p;
+                    } else {
+                        return .{ .err = .{ .message = "No export path has been set" } };
+                    }
+                };
+
+                const fmt: @import("../export/mod.zig").ExportFormat = if (std.mem.endsWith(u8, target_path, ".jsonl"))
+                    .jsonl
+                else
+                    .har;
+
+                const store = self.session_store orelse return .{ .err = .{ .message = "Session store not initialized" } };
+                const snap = @import("../export/mod.zig").takeSnapshot(self.allocator, store) catch |err| {
+                    return .{ .err = .{ .message = @errorName(err) } };
+                };
+                self.export_manager.startExport(.{ .format = fmt, .path = target_path }, snap) catch |err| {
+                    if (err == error.ExportAlreadyInProgress) {
+                        return .{ .err = .{ .message = "Export already in progress" } };
+                    }
+                    return .{ .err = .{ .message = @errorName(err) } };
+                };
+                return .{ .ok = "" };
+            },
+            .config_set => {
+                if (request.args.len < 2) return .{ .err = .{ .message = "Usage: :set <key> <value>" } };
+                const key = request.args[0];
+                const val = request.args[1];
+
+                if (std.mem.eql(u8, key, "tls.ca_cert_path") or std.mem.eql(u8, key, "tls.ca_key_path")) {
+                    return .{ .err = .{ .message = "CA path changes require restart" } };
+                }
+
+                if (std.mem.eql(u8, key, "ui.color_mode")) {
+                    const mode = @import("theme.zig").ColorMode.fromString(val) orelse {
+                        return .{ .err = .{ .message = "Invalid color_mode (expected auto, truecolor, ansi256, ansi16, mono)" } };
+                    };
+                    self.theme_manager.setColorMode(mode);
+                    self.allocator.free(self.config.ui.color_mode);
+                    self.config.ui.color_mode = self.allocator.dupe(u8, val) catch return .{ .err = .{ .message = "Out of memory" } };
+                    const msg = std.fmt.bufPrint(&self.diag_msg_buf, "Theme: {s} ({s})", .{
+                        self.theme_manager.active_theme.name,
+                        @tagName(self.theme_manager.active_mode),
+                    }) catch return .{ .err = .{ .message = "Buffer overflow" } };
+                    return .{ .ok = msg };
+                }
+
+                if (std.mem.eql(u8, key, "ui.theme")) {
+                    self.theme_manager.setTheme(val) catch {
+                        return .{ .err = .{ .message = "Unknown theme" } };
+                    };
+                    self.allocator.free(self.config.ui.theme);
+                    self.config.ui.theme = self.allocator.dupe(u8, self.theme_manager.active_theme.name) catch return .{ .err = .{ .message = "Out of memory" } };
+                    const msg = std.fmt.bufPrint(&self.diag_msg_buf, "Theme: {s} ({s})", .{
+                        self.theme_manager.active_theme.name,
+                        @tagName(self.theme_manager.active_mode),
+                    }) catch return .{ .err = .{ .message = "Buffer overflow" } };
+                    return .{ .ok = msg };
+                }
+
+                if (std.mem.startsWith(u8, key, "ui.colors.")) {
+                    const token_name = key[10..];
+                    if (val.len != 7 or val[0] != '#') {
+                        return .{ .err = .{ .message = "Color must be #RRGGBB hex" } };
+                    }
+                    var hex: [7]u8 = undefined;
+                    @memcpy(&hex, val[0..7]);
+                    for (hex[1..7]) |c| {
+                        if (!std.ascii.isHex(c)) return .{ .err = .{ .message = "Color must contain valid hexadecimal characters" } };
+                    }
+
+                    if (std.mem.eql(u8, token_name, "bg")) {
+                        self.config.ui.colors.bg = hex;
+                    } else if (std.mem.eql(u8, token_name, "panel")) {
+                        self.config.ui.colors.panel = hex;
+                    } else if (std.mem.eql(u8, token_name, "border")) {
+                        self.config.ui.colors.border = hex;
+                    } else if (std.mem.eql(u8, token_name, "border_focus")) {
+                        self.config.ui.colors.border_focus = hex;
+                    } else if (std.mem.eql(u8, token_name, "text")) {
+                        self.config.ui.colors.text = hex;
+                    } else if (std.mem.eql(u8, token_name, "text_muted")) {
+                        self.config.ui.colors.text_muted = hex;
+                    } else if (std.mem.eql(u8, token_name, "accent")) {
+                        self.config.ui.colors.accent = hex;
+                    } else if (std.mem.eql(u8, token_name, "success")) {
+                        self.config.ui.colors.success = hex;
+                    } else if (std.mem.eql(u8, token_name, "warning")) {
+                        self.config.ui.colors.warning = hex;
+                    } else if (std.mem.eql(u8, token_name, "error") or std.mem.eql(u8, token_name, "error_color")) {
+                        self.config.ui.colors.error_color = hex;
+                    } else if (std.mem.eql(u8, token_name, "selection_bg")) {
+                        self.config.ui.colors.selection_bg = hex;
+                    } else if (std.mem.eql(u8, token_name, "selection_text")) {
+                        self.config.ui.colors.selection_text = hex;
+                    } else {
+                        return .{ .err = .{ .message = "Unknown color token" } };
+                    }
+                    return .{ .ok = "Color updated" };
+                }
+
+                if (std.mem.eql(u8, key, "proxy.port")) {
+                    const p = std.fmt.parseInt(u16, val, 10) catch return .{ .err = .{ .message = "Invalid port (1..65535)" } };
+                    if (p == 0) return .{ .err = .{ .message = "Port must be in range 1..65535" } };
+                    self.port = p;
+                    self.config.proxy.port = p;
+                    return .{ .ok = "Proxy port updated" };
+                } else if (std.mem.eql(u8, key, "proxy.host")) {
+                    if (val.len == 0 or val.len > 253) return .{ .err = .{ .message = "Host must be nonempty and at most 253 bytes" } };
+                    self.allocator.free(self.config.proxy.host);
+                    self.config.proxy.host = self.allocator.dupe(u8, val) catch return .{ .err = .{ .message = "Out of memory" } };
+                    return .{ .ok = "Proxy host updated" };
+                } else if (std.mem.eql(u8, key, "proxy.max_connections")) {
+                    const mc = std.fmt.parseInt(u16, val, 10) catch return .{ .err = .{ .message = "Invalid max_connections (1..65535)" } };
+                    if (mc == 0) return .{ .err = .{ .message = "Max connections must be in range 1..65535" } };
+                    const cur = if (self.listener) |l| l.activeConnectionCount() else 0;
+                    if (mc < cur) return .{ .err = .{ .message = "Cannot decrease max connections below active connections" } };
+                    self.config.proxy.max_connections = mc;
+                    return .{ .ok = "Proxy max connections updated" };
+                } else if (std.mem.eql(u8, key, "intercept.enabled")) {
+                    const b = if (std.mem.eql(u8, val, "true")) true else if (std.mem.eql(u8, val, "false")) false else return .{ .err = .{ .message = "Expected true/false" } };
+                    self.config.intercept.enabled = b;
+                    if (self.intercept_controller) |ctrl| ctrl.enabled = b;
+                    return .{ .ok = "Intercept enabled updated" };
+                } else if (std.mem.eql(u8, key, "repeater.follow_redirects")) {
+                    const b = if (std.mem.eql(u8, val, "true")) true else if (std.mem.eql(u8, val, "false")) false else return .{ .err = .{ .message = "Expected true/false" } };
+                    self.config.repeater.follow_redirects = b;
+                    self.repeater_follow_redirects = b;
+                    return .{ .ok = "Follow redirects updated" };
+                } else if (std.mem.eql(u8, key, "export.default_format")) {
+                    if (std.mem.eql(u8, val, "har")) {
+                        self.config.export_config.default_format = .har;
+                    } else if (std.mem.eql(u8, val, "jsonl")) {
+                        self.config.export_config.default_format = .jsonl;
+                    } else {
+                        return .{ .err = .{ .message = "export.default_format must be 'har' or 'jsonl'" } };
+                    }
+                    return .{ .ok = "Default export format updated" };
+                } else if (std.mem.startsWith(u8, key, "fuzzer.")) {
+                    if (self.fuzzer_controller) |ctrl| {
+                        if (ctrl.model.state.isActive()) {
+                            return .{ .err = .{ .message = "Cannot change configuration during active attack" } };
+                        }
+                    }
+                    const field_name = key[7..];
+                    if (std.mem.eql(u8, field_name, "payload_kind")) {
+                        if (!std.mem.eql(u8, val, "wordlist") and !std.mem.eql(u8, val, "numeric") and !std.mem.eql(u8, val, "charset")) {
+                            return .{ .err = .{ .message = "payload_kind must be 'wordlist', 'numeric', or 'charset'" } };
+                        }
+                        self.allocator.free(self.config.fuzzer.payload_kind);
+                        self.config.fuzzer.payload_kind = self.allocator.dupe(u8, val) catch return .{ .err = .{ .message = "Out of memory" } };
+                        return .{ .ok = "Fuzzer payload_kind updated" };
+                    } else if (std.mem.eql(u8, field_name, "wordlist_path")) {
+                        self.allocator.free(self.config.fuzzer.wordlist_path);
+                        self.config.fuzzer.wordlist_path = self.allocator.dupe(u8, val) catch return .{ .err = .{ .message = "Out of memory" } };
+                        return .{ .ok = "Fuzzer wordlist_path updated" };
+                    } else if (std.mem.eql(u8, field_name, "numeric_start")) {
+                        const n = std.fmt.parseInt(i64, val, 10) catch return .{ .err = .{ .message = "Invalid integer for numeric_start" } };
+                        self.config.fuzzer.numeric_start = n;
+                        return .{ .ok = "Fuzzer numeric_start updated" };
+                    } else if (std.mem.eql(u8, field_name, "numeric_end")) {
+                        const n = std.fmt.parseInt(i64, val, 10) catch return .{ .err = .{ .message = "Invalid integer for numeric_end" } };
+                        self.config.fuzzer.numeric_end = n;
+                        return .{ .ok = "Fuzzer numeric_end updated" };
+                    } else if (std.mem.eql(u8, field_name, "numeric_step")) {
+                        const n = std.fmt.parseInt(i64, val, 10) catch return .{ .err = .{ .message = "Invalid integer for numeric_step" } };
+                        if (n == 0) return .{ .err = .{ .message = "numeric_step must be non-zero" } };
+                        self.config.fuzzer.numeric_step = n;
+                        return .{ .ok = "Fuzzer numeric_step updated" };
+                    } else if (std.mem.eql(u8, field_name, "charset")) {
+                        if (val.len == 0) return .{ .err = .{ .message = "charset cannot be empty" } };
+                        self.allocator.free(self.config.fuzzer.charset);
+                        self.config.fuzzer.charset = self.allocator.dupe(u8, val) catch return .{ .err = .{ .message = "Out of memory" } };
+                        return .{ .ok = "Fuzzer charset updated" };
+                    } else if (std.mem.eql(u8, field_name, "min_length")) {
+                        const n = std.fmt.parseInt(u8, val, 10) catch return .{ .err = .{ .message = "Invalid min_length (1..12)" } };
+                        if (n < 1 or n > 12) return .{ .err = .{ .message = "min_length must be between 1 and 12" } };
+                        self.config.fuzzer.min_length = n;
+                        return .{ .ok = "Fuzzer min_length updated" };
+                    } else if (std.mem.eql(u8, field_name, "max_length")) {
+                        const n = std.fmt.parseInt(u8, val, 10) catch return .{ .err = .{ .message = "Invalid max_length (1..12)" } };
+                        if (n < 1 or n > 12) return .{ .err = .{ .message = "max_length must be between 1 and 12" } };
+                        self.config.fuzzer.max_length = n;
+                        return .{ .ok = "Fuzzer max_length updated" };
+                    } else {
+                        return .{ .err = .{ .message = "Unknown fuzzer config key" } };
+                    }
+                } else {
+                    return .{ .err = .{ .message = "Unknown config key" } };
+                }
+            },
+            .scope_add => {
+                if (request.args.len == 0) {
+                    return .{ .err = .{ .message = "Usage: :scope add [include|exclude] <pattern>" } };
+                }
+                var is_exclude = false;
+                var pattern: []const u8 = "";
+                if (request.args.len == 1) {
+                    pattern = request.args[0];
+                } else if (std.mem.eql(u8, request.args[0], "include")) {
+                    pattern = request.args[1];
+                } else if (std.mem.eql(u8, request.args[0], "exclude")) {
+                    is_exclude = true;
+                    pattern = request.args[1];
+                } else {
+                    return .{ .err = .{ .message = "Usage: :scope add [include|exclude] <pattern>" } };
+                }
+
+                var candidate = self.scope.clone(self.allocator) catch return .{ .err = .{ .message = "Out of memory" } };
+                errdefer candidate.deinit();
+
+                const add_res = if (is_exclude)
+                    candidate.addExclude(pattern, .runtime)
+                else
+                    candidate.addInclude(pattern, .runtime);
+
+                if (add_res) |_| {
+                    self.scope.deinit();
+                    self.scope = candidate;
+                    return .{ .ok = "Scope rule added" };
+                } else |err| {
+                    candidate.deinit();
+                    return .{ .err = .{ .message = switch (err) {
+                        error.DuplicatePattern => "Duplicate pattern",
+                        error.RuleLimitExceeded => "Scope rule limit exceeded (max 256)",
+                        error.EmptyPattern => "Empty pattern",
+                        error.PatternTooLong => "Pattern exceeds maximum length of 512 bytes",
+                        error.InvalidPattern => "Invalid host pattern",
+                        else => @errorName(err),
+                    } } };
+                }
+            },
+            .scope_remove => {
+                if (request.args.len == 0) {
+                    return .{ .err = .{ .message = "Usage: :scope remove [include|exclude] <pattern>" } };
+                }
+                var mode: enum { auto, include, exclude } = .auto;
+                var pattern: []const u8 = "";
+                if (request.args.len == 1) {
+                    pattern = request.args[0];
+                } else if (std.mem.eql(u8, request.args[0], "include")) {
+                    mode = .include;
+                    pattern = request.args[1];
+                } else if (std.mem.eql(u8, request.args[0], "exclude")) {
+                    mode = .exclude;
+                    pattern = request.args[1];
+                } else {
+                    return .{ .err = .{ .message = "Usage: :scope remove [include|exclude] <pattern>" } };
+                }
+
+                var candidate = self.scope.clone(self.allocator) catch return .{ .err = .{ .message = "Out of memory" } };
+                errdefer candidate.deinit();
+
+                const rem_res = switch (mode) {
+                    .auto => candidate.removeInclude(pattern) catch |e| switch (e) {
+                        error.ScopePatternNotFound => candidate.removeExclude(pattern),
+                        else => return .{ .err = .{ .message = @errorName(e) } },
+                    },
+                    .include => candidate.removeInclude(pattern),
+                    .exclude => candidate.removeExclude(pattern),
+                };
+
+                if (rem_res) |_| {
+                    self.scope.deinit();
+                    self.scope = candidate;
+                    return .{ .ok = "Scope rule removed" };
+                } else |err| {
+                    candidate.deinit();
+                    return .{ .err = .{ .message = switch (err) {
+                        error.ScopePatternNotFound => "Scope pattern not found",
+                        else => @errorName(err),
+                    } } };
+                }
+            },
+            .scope_clear => {
+                if (request.args.len == 0) {
+                    return .{ .err = .{ .message = "Usage: :scope clear <include|exclude|all>" } };
+                }
+                const target = request.args[0];
+                var candidate = self.scope.clone(self.allocator) catch return .{ .err = .{ .message = "Out of memory" } };
+                errdefer candidate.deinit();
+
+                if (std.mem.eql(u8, target, "include")) {
+                    candidate.clearInclude();
+                } else if (std.mem.eql(u8, target, "exclude")) {
+                    candidate.clearExclude();
+                } else if (std.mem.eql(u8, target, "all")) {
+                    candidate.clearAll();
+                } else {
+                    candidate.deinit();
+                    return .{ .err = .{ .message = "Usage: :scope clear <include|exclude|all>" } };
+                }
+
+                self.scope.deinit();
+                self.scope = candidate;
+                return .{ .ok = "Scope rules cleared" };
+            },
+            .scope_list => {
+                self.setActiveTab(.settings);
+                return .{ .ok = "Scope rules listed" };
+            },
+            .sessions_clear => {
+                return .{ .needs_confirmation = .{ .prompt = "Clear all captured sessions? [y/N]", .action = .sessions_clear } };
+            },
+            .proxy_port => {
+                if (request.args.len == 0) return .{ .err = .{ .message = ":port <1..65535>" } };
+                const p = std.fmt.parseInt(u16, request.args[0], 10) catch {
+                    return .{ .err = .{ .message = "Invalid port number: must be 1..65535" } };
+                };
+                if (p == 0) return .{ .err = .{ .message = "Port must be in range 1..65535" } };
+                self.port = p;
+                self.config.proxy.port = p;
+                return .{ .ok = "Proxy port updated" };
+            },
+            .theme_select => {
+                if (request.args.len == 0) {
+                    return .{ .err = .{ .message = "Usage: :theme <name>" } };
+                }
+                const name = request.args[0];
+                self.theme_manager.setTheme(name) catch {
+                    return .{ .err = .{ .message = "Unknown theme" } };
+                };
+                self.allocator.free(self.config.ui.theme);
+                self.config.ui.theme = self.allocator.dupe(u8, self.theme_manager.active_theme.name) catch return .{ .err = .{ .message = "Out of memory" } };
+                const msg = std.fmt.bufPrint(&self.diag_msg_buf, "Theme: {s} ({s})", .{
+                    self.theme_manager.active_theme.name,
+                    @tagName(self.theme_manager.active_mode),
+                }) catch return .{ .err = .{ .message = "Buffer overflow" } };
+                return .{ .ok = msg };
+            },
+            .export_har => {
+                if (request.args.len == 0) return .{ .err = .{ .message = "Usage: :export har <path>" } };
+                const path = request.args[0];
+                const store = self.session_store orelse return .{ .err = .{ .message = "Session store not initialized" } };
+                const snap = @import("../export/mod.zig").takeSnapshot(self.allocator, store) catch |err| {
+                    return .{ .err = .{ .message = @errorName(err) } };
+                };
+                self.export_manager.startExport(.{ .format = .har, .path = path }, snap) catch |err| {
+                    if (err == error.ExportAlreadyInProgress) {
+                        return .{ .err = .{ .message = "Export already in progress" } };
+                    }
+                    return .{ .err = .{ .message = @errorName(err) } };
+                };
+                return .{ .ok = "" };
+            },
+            .export_jsonl => {
+                if (request.args.len == 0) return .{ .err = .{ .message = "Usage: :export jsonl <path>" } };
+                const path = request.args[0];
+                const store = self.session_store orelse return .{ .err = .{ .message = "Session store not initialized" } };
+                const snap = @import("../export/mod.zig").takeSnapshot(self.allocator, store) catch |err| {
+                    return .{ .err = .{ .message = @errorName(err) } };
+                };
+                self.export_manager.startExport(.{ .format = .jsonl, .path = path }, snap) catch |err| {
+                    if (err == error.ExportAlreadyInProgress) {
+                        return .{ .err = .{ .message = "Export already in progress" } };
+                    }
+                    return .{ .err = .{ .message = @errorName(err) } };
+                };
+                return .{ .ok = "" };
+            },
+            .help => {
+                const topic_name = if (request.args.len > 0) request.args[0] else "index";
+                if (@import("../help/mod.zig").findTopic(topic_name)) |topic| {
+                    const prev_p = if (self.help_overlay) |hov| hov.previous_pane else self.focus_ring.active();
+                    self.help_overlay = .{
+                        .topic = topic,
+                        .scroll_offset = 0,
+                        .previous_pane = prev_p,
+                    };
+                    return .{ .ok = "" };
+                } else {
+                    const msg = std.fmt.bufPrint(&self.diag_msg_buf, "Unknown help topic: {s}", .{topic_name}) catch "Unknown help topic";
+                    return .{ .err = .{ .message = msg } };
+                }
+            },
+            .ca_install => {
+                return .{ .err = .{ .message = "Not available in this build" } };
+            },
+            .ca_regen => {
+                return .{ .needs_confirmation = .{ .prompt = "Regenerate the interception CA? [y/N]", .action = .ca_regen } };
+            },
+            .fuzzer_open_from_proxy => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                const store = self.session_store orelse return .{ .err = .{ .message = "Session store not initialized" } };
+
+                var ex_id: ?u64 = null;
+                if (self.intercept_controller) |ic| {
+                    if (ic.queue.len > 0) {
+                        if (ic.queue.peek(ic.selected_queue_index)) |held| {
+                            ex_id = held.request.exchange_id;
+                        }
+                    }
+                }
+                if (ex_id == null) {
+                    ex_id = self.getSelectedExchangeId();
+                }
+
+                const target_id = ex_id orelse return .{ .err = .{ .message = "No selected request to fuzz" } };
+
+                ctrl.cloneFromExchange(target_id, store, false) catch |err| {
+                    switch (err) {
+                        error.AttackActive, error.ReplacementDeclined => {
+                            if (ctrl.model.confirmation) |conf| {
+                                return .{ .needs_confirmation = .{
+                                    .prompt = conf.prompt,
+                                    .action = .fuzzer_open_from_proxy,
+                                } };
+                            }
+                            return .{ .err = .{ .message = "Attack active" } };
+                        },
+                        error.ExchangeEvicted => return .{ .err = .{ .message = "Selected request is no longer stored" } },
+                        error.RequestTruncated => return .{ .err = .{ .message = "Truncated requests cannot be fuzzed" } },
+                        error.RequestNotEditable => return .{ .err = .{ .message = "Request is not editable" } },
+                        else => return .{ .err = .{ .message = @errorName(err) } },
+                    }
+                };
+
+                self.setActiveTab(.fuzzer);
+                return .{ .ok = "Cloned to Fuzzer" };
+            },
+            .fuzzer_start => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                ctrl.startAttackWithStore(self.session_store) catch |err| {
+                    return .{ .err = .{ .message = switch (err) {
+                        error.AttackIdExhausted => "Attack ID space exhausted",
+                        error.InvalidState => "Cannot start attack in current state",
+                        else => @errorName(err),
+                    } } };
+                };
+                return .{ .ok = "Attack started" };
+            },
+            .fuzzer_pause => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                ctrl.pauseAttack() catch |err| {
+                    return .{ .err = .{ .message = @errorName(err) } };
+                };
+                return .{ .ok = "Attack paused" };
+            },
+            .fuzzer_resume => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                ctrl.resumeAttack() catch |err| {
+                    return .{ .err = .{ .message = @errorName(err) } };
+                };
+                return .{ .ok = "Attack resumed" };
+            },
+            .fuzzer_cancel => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                ctrl.cancelAttack() catch |err| {
+                    return .{ .err = .{ .message = @errorName(err) } };
+                };
+                return .{ .ok = "Attack cancelled" };
+            },
+            .fuzzer_mark_position => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                if (ctrl.model.confirmation) |conf| {
+                    return .{ .needs_confirmation = .{
+                        .prompt = conf.prompt,
+                        .action = .fuzzer_mark_position,
+                    } };
+                }
+                ctrl.wrapVisualSelection() catch |err| {
+                    if (ctrl.model.confirmation) |conf| {
+                        return .{ .needs_confirmation = .{
+                            .prompt = conf.prompt,
+                            .action = .fuzzer_mark_position,
+                        } };
+                    }
+                    if (err == error.InvalidState and !ctrl.model.editor.isVisualActive()) {
+                        return .{ .err = .{ .message = "No visual selection" } };
+                    }
+                    const msg = if (ctrl.model.diagnostic) |d| d else @errorName(err);
+                    return .{ .err = .{ .message = msg } };
+                };
+                self.mode = .normal;
+                return .{ .ok = "Position marked" };
+            },
+            .fuzzer_clear_positions => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                if (ctrl.model.confirmation) |conf| {
+                    return .{ .needs_confirmation = .{
+                        .prompt = conf.prompt,
+                        .action = .fuzzer_clear_positions,
+                    } };
+                }
+                ctrl.clearPositions() catch |err| {
+                    if (ctrl.model.confirmation) |conf| {
+                        return .{ .needs_confirmation = .{
+                            .prompt = conf.prompt,
+                            .action = .fuzzer_clear_positions,
+                        } };
+                    }
+                    const msg = if (ctrl.model.diagnostic) |d| d else @errorName(err);
+                    return .{ .err = .{ .message = msg } };
+                };
+                return .{ .ok = "Positions cleared" };
+            },
+            .fuzzer_validate_positions => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                const count = ctrl.validatePositions() catch |err| {
+                    const msg = if (ctrl.model.diagnostic) |d| d else @errorName(err);
+                    return .{ .err = .{ .message = msg } };
+                };
+                const msg = std.fmt.bufPrint(&self.diag_msg_buf, "{d} payload positions", .{count}) catch "Validated positions";
+                return .{ .ok = msg };
+            },
+            .fuzzer_load_wordlist => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                if (ctrl.model.state.isActive()) {
+                    return .{ .err = .{ .message = "Cannot configure payloads during active attack" } };
+                }
+
+                if (request.args.len == 0) {
+                    return .{ .ok = "Payload configuration" };
+                }
+
+                const subcmd = request.args[0];
+                if (std.mem.eql(u8, subcmd, "wordlist")) {
+                    if (request.args.len < 2) return .{ .err = .{ .message = "Usage: /payloads wordlist <path>" } };
+                    const path = request.args[1];
+                    ctrl.startIndexingWordlist(path) catch |err| {
+                        return .{ .err = .{ .message = @errorName(err) } };
+                    };
+                    return .{ .ok = "Indexing wordlist..." };
+                } else if (std.mem.eql(u8, subcmd, "range")) {
+                    if (request.args.len < 4) return .{ .err = .{ .message = "Usage: /payloads range <start> <end> <step>" } };
+                    const start = std.fmt.parseInt(i64, request.args[1], 10) catch return .{ .err = .{ .message = "Invalid start integer" } };
+                    const end = std.fmt.parseInt(i64, request.args[2], 10) catch return .{ .err = .{ .message = "Invalid end integer" } };
+                    const step = std.fmt.parseInt(i64, request.args[3], 10) catch return .{ .err = .{ .message = "Invalid step integer" } };
+                    ctrl.setNumericRange(start, end, step) catch |err| {
+                        return .{ .err = .{ .message = @errorName(err) } };
+                    };
+                    return .{ .ok = "Numeric range configured" };
+                } else if (std.mem.eql(u8, subcmd, "charset")) {
+                    if (request.args.len < 4) return .{ .err = .{ .message = "Usage: /payloads charset <symbols> <min> <max>" } };
+                    const symbols = request.args[1];
+                    const min_len = std.fmt.parseInt(u8, request.args[2], 10) catch return .{ .err = .{ .message = "Invalid min length" } };
+                    const max_len = std.fmt.parseInt(u8, request.args[3], 10) catch return .{ .err = .{ .message = "Invalid max length" } };
+                    ctrl.setCharset(symbols, min_len, max_len) catch |err| {
+                        return .{ .err = .{ .message = @errorName(err) } };
+                    };
+                    return .{ .ok = "Charset configured" };
+                } else {
+                    // Fallback for path argument without "wordlist" keyword
+                    const path = subcmd;
+                    ctrl.startIndexingWordlist(path) catch |err| {
+                        return .{ .err = .{ .message = @errorName(err) } };
+                    };
+                    return .{ .ok = "Indexing wordlist..." };
+                }
+            },
+            .fuzzer_sort => {
+                return .{ .ok = "Results sorted" };
+            },
+        }
+    }
+
+    pub fn dispatchAction(self: *App, action: vim.Action) void {
+        const act_id: ?@import("command.zig").ActionId = switch (action) {
+            .toggle_intercept => .intercept_toggle,
+            .forward_held => blk: {
+                if (self.active_tab == .proxy) {
+                    const has_held_sel = (self.intercept_controller != null and self.intercept_controller.?.queue.len > 0 and self.focus_ring.active() != .history);
+                    if (!has_held_sel and self.events.items.len > 0) {
+                        break :blk .fuzzer_open_from_proxy;
+                    }
+                }
+                break :blk .intercept_forward;
+            },
+            .drop_held => .intercept_drop,
+            .forward_all => .intercept_forward_all,
+            .edit_held => .intercept_edit,
+            .previous_held => .intercept_previous,
+            .next_held => .intercept_next,
+            .open_repeater => .proxy_open_repeater,
+            .repeater_send => .repeater_send,
+            .new_repeater_tab => .repeater_new,
+            .close_repeater_tab => .repeater_close,
+            .toggle_history => .repeater_history,
+            .next_repeater_instance => .repeater_next,
+            .previous_repeater_instance => .repeater_previous,
+            .quit, .close_context => .app_quit,
+            else => null,
+        };
+
+        if (act_id) |id| {
+            const res = self.executeAction(.{ .id = id });
+            switch (res) {
+                .ok => |msg| self.status_message = if (msg.len > 0) msg else null,
+                .needs_confirmation => |conf| {
+                    self.confirmation_modal = conf;
+                    self.status_message = conf.prompt;
+                },
+                .err => |diag| self.status_message = diag.message,
+            }
+        }
+    }
+
+    pub fn focusedSearchTarget(self: *const App) search.Target {
+        if (self.active_tab == .proxy) {
+            switch (self.focus_ring.active()) {
+                .history => return .proxy_history,
+                .request => {
+                    if (self.getSelectedExchangeId()) |ex_id| {
+                        return .{ .proxy_request = ex_id };
+                    }
+                    return .proxy_history;
+                },
+                .response => {
+                    if (self.getSelectedExchangeId()) |ex_id| {
+                        return .{ .proxy_response = ex_id };
+                    }
+                    return .proxy_history;
+                },
+            }
+        }
+        return .proxy_history;
+    }
+
+    pub fn beginSearch(self: *App, target: search.Target) !void {
+        self.mode = .search;
+        self.search_state.target = target;
+        self.search_state.phase = .editing;
+        self.search_state.query_len = 0;
+        self.search_state.original_selected_event_id = self.getSelectedExchangeId();
+        self.search_state.original_scroll_offset = self.scroll_offset;
+        self.dock.clear();
+        self.dock.setText("/find ");
+    }
+
+    pub fn cancelSearch(self: *App) void {
+        if (self.search_state.original_selected_event_id) |orig_id| {
+            const vis = self.getVisibleEvents();
+            for (vis, 0..) |ev, i| {
+                if (ev.id == orig_id) {
+                    self.selected_index = i;
+                    break;
+                }
+            }
+        }
+        self.scroll_offset = self.search_state.original_scroll_offset;
+        self.panes[0].scroll_offset = self.scroll_offset;
+        self.search_state.clearDraft();
+        self.mode = .normal;
+        self.dock.clear();
+    }
+
+    pub fn commitSearch(self: *App) void {
+        self.search_state.commit();
+        self.mode = .normal;
+        self.dock.clear();
+    }
+
+    pub fn jumpToCurrentMatch(self: *App) void {
+        if (self.search_state.target) |tgt| {
+            switch (tgt) {
+                .proxy_history => {
+                    if (self.search_state.getActiveEventId()) |ev_id| {
+                        const vis = self.getVisibleEvents();
+                        for (vis, 0..) |ev, i| {
+                            if (ev.id == ev_id) {
+                                self.selected_index = i;
+                                self.adjustScroll();
+                                break;
+                            }
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    pub fn updateSearchMatches(self: *App) !void {
+        if (self.search_state.target) |tgt| {
+            switch (tgt) {
+                .proxy_history => {
+                    try self.search_state.updateEventMatches(self.getVisibleEvents());
+                    self.jumpToCurrentMatch();
+                },
+                .proxy_request, .proxy_response => {
+                    // In-pane text matches will be evaluated during rendering or query update
+                },
+                else => {},
+            }
+        }
+    }
+
+    pub fn handleKey(self: *App, key: KeyEvent) void {
+        // Confirmation modal handling (Spec 205 & 301)
+        if (self.confirmation_modal) |conf| {
+            if (key.key == .char and (key.ch == 'y' or key.ch == 'Y')) {
+                switch (conf.action) {
+                    .sessions_clear => {
+                        self.events.clearRetainingCapacity();
+                        self.visible_exchange_ids.clearRetainingCapacity();
+                        self.visible_events.clearRetainingCapacity();
+                        self.clearProxyViewers();
+                        if (self.session_store) |store| store.clear();
+                        self.status_message = "All captured sessions cleared";
+                    },
+                    .ca_regen => {
+                        self.status_message = "Not available in this build";
+                    },
+                    .app_quit => {
+                        self.should_quit = true;
+                    },
+                    .repeater_close => {
+                        if (self.repeater_manager) |mgr| {
+                            if (mgr.pending_close_index) |idx| {
+                                mgr.closeTab(idx, true) catch {};
+                            } else {
+                                mgr.closeTab(mgr.selected_index, true) catch {};
+                            }
+                        }
+                        self.status_message = null;
+                    },
+                    .fuzzer_open_from_proxy => {
+                        if (self.fuzzer_controller) |ctrl| {
+                            ctrl.handleConfirmation(true, self.session_store) catch |err| {
+                                self.status_message = @errorName(err);
+                                self.confirmation_modal = null;
+                                return;
+                            };
+                            self.setActiveTab(.fuzzer);
+                            self.status_message = "Cloned to Fuzzer";
+                        }
+                    },
+                    .fuzzer_mark_position, .fuzzer_clear_positions => {
+                        if (self.fuzzer_controller) |ctrl| {
+                            ctrl.handleConfirmation(true, self.session_store) catch {};
+                        }
+                    },
+                    else => {},
+                }
+            } else {
+                if (conf.action == .fuzzer_open_from_proxy or conf.action == .fuzzer_mark_position or conf.action == .fuzzer_clear_positions) {
+                    if (self.fuzzer_controller) |ctrl| {
+                        ctrl.handleConfirmation(false, self.session_store) catch {};
+                    }
+                }
+            }
+            self.confirmation_modal = null;
+            self.status_message = null;
+            return;
+        }
+
+        // Legacy confirmation prompt handling
+        if (self.confirmation_prompt) |prompt| {
+            if (key.key == .char and (key.ch == 'y' or key.ch == 'Y')) {
+                if (self.repeater_manager) |mgr| {
+                    switch (prompt) {
+                        .discard_unsent_edits, .cancel_active_send => {
+                            if (mgr.pending_close_index) |idx| {
+                                mgr.closeTab(idx, true) catch {};
+                            }
+                        },
+                        .replace_unsent_edits => {
+                            if (mgr.getSelectedTab()) |tab| {
+                                if (mgr.pending_load_history_index) |idx| {
+                                    mgr.loadHistory(tab, idx, true) catch {};
+                                }
+                            }
+                        },
+                    }
+                }
+            } else {
+                if (self.repeater_manager) |mgr| {
+                    mgr.pending_close_index = null;
+                    mgr.pending_load_history_index = null;
+                }
+            }
+            self.confirmation_prompt = null;
+            self.status_message = null;
+            return;
+        }
+
+        // Ctrl+Enter send from any mode in Repeater
+        if (key.modifiers.ctrl and (key.key == .enter or key.ch == 10 or key.ch == 13)) {
+            if (self.active_tab == .repeater) {
+                self.dispatchAction(.repeater_send);
+                return;
+            }
+        }
+
+        // Insert mode handling
+        if (self.mode == .insert) {
+            const active_ed = self.getActiveEditor();
+            if (active_ed) |ed| {
+                const res = vim.routeInsertKey(key);
+                switch (res) {
+                    .action => |act| {
+                        const vp_h = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+                        const vp_w = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+                        const keep_editing = ed.applyAction(act, vp_h, vp_w) catch false;
+                        if (self.active_tab == .fuzzer and self.fuzzer_controller != null) {
+                            self.fuzzer_controller.?.model.template_dirty = true;
+                        }
+                        if (!keep_editing or act == .exit_insert) {
+                            self.mode = if (self.intercept_controller != null and self.intercept_controller.?.queue.len > 0) .intercept else .normal;
+                        }
+                        self.status_message = null;
+                        return;
+                    },
+                    .unsupported_chord => {
+                        self.status_message = "Unsupported Insert key";
+                        return;
+                    },
+                    .none => return,
+                }
+            } else {
+                if (key.key == .escape) {
+                    self.mode = .normal;
+                    return;
+                }
+            }
+        }
+
+        // Visual mode handling (Spec 306 Section 4 & 7)
+        if (self.mode == .visual or self.mode == .visual_line) {
+            const active_pane_opt = self.getActiveTextPane();
+            if (active_pane_opt) |pane| {
+                if (key.key == .escape) {
+                    pane.clearVisual();
+                    self.mode = .normal;
+                    self.status_message = null;
+                    return;
+                }
+                if (key.key == .char and (key.ch == 0x00A7 or key.ch == '§')) {
+                    if (self.active_tab == .fuzzer and self.fuzzer_controller != null) {
+                        const ctrl = self.fuzzer_controller.?;
+                        ctrl.wrapVisualSelection() catch |err| {
+                            const msg = if (ctrl.model.diagnostic) |d| d else @errorName(err);
+                            self.status_message = msg;
+                            return;
+                        };
+                        self.mode = .normal;
+                        self.status_message = "Position marked";
+                        return;
+                    }
+                }
+                if (key.key == .char and key.ch == 'y') {
+                    _ = self.yankVisualSelection(pane);
+                    return;
+                }
+                if (key.key == .char and key.ch == 'v') {
+                    if (self.mode == .visual) {
+                        pane.clearVisual();
+                        self.mode = .normal;
+                    } else {
+                        pane.setVisualKind(.character);
+                        self.mode = .visual;
+                    }
+                    return;
+                }
+                if (key.key == .char and key.ch == 'V') {
+                    if (self.mode == .visual_line) {
+                        pane.clearVisual();
+                        self.mode = .normal;
+                    } else {
+                        pane.setVisualKind(.line);
+                        self.mode = .visual_line;
+                    }
+                    return;
+                }
+                if (key.key == .char and key.ch == ':') {
+                    self.mode = .command;
+                    self.dock.clear();
+                    self.dock.appendChar(':');
+                    return;
+                }
+                if (key.key == .char and key.ch == '/') {
+                    self.mode = .action;
+                    self.dock.clear();
+                    self.dock.appendChar('/');
+                    return;
+                }
+                const vp_h = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+                const vp_w = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+
+                var is_motion = true;
+                const edit_act: ?@import("editor/editor.zig").EditAction = switch (key.key) {
+                    .up => .move_up,
+                    .down => .move_down,
+                    .left => .move_left,
+                    .right => .move_right,
+                    .home => .move_home,
+                    .end => .move_end,
+                    .page_up => .page_up,
+                    .page_down => .page_down,
+                    .char => switch (key.ch) {
+                        'h' => .move_left,
+                        'j' => .move_down,
+                        'k' => .move_up,
+                        'l' => .move_right,
+                        'w' => .move_word_forward,
+                        'b' => .move_word_backward,
+                        '0' => .move_home,
+                        '^' => .move_first_non_whitespace,
+                        '$' => .move_end,
+                        'G' => .move_bottom,
+                        'g' => blk: {
+                            const now_ms = std.time.milliTimestamp();
+                            self.key_accum.push('g', now_ms);
+                            if (self.key_accum.len == 2 and std.mem.eql(u8, self.key_accum.sequence[0..2], "gg")) {
+                                self.key_accum.clear();
+                                break :blk .move_top;
+                            }
+                            return;
+                        },
+                        4 => .page_down, // Ctrl-D
+                        21 => .page_up, // Ctrl-U
+                        6 => .page_down, // Ctrl-F
+                        2 => .page_up, // Ctrl-B
+                        else => blk: {
+                            is_motion = false;
+                            break :blk null;
+                        },
+                    },
+                    else => blk: {
+                        is_motion = false;
+                        break :blk null;
+                    },
+                };
+                if (edit_act) |ea| {
+                    pane.applyAction(ea, vp_h, vp_w);
+                    return;
+                }
+                if (!is_motion) {
+                    self.status_message = "Unsupported in Visual mode";
+                }
+                return;
+            } else {
+                if (key.key == .escape) {
+                    self.mode = .normal;
+                    return;
+                }
+            }
+        }
+
+        // Escape handling
+        if (key.key == .escape) {
+            if (self.mode == .search) {
+                self.cancelSearch();
+                return;
+            }
+            if (self.help_overlay) |help_ov| {
+                self.focus_ring.set(help_ov.previous_pane);
+                self.help_overlay = null;
+                self.status_message = null;
+                return;
+            }
+            self.mode = .normal;
+            self.dock.clear();
+            self.key_accum.clear();
+            return;
+        }
+
+        // Search mode handling
+        if (self.mode == .search) {
+            switch (key.key) {
+                .enter => {
+                    self.commitSearch();
+                    return;
+                },
+                .backspace => {
+                    if (self.dock.input_len <= 6) { // Backspacing past "/find "
+                        self.cancelSearch();
+                    } else {
+                        self.dock.backspace();
+                        _ = self.search_state.removeLastCodepoint();
+                        self.updateSearchMatches() catch {};
+                    }
+                    return;
+                },
+                .char => {
+                    if (self.search_state.appendCodepoint(key.ch)) {
+                        self.dock.appendChar(key.ch);
+                        self.updateSearchMatches() catch {};
+                    }
+                    return;
+                },
+                else => return,
+            }
+        }
+
+        // Action or Command mode handling in Dock
+        if (self.mode == .action or self.mode == .command) {
+            switch (key.key) {
+                .enter => {
+                    const text = self.dock.getText();
+                    var scratch: [512]u8 = undefined;
+                    const ctx = self.getActionContext();
+                    const parse_res = @import("command.zig").parseCommand(text, ctx, &scratch);
+                    switch (parse_res) {
+                        .ok => |req| {
+                            self.command_history.push(text);
+                            self.mode = .normal;
+                            self.dock.clear();
+                            const cmd_res = self.executeAction(req);
+                            switch (cmd_res) {
+                                .ok => |msg| self.status_message = if (msg.len > 0) msg else null,
+                                .needs_confirmation => |conf| {
+                                    self.confirmation_modal = conf;
+                                    self.status_message = conf.prompt;
+                                },
+                                .err => |diag| self.status_message = diag.message,
+                            }
+                        },
+                        .err => |diag| {
+                            self.status_message = diag.message;
+                        },
+                    }
+                    return;
+                },
+                .up => {
+                    const sigil: u8 = if (self.mode == .action) '/' else ':';
+                    if (self.command_history.navigateUp(self.dock.getText(), sigil)) |nav_text| {
+                        self.dock.setText(nav_text);
+                    }
+                    return;
+                },
+                .down => {
+                    const sigil: u8 = if (self.mode == .action) '/' else ':';
+                    if (self.command_history.navigateDown(sigil)) |nav_text| {
+                        self.dock.setText(nav_text);
+                    }
+                    return;
+                },
+                .left => {
+                    self.dock.cursorLeft();
+                    return;
+                },
+                .right => {
+                    self.dock.cursorRight();
+                    return;
+                },
+                .home => {
+                    self.dock.cursorHome();
+                    return;
+                },
+                .end => {
+                    self.dock.cursorEnd();
+                    return;
+                },
+                .delete => {
+                    self.dock.deleteForward();
+                    return;
+                },
+                .backspace => {
+                    if (self.dock.input_len <= 1) {
+                        self.mode = .normal;
+                        self.dock.clear();
+                    } else {
+                        self.dock.backspace();
+                    }
+                    return;
+                },
+                .char => {
+                    if (key.ch == '\t') {
+                        const sigil: u8 = if (self.mode == .action) '/' else ':';
+                        var reg_sugs: [8]@import("command.zig").RegistryEntry = undefined;
+                        const cur_text = self.dock.getText();
+                        const q_clean = if (cur_text.len > 0 and (cur_text[0] == '/' or cur_text[0] == ':')) cur_text[1..] else cur_text;
+                        const ctx = self.getActionContext();
+                        const s_count = @import("command.zig").getSuggestions(sigil, q_clean, ctx, &reg_sugs);
+
+                        if (s_count > 0) {
+                            if (key.modifiers.shift) {
+                                if (self.dock.selected_suggestion == 0) {
+                                    self.dock.selected_suggestion = s_count - 1;
+                                } else {
+                                    self.dock.selected_suggestion -= 1;
+                                }
+                            } else {
+                                const lcp = @import("command.zig").longestCommonPrefix(reg_sugs[0..s_count]);
+                                if (lcp.len > q_clean.len) {
+                                    var new_buf: [512]u8 = undefined;
+                                    const new_text = std.fmt.bufPrint(&new_buf, "{c}{s}", .{ sigil, lcp }) catch "";
+                                    self.dock.setText(new_text);
+                                } else if (s_count == 1) {
+                                    var new_buf: [512]u8 = undefined;
+                                    const new_text = std.fmt.bufPrint(&new_buf, "{c}{s}", .{ sigil, reg_sugs[0].name }) catch "";
+                                    self.dock.setText(new_text);
+                                    if (reg_sugs[0].arity != .exact or reg_sugs[0].arity.exact > 0) {
+                                        self.dock.appendChar(' ');
+                                    }
+                                } else {
+                                    self.dock.selected_suggestion = (self.dock.selected_suggestion + 1) % s_count;
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    self.dock.appendChar(key.ch);
+                    if (std.mem.eql(u8, self.dock.getText(), "/find ")) {
+                        self.beginSearch(self.focusedSearchTarget()) catch {};
+                        return;
+                    }
+                    return;
+                },
+                else => return,
+            }
+        }
+
+        // Enter key in Normal mode loads history in Repeater
+        if (key.key == .enter and self.active_tab == .repeater) {
+            if (self.repeater_manager) |mgr| {
+                if (mgr.getSelectedTab()) |tab| {
+                    if (tab.history_open and (self.focus_ring.active() == .response or self.focus_ring.active() == .history)) {
+                        mgr.loadHistory(tab, tab.history_selection, false) catch |err| {
+                            if (err == error.DirtyRequiresConfirmation) {
+                                self.confirmation_prompt = .replace_unsent_edits;
+                                self.status_message = "Replace unsent edits? [y/N]";
+                            } else {
+                                self.status_message = @errorName(err);
+                            }
+                            return;
+                        };
+                        self.status_message = null;
+                        return;
+                    }
+                }
+            }
+        }
+        if ((key.key == .enter or (key.key == .char and key.ch == ' ')) and self.active_tab == .fuzzer) {
+            if (self.fuzzer_controller) |ctrl| {
+                if (ctrl.model.active_pane == .payload_config) {
+                    ctrl.cycleFieldValue() catch |err| {
+                        if (err == error.AttackActive) {
+                            self.status_message = "Pause is not sufficient; cancel the attack before changing configuration";
+                        } else {
+                            self.status_message = @errorName(err);
+                        }
+                        return;
+                    };
+                    if (ctrl.model.confirmation) |conf| {
+                        self.confirmation_modal = .{
+                            .prompt = conf.prompt,
+                            .action = .fuzzer_mark_position,
+                        };
+                        self.status_message = conf.prompt;
+                    }
+                    return;
+                }
+            }
+        }
+
+        // Normal mode in Fuzzer: visual mode trigger, '§' typing, and 's' sort cycling
+        if (self.mode == .normal and self.active_tab == .fuzzer and self.fuzzer_controller != null) {
+            const ctrl = self.fuzzer_controller.?;
+            if (key.key == .char and key.ch == 's') {
+                ctrl.cycleSort();
+                return;
+            }
+            if (ctrl.model.active_pane == .template) {
+                if (key.key == .char and (key.ch == 0x00A7 or key.ch == '§')) {
+                    if (!(ctrl.beforeConfigOrTemplateEdit() catch false)) {
+                        if (ctrl.model.confirmation) |conf| {
+                            self.confirmation_modal = .{
+                                .prompt = conf.prompt,
+                                .action = .fuzzer_mark_position,
+                            };
+                            self.status_message = conf.prompt;
+                        }
+                        return;
+                    }
+                    self.mode = .insert;
+                    const vp_h = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+                    const vp_w = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+                    _ = ctrl.model.editor.applyAction(.{ .insert_codepoint = 0x00A7 }, vp_h, vp_w) catch false;
+                    ctrl.model.template_dirty = true;
+                    return;
+                }
+            }
+        }
+
+        // Routing in Normal mode via Vim FSM
+        const now_ms = std.time.milliTimestamp();
+        const action = vim.handleKey(self.mode, key, &self.key_accum, now_ms);
+
+        switch (action) {
+            .yank_document => {
+                if (self.getActiveTextPane()) |pane| {
+                    _ = self.yankDocument(pane);
+                } else {
+                    self.status_message = "Yank requires a text pane";
+                }
+            },
+            .enter_visual_char => {
+                if (self.getActiveTextPane()) |pane| {
+                    pane.startVisual(.character);
+                    self.mode = .visual;
+                } else {
+                    self.status_message = "Visual mode requires a text pane";
+                }
+            },
+            .enter_visual_line => {
+                if (self.getActiveTextPane()) |pane| {
+                    pane.startVisual(.line);
+                    self.mode = .visual_line;
+                } else {
+                    self.status_message = "Visual mode requires a text pane";
+                }
+            },
+            .move_word_forward => {
+                if (self.getActiveTextPane()) |pane| {
+                    const vp_h = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+                    const vp_w = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+                    pane.applyAction(.move_word_forward, vp_h, vp_w);
+                }
+            },
+            .move_word_backward => {
+                if (self.getActiveTextPane()) |pane| {
+                    const vp_h = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+                    const vp_w = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+                    pane.applyAction(.move_word_backward, vp_h, vp_w);
+                }
+            },
+            .move_line_start => {
+                if (self.getActiveTextPane()) |pane| {
+                    const vp_h = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+                    const vp_w = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+                    pane.applyAction(.move_home, vp_h, vp_w);
+                }
+            },
+            .move_first_non_whitespace => {
+                if (self.getActiveTextPane()) |pane| {
+                    const vp_h = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+                    const vp_w = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+                    pane.applyAction(.move_first_non_whitespace, vp_h, vp_w);
+                }
+            },
+            .move_line_end => {
+                if (self.getActiveTextPane()) |pane| {
+                    const vp_h = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+                    const vp_w = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+                    pane.applyAction(.move_end, vp_h, vp_w);
+                }
+            },
+            .move_down => self.moveDown(1),
+            .move_up => self.moveUp(1),
+            .jump_top => self.jumpToTop(),
+            .jump_bottom => self.jumpToBottom(),
+            .scroll_half_down => self.moveDown(10),
+            .scroll_half_up => self.moveUp(10),
+            .scroll_page_down => self.moveDown(20),
+            .scroll_page_up => self.moveUp(20),
+            .cycle_focus => self.cycleFocus(false),
+            .cycle_focus_previous => self.cycleFocus(true),
+            .focus_left => self.moveFocus(.left),
+            .focus_right => self.moveFocus(.right),
+            .focus_up => self.moveFocus(.up),
+            .focus_down => self.moveFocus(.down),
+            .search_next => {
+                _ = self.search_state.moveMatch(.next);
+                self.jumpToCurrentMatch();
+            },
+            .search_prev => {
+                _ = self.search_state.moveMatch(.previous);
+                self.jumpToCurrentMatch();
+            },
+            .toggle_intercept, .forward_held, .drop_held, .forward_all, .edit_held, .previous_held, .open_repeater, .repeater_send, .new_repeater_tab, .close_repeater_tab, .toggle_history, .next_repeater_instance, .previous_repeater_instance => {
+                self.dispatchAction(action);
+            },
+            .next_held => {
+                if (self.search_state.matchCount() > 0) {
+                    _ = self.search_state.moveMatch(.next);
+                    self.jumpToCurrentMatch();
+                } else {
+                    self.dispatchAction(.next_held);
+                }
+            },
+            .next_workspace => {
+                const cur = @intFromEnum(self.active_tab);
+                const next_val: u8 = if (cur >= 5) 1 else cur + 1;
+                self.setActiveTab(@enumFromInt(next_val));
+            },
+            .previous_workspace => {
+                const cur = @intFromEnum(self.active_tab);
+                const prev_val: u8 = if (cur <= 1) 5 else cur - 1;
+                self.setActiveTab(@enumFromInt(prev_val));
+            },
+            .select_workspace => |ws| {
+                if (ws >= 1 and ws <= 5) {
+                    self.setActiveTab(@enumFromInt(ws));
+                }
+            },
+            .open_action_dock => {
+                self.mode = .action;
+                self.dock.clear();
+                self.dock.appendChar('/');
+            },
+            .open_command_dock => {
+                self.mode = .command;
+                self.dock.clear();
+                self.dock.appendChar(':');
+            },
+            .close_context => {
+                self.should_quit = true;
+            },
+            .quit => self.should_quit = true,
+            .none => {},
+        }
+    }
+
+    pub fn moveDown(self: *App, count: usize) void {
+        if (self.help_overlay) |*help_ov| {
+            const vp_h = if (self.terminal.rows > 4) self.terminal.rows - 4 else 1;
+            const max_scroll = @import("views/help.zig").computeMaxScroll(help_ov.topic, vp_h);
+            help_ov.scroll_offset = @min(help_ov.scroll_offset + count, max_scroll);
+            return;
+        }
+        if (self.active_tab == .repeater) {
+            if (self.repeater_manager) |mgr| {
+                if (mgr.getSelectedTab()) |tab| {
+                    if (tab.history_open and (self.focus_ring.active() == .response or self.focus_ring.active() == .history)) {
+                        if (tab.history.items.len > 0 and tab.history_selection + count < tab.history.items.len) {
+                            tab.history_selection += count;
+                        } else if (tab.history.items.len > 0) {
+                            tab.history_selection = tab.history.items.len - 1;
+                        }
+                        return;
+                    }
+                    // Scroll response pane when focused on response (not history)
+                    if (self.focus_ring.active() == .response and !tab.history_open) {
+                        self.repeater_response_scroll_offset += count;
+                        return;
+                    }
+                }
+            }
+        }
+        if (self.active_tab == .fuzzer) {
+            if (self.fuzzer_controller) |ctrl| {
+                switch (ctrl.model.active_pane) {
+                    .payload_config => {
+                        var i: usize = 0;
+                        while (i < count) : (i += 1) {
+                            ctrl.moveFieldDown();
+                        }
+                        return;
+                    },
+                    .results => {
+                        ctrl.moveResultsDown(count);
+                        return;
+                    },
+                    .template => {
+                        var i: usize = 0;
+                        while (i < count) : (i += 1) {
+                            _ = ctrl.model.editor.applyAction(.move_down, 20, 80) catch false;
+                        }
+                        return;
+                    },
+                }
+            }
+        }
+        const vis_count = self.getVisibleCount();
+        if (vis_count == 0) return;
+        if (self.selected_index + count < vis_count) {
+            self.selected_index += count;
+        } else {
+            self.selected_index = vis_count - 1;
+        }
+        self.adjustScroll();
+    }
+
+    pub fn moveUp(self: *App, count: usize) void {
+        if (self.help_overlay) |*help_ov| {
+            if (help_ov.scroll_offset >= count) {
+                help_ov.scroll_offset -= count;
+            } else {
+                help_ov.scroll_offset = 0;
+            }
+            return;
+        }
+        if (self.active_tab == .repeater) {
+            if (self.repeater_manager) |mgr| {
+                if (mgr.getSelectedTab()) |tab| {
+                    if (tab.history_open and (self.focus_ring.active() == .response or self.focus_ring.active() == .history)) {
+                        if (tab.history_selection >= count) {
+                            tab.history_selection -= count;
+                        } else {
+                            tab.history_selection = 0;
+                        }
+                        return;
+                    }
+                    // Scroll response pane when focused on response (not history)
+                    if (self.focus_ring.active() == .response and !tab.history_open) {
+                        if (self.repeater_response_scroll_offset >= count) {
+                            self.repeater_response_scroll_offset -= count;
+                        } else {
+                            self.repeater_response_scroll_offset = 0;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        if (self.active_tab == .fuzzer) {
+            if (self.fuzzer_controller) |ctrl| {
+                switch (ctrl.model.active_pane) {
+                    .payload_config => {
+                        var i: usize = 0;
+                        while (i < count) : (i += 1) {
+                            ctrl.moveFieldUp();
+                        }
+                        return;
+                    },
+                    .results => {
+                        ctrl.moveResultsUp(count);
+                        return;
+                    },
+                    .template => {
+                        var i: usize = 0;
+                        while (i < count) : (i += 1) {
+                            _ = ctrl.model.editor.applyAction(.move_up, 20, 80) catch false;
+                        }
+                        return;
+                    },
+                }
+            }
+        }
+        if (self.selected_index >= count) {
+            self.selected_index -= count;
+        } else {
+            self.selected_index = 0;
+        }
+        self.adjustScroll();
+    }
+
+    pub fn jumpToTop(self: *App) void {
+        if (self.help_overlay) |*help_ov| {
+            help_ov.scroll_offset = 0;
+            return;
+        }
+        if (self.active_tab == .fuzzer) {
+            if (self.fuzzer_controller) |ctrl| {
+                switch (ctrl.model.active_pane) {
+                    .payload_config => {
+                        ctrl.selected_field = 0;
+                        return;
+                    },
+                    .results => {
+                        ctrl.jumpResultsTop();
+                        return;
+                    },
+                    .template => {
+                        ctrl.model.editor.document.buffer.setCursor(0) catch {};
+                        ctrl.model.editor.viewport_first_line = 0;
+                        ctrl.model.editor.viewport_left_column = 0;
+                        return;
+                    },
+                }
+            }
+        }
+        self.selected_index = 0;
+        self.scroll_offset = 0;
+        self.adjustScroll();
+    }
+
+    pub fn jumpToBottom(self: *App) void {
+        if (self.help_overlay) |*help_ov| {
+            const vp_h = if (self.terminal.rows > 4) self.terminal.rows - 4 else 1;
+            help_ov.scroll_offset = @import("views/help.zig").computeMaxScroll(help_ov.topic, vp_h);
+            return;
+        }
+        if (self.active_tab == .fuzzer) {
+            if (self.fuzzer_controller) |ctrl| {
+                switch (ctrl.model.active_pane) {
+                    .payload_config => {
+                        ctrl.selected_field = 6;
+                        return;
+                    },
+                    .results => {
+                        ctrl.jumpResultsBottom();
+                        return;
+                    },
+                    .template => {
+                        const len = ctrl.model.editor.document.buffer.len();
+                        ctrl.model.editor.document.buffer.setCursor(len) catch {};
+                        return;
+                    },
+                }
+            }
+        }
+        const vis_count = self.getVisibleCount();
+        if (vis_count > 0) {
+            self.selected_index = vis_count - 1;
+            self.adjustScroll();
+        }
+    }
+
+    fn adjustScroll(self: *App) void {
+        const usable_rows = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+        if (self.selected_index < self.scroll_offset) {
+            self.scroll_offset = self.selected_index;
+        } else if (self.selected_index >= self.scroll_offset + usable_rows) {
+            self.scroll_offset = self.selected_index - usable_rows + 1;
+        }
+        self.panes[0].scroll_offset = self.scroll_offset;
+    }
+
+    pub fn draw(self: *App) !void {
+        self.tick();
+        self.terminal.updateSize();
+
+        // Ensure selection stays within valid bounds on event eviction or filtering
+        const vis_count = self.getVisibleCount();
+        if (vis_count > 0 and self.selected_index >= vis_count) {
+            self.selected_index = vis_count - 1;
+            self.adjustScroll();
+        } else if (vis_count == 0 and self.events.items.len > 0) {
+            self.selected_index = 0;
+            self.clearProxyViewers();
+            self.loaded_proxy_res_ex_id = null;
+        }
+
+        var buffer: [131072]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buffer);
+        const writer = fbs.writer();
+
+        // Autocomplete suggestions if dock is active
+        var suggestions_buf: [16]ActionItem = undefined;
+        var sug_count: usize = 0;
+        const proxy_state = self.getProxyState();
+        if (self.mode == .action or self.mode == .command) {
+            sug_count = command_dock.getSuggestions(self.mode, self.dock.getText(), self.getActionContext(), &suggestions_buf);
+        }
+
+        const is_search_active = (self.mode == .search or (self.search_state.phase == .committed and self.search_state.matchCount() > 0));
+        const disp = self.search_state.currentMatchDisplay();
+
+        var tele_extra: ?@import("status_bar.zig").TelemetryInfo = null;
+        if (self.intercept_controller) |ctrl| {
+            const now_ns = std.time.nanoTimestamp();
+            const rem_sec = ctrl.getRemainingTimeoutSeconds(now_ns);
+            tele_extra = .{
+                .is_intercept_held = (ctrl.queue.len > 0),
+                .intercept_current = if (ctrl.queue.len > 0) ctrl.selected_queue_index + 1 else 0,
+                .intercept_total = ctrl.queue.len,
+                .auto_forward_sec = rem_sec,
+                .status_message = self.status_message,
+            };
+        } else if (self.status_message != null) {
+            tele_extra = .{
+                .status_message = self.status_message,
+            };
+        }
+
+        var tele_byte_count: ?usize = null;
+        if (self.mode == .visual or self.mode == .visual_line) {
+            if (self.getActiveTextPane()) |pane| {
+                if (pane.getSelection()) |sel| {
+                    tele_byte_count = sel.selectedByteCount(pane.getDocument()) catch null;
+                }
+            }
+        }
+
+        const rep_tab = if (self.repeater_manager) |mgr| mgr.getSelectedTab() else null;
+        const rep_sending = if (rep_tab) |tab| (tab.state != .idle and tab.state != .complete and tab.state != .failed) else false;
+        const rep_state = if (rep_tab) |tab| tab.state.toUppercase() else "";
+
+        if (tele_extra) |*te| {
+            te.is_repeater_sending = rep_sending;
+            te.repeater_send_state = rep_state;
+            te.is_exporting = self.export_manager.is_busy;
+            te.export_count = self.export_manager.exchange_count;
+            te.visual_byte_count = tele_byte_count;
+            if (self.active_filter != null) {
+                te.total_event_count = self.events.items.len;
+            }
+            if (self.filter_rebuild_in_progress) {
+                te.filter_in_progress = true;
+                te.filter_processed = self.filter_rebuild_idx;
+                te.filter_total = self.filter_total_sessions;
+            }
+        } else {
+            tele_extra = .{
+                .is_repeater_sending = rep_sending,
+                .repeater_send_state = rep_state,
+                .is_exporting = self.export_manager.is_busy,
+                .export_count = self.export_manager.exchange_count,
+                .status_message = self.status_message,
+                .visual_byte_count = tele_byte_count,
+                .total_event_count = if (self.active_filter != null) self.events.items.len else null,
+                .filter_in_progress = self.filter_rebuild_in_progress,
+                .filter_processed = self.filter_rebuild_idx,
+                .filter_total = self.filter_total_sessions,
+            };
+        }
+
+        const rep_inst = if (self.repeater_manager) |mgr| mgr.selected_index + 1 else 1;
+        const rep_tot = if (self.repeater_manager) |mgr| mgr.tabs.items.len else 1;
+
+        if (self.active_tab == .proxy) {
+            if (self.getSelectedExchangeId()) |ex_id| {
+                if (self.loaded_proxy_res_ex_id != ex_id) {
+                    self.loaded_proxy_res_ex_id = ex_id;
+                    self.updateProxyResponseView();
+                }
+            } else {
+                if (self.loaded_proxy_res_ex_id != null or self.loaded_proxy_req_ex_id != null) {
+                    self.clearProxyViewers();
+                }
+            }
+        } else if (self.active_tab == .repeater) {
+            if (self.repeater_manager) |mgr| {
+                if (mgr.getSelectedTab()) |tab| {
+                    if (self.loaded_rep_res_id != tab.id or self.loaded_rep_res_gen != tab.generation) {
+                        self.loaded_rep_res_id = tab.id;
+                        self.loaded_rep_res_gen = tab.generation;
+                        self.updateRepeaterResponseView();
+                    }
+                }
+            }
+        }
+
+        const resp_badge = if (self.active_tab == .proxy)
+            self.getProxyResponseBadge()
+        else if (self.active_tab == .repeater)
+            self.getRepeaterResponseBadge()
+        else
+            null;
+
+        const resp_override = if (self.active_tab == .repeater and self.repeater_is_decoded and !self.repeater_response_show_raw)
+            self.repeater_decoded_response
+        else
+            null;
+
+        const help_display: ?@import("view.zig").HelpOverlayDisplay = if (self.help_overlay) |hov| .{
+            .topic = hov.topic,
+            .scroll_offset = hov.scroll_offset,
+        } else null;
+
+        try renderFullFrame(
+            writer,
+            self.terminal.cols,
+            self.terminal.rows,
+            self.port,
+            self.active_tab,
+            &self.panes,
+            &self.focus_ring,
+            self.getVisibleEvents(),
+            self.selected_index,
+            self.mode,
+            self.dock.getText(),
+            suggestions_buf[0..sug_count],
+            self.dock.selected_suggestion,
+            self.is_listening,
+            is_search_active,
+            disp.current,
+            disp.total,
+            self.search_state.querySlice(),
+            proxy_state,
+            tele_extra,
+            self.getActiveEditor(),
+            rep_tab,
+            rep_inst,
+            rep_tot,
+            self.repeater_response_scroll_offset,
+            self.fuzzer_controller,
+            &self.config.ui,
+            resp_badge,
+            resp_override,
+            &self.scope,
+            self.getActionContext(),
+            help_display,
+        );
+
+        _ = self.clipboard_output_queue.flush(posix.STDOUT_FILENO);
+        _ = try posix.write(posix.STDOUT_FILENO, fbs.getWritten());
+    }
+};
