@@ -452,6 +452,8 @@ test "Command dock: suggestions compose in-frame and the dock is never erased" {
         null,
         null,
         null,
+        false,
+        null,
     );
 
     const frame = fbs.getWritten();
@@ -672,4 +674,51 @@ test "Event upsert: the TUI list is bounded like the session store" {
     // The oldest ids were evicted; the newest (6) survived.
     try std.testing.expectEqual(@as(u64, 6), app.events.items[app.events.items.len - 1].id);
     try std.testing.expectEqual(@as(u64, 3), app.events.items[0].id);
+}
+
+// Spec 507 (BUG-14): ':docs' opens a real workspace tab, ':docs <topic>'
+// jumps to a topic, ':docs close' restores the previous workspace.
+test "Docs workspace: open, jump to topic, close restores previous tab" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+
+    // Start on Proxy.
+    try std.testing.expectEqual(@import("tab_bar.zig").Tab.proxy, app.active_tab);
+
+    // ':docs' with no argument opens the index in the Docs workspace.
+    const res = app.executeAction(.{ .id = .docs_open });
+    try std.testing.expect(res == .ok);
+    try std.testing.expect(app.docs_open);
+    try std.testing.expectEqual(@import("tab_bar.zig").Tab.docs, app.active_tab);
+    try std.testing.expect(app.docs_topic != null);
+    try std.testing.expectEqualStrings("index", app.docs_topic.?.name);
+
+    // ':docs repeater' jumps to the repeater topic.
+    const res_topic = app.executeAction(.{ .id = .docs_open, .args = &.{"repeater"} });
+    try std.testing.expect(res_topic == .ok);
+    try std.testing.expectEqualStrings("repeater", app.docs_topic.?.name);
+
+    // Unknown topic is an error and keeps the current page.
+    const res_bad = app.executeAction(.{ .id = .docs_open, .args = &.{"no_such_topic"} });
+    try std.testing.expect(res_bad == .err);
+    try std.testing.expectEqualStrings("repeater", app.docs_topic.?.name);
+
+    // ':docs close' closes the tab and restores the previous workspace.
+    const res_close = app.executeAction(.{ .id = .docs_open, .args = &.{"close"} });
+    try std.testing.expect(res_close == .ok);
+    try std.testing.expect(!app.docs_open);
+    try std.testing.expectEqual(@import("tab_bar.zig").Tab.proxy, app.active_tab);
+
+    // '6' does nothing when Docs is closed (Spec 507 §2.1).
+    app.handleKey(.{ .key = .char, .ch = '6' });
+    try std.testing.expectEqual(@import("tab_bar.zig").Tab.proxy, app.active_tab);
+    try std.testing.expect(app.status_message != null);
+
+    // '6' selects Docs while it is open.
+    _ = app.executeAction(.{ .id = .docs_open });
+    app.status_message = null;
+    app.handleKey(.{ .key = .char, .ch = '3' }); // switch away first
+    app.handleKey(.{ .key = .char, .ch = '6' });
+    try std.testing.expectEqual(@import("tab_bar.zig").Tab.docs, app.active_tab);
 }

@@ -172,6 +172,9 @@ pub const UiConfig = struct {
     compact_width: u16 = 100,
     minimum_width: u16 = 60,
     minimum_height: u16 = 18,
+    /// Spec 503 §2: the contextual action/option bar is optional and off by
+    /// default. The slash registry stays available through '/'.
+    action_bar: bool = false,
     colors: UiColorsConfig = .{},
     custom_themes: []CustomThemeConfig = &.{},
 
@@ -191,6 +194,7 @@ pub const UiConfig = struct {
             .compact_width = self.compact_width,
             .minimum_width = self.minimum_width,
             .minimum_height = self.minimum_height,
+            .action_bar = self.action_bar,
             .colors = self.colors,
             .custom_themes = try ct_list.toOwnedSlice(),
         };

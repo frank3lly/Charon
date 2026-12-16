@@ -125,6 +125,8 @@ pub fn renderFrame(
         null,
         null,
         null,
+        false,
+        null,
     );
 }
 
@@ -166,6 +168,10 @@ pub fn renderFullFrame(
     scope: ?*const @import("../scope/mod.zig").Scope,
     action_context: ?@import("action.zig").ActionContext,
     help_overlay: ?HelpOverlayDisplay,
+    /// Spec 507: Docs workspace state. `docs_view` is set when the Docs tab
+    /// is active; `docs_open` controls the module-bar tab.
+    docs_view: ?HelpOverlayDisplay,
+    docs_open: bool,
     dock_cursor_col: ?usize,
 ) !void {
     // Hide cursor during render, then move to top-left
@@ -178,23 +184,28 @@ pub fn renderFullFrame(
     }
 
     // Row 1: Module Bar
-    try renderModuleBar(writer, cols, active_tab, port, is_listening, repeater_instance);
+    try renderModuleBar(writer, cols, active_tab, port, is_listening, repeater_instance, docs_open);
     try writer.writeAll("\r\n");
 
-    // Row 2: Contextual Action Bar
-    var act_label_buf: [32]u8 = undefined;
-    const action_label = if (help_overlay != null)
-        "HELP"
-    else if (active_tab == .repeater)
-        std.fmt.bufPrint(&act_label_buf, "REPEATER {d}/{d}", .{ repeater_instance, repeater_total }) catch "REPEATER"
-    else
-        active_tab.actionLabel();
-    if (action_context) |ctx| {
-        try renderActionBarWithContext(writer, cols, action_label, ctx);
-    } else {
-        try renderActionBar(writer, cols, action_label, proxy_state);
+    // Spec 503 §2: the contextual action/option bar is optional and OFF by
+    // default (ui.action_bar). The user's backlog asked for it to disappear;
+    // the slash registry keeps every action reachable through '/'.
+    const show_action_bar = if (ui_config) |c| c.action_bar else false;
+    if (show_action_bar) {
+        var act_label_buf: [32]u8 = undefined;
+        const action_label = if (help_overlay != null)
+            "HELP"
+        else if (active_tab == .repeater)
+            std.fmt.bufPrint(&act_label_buf, "REPEATER {d}/{d}", .{ repeater_instance, repeater_total }) catch "REPEATER"
+        else
+            active_tab.actionLabel();
+        if (action_context) |ctx| {
+            try renderActionBarWithContext(writer, cols, action_label, ctx);
+        } else {
+            try renderActionBar(writer, cols, action_label, proxy_state);
+        }
+        try writer.writeAll("\r\n");
     }
-    try writer.writeAll("\r\n");
 
     // Spec 504 §3.1: the suggestion block is part of the frame, not a
     // post-frame overlay. It occupies the rows immediately above the dock and
@@ -210,11 +221,13 @@ pub fn renderFullFrame(
         break :blk capped;
     };
 
-    // Rows 3 to (rows - 2): Workspace View
-    const usable_workspace_height = if (rows > 4) rows -| 4 -| sug_rows else 1;
+    // Rows 3 to (rows - 2): Workspace View. Chrome is module bar + telemetry
+    // + dock (3 rows), plus the optional action bar when enabled.
+    const chrome_rows: u16 = if (show_action_bar) 4 else 3;
+    const usable_workspace_height = if (rows > chrome_rows) rows - chrome_rows - sug_rows else 1;
     const workspace_rect = Rect{
         .x = 0,
-        .y = 2,
+        .y = if (show_action_bar) 2 else 1,
         .width = cols,
         .height = @max(usable_workspace_height, 1),
     };
@@ -223,6 +236,14 @@ pub fn renderFullFrame(
 
     if (help_overlay) |hov| {
         try @import("views/help.zig").renderHelpView(writer, workspace_rect, hov.topic, hov.scroll_offset, is_compact);
+    } else if (active_tab == .docs) {
+        // Spec 507: the Docs workspace renders help topics full-frame with
+        // j/k/gg/G scrolling; Esc or q returns to the previous workspace.
+        if (docs_view) |dv| {
+            try @import("views/help.zig").renderHelpView(writer, workspace_rect, dv.topic, dv.scroll_offset, is_compact);
+        } else {
+            try renderPlaceholderWorkspace(writer, workspace_rect, active_tab);
+        }
     } else if (active_tab == .repeater) {
         if (repeater_tab) |tab| {
             if (is_compact) {
@@ -573,8 +594,8 @@ fn renderFullProxyWorkspace(
         if (y == 0) {
             // History Header
             try writer.writeAll(Theme.SURFACE_RAISED);
-            const focus_badge = if (panes[0].focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
-            const focus_len: usize = if (panes[0].focused) 6 else 0;
+            const focus_badge = if (panes[0].focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
+            const focus_len: usize = if (panes[0].focused) 2 else 0;
 
             var title_buf: [64]u8 = undefined;
             const title_str = std.fmt.bufPrint(&title_buf, " 1 HISTORY  {s}{d} events{s}", .{
@@ -652,8 +673,8 @@ fn renderFullProxyWorkspace(
             // Top: Request Pane
             if (y == 0) {
                 try writer.writeAll(Theme.SURFACE_RAISED);
-                const focus_badge = if (panes[1].focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
-                const focus_len: usize = if (panes[1].focused) 6 else 0;
+                const focus_badge = if (panes[1].focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
+                const focus_len: usize = if (panes[1].focused) 2 else 0;
 
                 const edit_state = if (active_editor != null)
                     (if (active_editor.?.dirty) "Editable · Modified " else "Editable · Raw ")
@@ -719,8 +740,8 @@ fn renderFullProxyWorkspace(
             // Bottom: Response Pane
             if (y == h_top) {
                 try writer.writeAll(Theme.SURFACE_RAISED);
-                const focus_badge = if (panes[2].focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
-                const focus_len: usize = if (panes[2].focused) 6 else 0;
+                const focus_badge = if (panes[2].focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
+                const focus_len: usize = if (panes[2].focused) 2 else 0;
 
                 if (response_header_badge) |badge| {
                     try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 3 RESPONSE " ++ Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_ACCENT);
@@ -813,10 +834,10 @@ fn renderCompactProxyWorkspace(
                 try writer.writeAll(Theme.FG_MUTED);
                 try writer.writeAll(count_str);
                 try writer.writeAll(Theme.RESET ++ Theme.SURFACE_RAISED);
-                const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+                const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
                 const printed = 11 + count_str.len;
-                if (w > printed + 6) {
-                    for (0..(w - printed - 6)) |_| try writer.writeByte(' ');
+                if (w > printed + 2) {
+                    for (0..(w - printed - 2)) |_| try writer.writeByte(' ');
                 }
                 try writer.writeAll(focus_badge);
             } else if (y == 1) {
@@ -860,9 +881,9 @@ fn renderCompactProxyWorkspace(
                     edit_state,
                     Theme.RESET ++ Theme.SURFACE_RAISED,
                 });
-                const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+                const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
                 const printed = 11 + edit_state.len;
-                if (w > printed + 6) for (0..(w - printed - 6)) |_| try writer.writeByte(' ');
+                if (w > printed + 2) for (0..(w - printed - 2)) |_| try writer.writeByte(' ');
                 try writer.writeAll(focus_badge);
             } else {
                 try writer.writeAll(Theme.SURFACE);
@@ -897,15 +918,15 @@ fn renderCompactProxyWorkspace(
                     try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 3 RESPONSE " ++ Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_ACCENT);
                     try writer.writeAll(badge);
                     try writer.writeAll(" ");
-                    const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+                    const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
                     const printed = 13 + badge.len + 1;
-                    if (w > printed + 6) for (0..(w - printed - 6)) |_| try writer.writeByte(' ');
+                    if (w > printed + 2) for (0..(w - printed - 2)) |_| try writer.writeByte(' ');
                     try writer.writeAll(focus_badge);
                 } else {
                     try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 3 RESPONSE " ++ Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_MUTED ++ "Pretty ");
-                    const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+                    const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
                     const printed = 19;
-                    if (w > printed + 6) for (0..(w - printed - 6)) |_| try writer.writeByte(' ');
+                    if (w > printed + 2) for (0..(w - printed - 2)) |_| try writer.writeByte(' ');
                     try writer.writeAll(focus_badge);
                 }
             } else {
@@ -1094,8 +1115,8 @@ fn renderFullRepeaterWorkspace(
         // --- Left Pane: Request Editor ---
         if (y == 0) {
             try writer.writeAll(Theme.SURFACE_RAISED);
-            const focus_badge = if (req_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
-            const focus_len: usize = if (req_focused) 6 else 0;
+            const focus_badge = if (req_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
+            const focus_len: usize = if (req_focused) 2 else 0;
 
             const edit_state = if (tab.editor.dirty) "Modified " else "Raw ";
             try writer.print("{s}{s} 1 REQUEST {s}{s}{s}{s}{s}", .{
@@ -1128,8 +1149,8 @@ fn renderFullRepeaterWorkspace(
         if (tab.history_open) {
             if (y == 0) {
                 try writer.writeAll(Theme.SURFACE_RAISED);
-                const focus_badge = if (resp_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
-                const focus_len: usize = if (resp_focused) 6 else 0;
+                const focus_badge = if (resp_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
+                const focus_len: usize = if (resp_focused) 2 else 0;
 
                 var title_buf: [64]u8 = undefined;
                 const title_str = std.fmt.bufPrint(&title_buf, " 2 HISTORY  {s}{d} items{s}", .{
@@ -1209,8 +1230,8 @@ fn renderFullRepeaterWorkspace(
             // Latest Response
             if (y == 0) {
                 try writer.writeAll(Theme.SURFACE_RAISED);
-                const focus_badge = if (resp_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
-                const focus_len: usize = if (resp_focused) 6 else 0;
+                const focus_badge = if (resp_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
+                const focus_len: usize = if (resp_focused) 2 else 0;
 
                 var title_buf: [96]u8 = undefined;
                 var title_str: []const u8 = " 2 RESPONSE  Raw";
@@ -1343,9 +1364,9 @@ fn renderCompactRepeaterWorkspace(
                     edit_state,
                     Theme.RESET ++ Theme.SURFACE_RAISED,
                 });
-                const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+                const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
                 const printed = 11 + edit_state.len;
-                if (w > printed + 6) for (0..(w - printed - 6)) |_| try writer.writeByte(' ');
+                if (w > printed + 2) for (0..(w - printed - 2)) |_| try writer.writeByte(' ');
                 try writer.writeAll(focus_badge);
             } else {
                 try writer.writeAll(Theme.SURFACE);
@@ -1358,8 +1379,8 @@ fn renderCompactRepeaterWorkspace(
             if (tab.history_open) {
                 if (y == 0) {
                     try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 2 HISTORY " ++ Theme.RESET ++ Theme.SURFACE_RAISED);
-                    const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
-                    if (w > 11 + 6) for (0..(w - 17)) |_| try writer.writeByte(' ');
+                    const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+                    if (w > 11 + 2) for (0..(w - 13)) |_| try writer.writeByte(' ');
                     try writer.writeAll(focus_badge);
                 } else if (y == 1) {
                     try writer.writeAll(Theme.SURFACE ++ Theme.FG_MUTED);
@@ -1392,14 +1413,14 @@ fn renderCompactRepeaterWorkspace(
                         try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 2 RESPONSE " ++ Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_ACCENT);
                         try writer.writeAll(badge);
                         try writer.writeAll(" ");
-                        const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+                        const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
                         const printed = 12 + badge.len + 1;
-                        if (w > printed + 6) for (0..(w - printed - 6)) |_| try writer.writeByte(' ');
+                        if (w > printed + 2) for (0..(w - printed - 2)) |_| try writer.writeByte(' ');
                         try writer.writeAll(focus_badge);
                     } else {
                         try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 2 RESPONSE " ++ Theme.RESET ++ Theme.SURFACE_RAISED);
-                        const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
-                        if (w > 12 + 6) for (0..(w - 18)) |_| try writer.writeByte(' ');
+                        const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+                        if (w > 12 + 2) for (0..(w - 14)) |_| try writer.writeByte(' ');
                         try writer.writeAll(focus_badge);
                     }
                 } else {

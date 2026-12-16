@@ -73,6 +73,12 @@ Supported commands include:
 .BI ":help [" topic "]"
 Open the built-in documentation overlay. When called without arguments, opens the index.
 .TP
+.BI ":docs [" topic "|close]"
+Open the documentation workspace as a tab. When called without arguments, opens the
+topic index; with a topic name or alias, opens that topic. ":docs close" (or Esc/q
+inside the workspace) closes the tab and returns to the previous workspace. While
+open, the tab is selectable with 6 and scrolls with j/k, gg/G.
+.TP
 .B ":q, :quit"
 Initiate graceful shutdown.
 .TP

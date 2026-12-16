@@ -55,6 +55,12 @@ pub const App = struct {
     key_accum: vim.KeyAccumulator = .{},
     /// Pending 'g' chord inside an editor (gg = jump to buffer top).
     editor_g_pending: bool = false,
+    /// Spec 507: on-demand Docs workspace state. ':docs' opens it as tab 6;
+    /// Esc/q or ':docs close' restores the previous workspace.
+    docs_open: bool = false,
+    docs_topic: ?*const @import("../help/mod.zig").HelpTopic = null,
+    docs_scroll_offset: usize = 0,
+    docs_previous_tab: ?Tab = null,
     dock: CommandDock = CommandDock.init(),
     search_state: SearchState,
 
@@ -1210,6 +1216,11 @@ pub const App = struct {
     // Switch workspaces while keeping focus on a pane that actually exists in
     // the destination workspace. Repeater has only Request and Response.
     pub fn setActiveTab(self: *App, tab: Tab) void {
+        if (tab != self.active_tab) {
+            if (tab == .docs and self.docs_previous_tab == null) {
+                self.docs_previous_tab = self.active_tab;
+            }
+        }
         self.active_tab = tab;
         self.help_overlay = null;
         if (tab == .repeater and self.focus_ring.active() == .history) {
@@ -1420,6 +1431,18 @@ pub const App = struct {
                 self.allocator.free(buf);
                 self.proxy_decoded_response = null;
             }
+        }
+    }
+
+    /// Spec 507: closes the Docs workspace and restores the previous tab.
+    fn closeDocs(self: *App) void {
+        self.docs_open = false;
+        self.docs_topic = null;
+        self.docs_scroll_offset = 0;
+        const prev = self.docs_previous_tab orelse .proxy;
+        self.docs_previous_tab = null;
+        if (self.active_tab == .docs) {
+            self.setActiveTab(prev);
         }
     }
 
@@ -2262,6 +2285,35 @@ pub const App = struct {
                     return .{ .err = .{ .message = msg } };
                 }
             },
+            .docs_open => {
+                // Spec 507 §2.1: ':docs' opens (or focuses) the Docs tab at
+                // the index; ':docs <topic>' jumps to a canonical topic or
+                // alias; ':docs close' closes it and restores the workspace.
+                if (request.args.len > 0 and std.mem.eql(u8, request.args[0], "close")) {
+                    self.closeDocs();
+                    return .{ .ok = "Docs closed" };
+                }
+                if (request.args.len > 0) {
+                    const topic_name = request.args[0];
+                    if (@import("../help/mod.zig").findTopic(topic_name)) |topic| {
+                        self.docs_topic = topic;
+                        self.docs_scroll_offset = 0;
+                    } else {
+                        const msg = std.fmt.bufPrint(&self.diag_msg_buf, "Unknown docs topic: {s}", .{topic_name}) catch "Unknown docs topic";
+                        return .{ .err = .{ .message = msg } };
+                    }
+                } else {
+                    self.docs_topic = @import("../help/mod.zig").findTopic("index");
+                    self.docs_scroll_offset = 0;
+                }
+                self.docs_open = true;
+                self.setActiveTab(.docs);
+                return .{ .ok = "Docs" };
+            },
+            .docs_close => {
+                self.closeDocs();
+                return .{ .ok = "Docs closed" };
+            },
             .ca_install => {
                 return .{ .err = .{ .message = "Not available in this build" } };
             },
@@ -2438,6 +2490,11 @@ pub const App = struct {
                 }
             },
             .fuzzer_sort => {
+                // Spec 503 §5.6 (BUG-24): a command either performs the
+                // action or says it is unavailable; it must not report
+                // success while doing nothing.
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                ctrl.cycleSort();
                 return .{ .ok = "Results sorted" };
             },
         }
@@ -3021,9 +3078,23 @@ pub const App = struct {
                 self.status_message = null;
                 return;
             }
+            // Spec 507: Esc closes the Docs workspace back to the previous tab.
+            if (self.active_tab == .docs) {
+                self.closeDocs();
+                self.status_message = null;
+                return;
+            }
             self.mode = .normal;
             self.dock.clear();
             self.key_accum.clear();
+            return;
+        }
+
+        // Spec 507: q closes the Docs workspace (it is a reading surface,
+        // not a list); it must not quit the application.
+        if (self.active_tab == .docs and self.mode == .normal and key.key == .char and (key.ch == 'q' or key.ch == 'Q')) {
+            self.closeDocs();
+            self.status_message = null;
             return;
         }
 
@@ -3331,6 +3402,13 @@ pub const App = struct {
             .select_workspace => |ws| {
                 if (ws >= 1 and ws <= 5) {
                     self.setActiveTab(@enumFromInt(ws));
+                } else if (ws == 6) {
+                    // Spec 507: '6' selects Docs only while it is open.
+                    if (self.docs_open) {
+                        self.setActiveTab(.docs);
+                    } else {
+                        self.status_message = "Docs is not open — use :docs";
+                    }
                 }
             },
             .open_action_dock => {
@@ -3356,6 +3434,13 @@ pub const App = struct {
             const vp_h = if (self.terminal.rows > 4) self.terminal.rows - 4 else 1;
             const max_scroll = @import("views/help.zig").computeMaxScroll(help_ov.topic, vp_h);
             help_ov.scroll_offset = @min(help_ov.scroll_offset + count, max_scroll);
+            return;
+        }
+        if (self.active_tab == .docs) {
+            const vp_h = if (self.terminal.rows > 3) self.terminal.rows - 3 else 1;
+            const topic = self.docs_topic orelse @import("../help/mod.zig").findTopic("index") orelse return;
+            const max_scroll = @import("views/help.zig").computeMaxScroll(topic, vp_h);
+            self.docs_scroll_offset = @min(self.docs_scroll_offset + count, max_scroll);
             return;
         }
         if (self.active_tab == .repeater) {
@@ -3420,6 +3505,14 @@ pub const App = struct {
             }
             return;
         }
+        if (self.active_tab == .docs) {
+            if (self.docs_scroll_offset >= count) {
+                self.docs_scroll_offset -= count;
+            } else {
+                self.docs_scroll_offset = 0;
+            }
+            return;
+        }
         if (self.active_tab == .repeater) {
             if (self.repeater_manager) |mgr| {
                 if (mgr.getSelectedTab()) |tab| {
@@ -3480,6 +3573,10 @@ pub const App = struct {
             help_ov.scroll_offset = 0;
             return;
         }
+        if (self.active_tab == .docs) {
+            self.docs_scroll_offset = 0;
+            return;
+        }
         if (self.active_tab == .fuzzer) {
             if (self.fuzzer_controller) |ctrl| {
                 switch (ctrl.model.active_pane) {
@@ -3509,6 +3606,12 @@ pub const App = struct {
         if (self.help_overlay) |*help_ov| {
             const vp_h = if (self.terminal.rows > 4) self.terminal.rows - 4 else 1;
             help_ov.scroll_offset = @import("views/help.zig").computeMaxScroll(help_ov.topic, vp_h);
+            return;
+        }
+        if (self.active_tab == .docs) {
+            const vp_h = if (self.terminal.rows > 3) self.terminal.rows - 3 else 1;
+            const topic = self.docs_topic orelse @import("../help/mod.zig").findTopic("index") orelse return;
+            self.docs_scroll_offset = @import("views/help.zig").computeMaxScroll(topic, vp_h);
             return;
         }
         if (self.active_tab == .fuzzer) {
@@ -3785,6 +3888,16 @@ pub const App = struct {
             .topic = hov.topic,
             .scroll_offset = hov.scroll_offset,
         } else null;
+        const docs_display: ?@import("view.zig").HelpOverlayDisplay = blk: {
+            if (self.active_tab != .docs) break :blk null;
+            const topic = self.docs_topic orelse
+                @import("../help/mod.zig").findTopic("index") orelse
+                break :blk null;
+            break :blk .{
+                .topic = topic,
+                .scroll_offset = self.docs_scroll_offset,
+            };
+        };
 
         try renderFullFrame(
             writer,
@@ -3819,6 +3932,8 @@ pub const App = struct {
             &self.scope,
             self.getActionContext(),
             help_display,
+            docs_display,
+            self.docs_open,
             self.dockCursorColumn(),
         );
 

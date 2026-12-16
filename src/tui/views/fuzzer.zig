@@ -285,8 +285,8 @@ fn renderFullLayout(writer: anytype, rect: Rect, ctrl: *const FuzzerController) 
                 std.fmt.bufPrint(&title_buf, " 1 Request Template · {d} positions", .{n}) catch " 1 Request Template"
             else
                 " 1 Request Template · ? positions";
-            const focus_badge = if (template_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
-            const focus_len: usize = if (template_focused) 6 else 0;
+            const focus_badge = if (template_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
+            const focus_len: usize = if (template_focused) 2 else 0;
 
             try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD);
             try writer.writeAll(title);
@@ -315,8 +315,8 @@ fn renderFullLayout(writer: anytype, rect: Rect, ctrl: *const FuzzerController) 
             var title_buf: [64]u8 = undefined;
             const type_label = model.attack_type.label();
             const title = std.fmt.bufPrint(&title_buf, " 2 Payload Configuration · {s}", .{type_label}) catch " 2 Payload Configuration";
-            const focus_badge = if (config_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
-            const focus_len: usize = if (config_focused) 6 else 0;
+            const focus_badge = if (config_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
+            const focus_len: usize = if (config_focused) 2 else 0;
 
             try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD);
             try writer.writeAll(title);
@@ -359,8 +359,8 @@ fn renderFullLayout(writer: anytype, rect: Rect, ctrl: *const FuzzerController) 
             try writer.writeAll(Theme.SURFACE_RAISED);
             var title_buf: [128]u8 = undefined;
             const title = formatResultsHeader(&title_buf, model);
-            const focus_badge = if (results_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
-            const focus_len: usize = if (results_focused) 6 else 0;
+            const focus_badge = if (results_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
+            const focus_len: usize = if (results_focused) 2 else 0;
 
             try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD);
             try writer.writeAll(title);
@@ -448,8 +448,8 @@ fn renderCompactLayout(writer: anytype, rect: Rect, ctrl: *const FuzzerControlle
                 2 => formatResultsHeader(&title_buf, model),
                 else => unreachable,
             };
-            const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "FOCUS " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
-            const focus_len: usize = 6;
+            const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+            const focus_len: usize = 2;
 
             try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD);
             try writer.writeAll(title);

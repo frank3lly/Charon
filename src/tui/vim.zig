@@ -188,7 +188,7 @@ pub fn mapSingleChar(ch: u8) Action {
         21 => .scroll_half_up, // Ctrl-U
         6 => .scroll_page_down, // Ctrl-F
         2 => .scroll_page_up, // Ctrl-B
-        '1'...'5' => .{ .select_workspace = @intCast(ch - '0') },
+        '1'...'6' => .{ .select_workspace = @intCast(ch - '0') },
         else => .none,
     };
 }

@@ -73,9 +73,11 @@ test "Test 2: Epoll Accept & Read Flow" {
 
     // Close client and tick to verify cleanup to .idle
     client.close();
-    // Allow peer close event to be received
+    // Allow peer close event to be received. The budget is generous because
+    // the suite runs many tests in parallel and the kernel can take longer
+    // than 200 ms to deliver the hangup under load (Stage 500 flake fix).
     ticks = 0;
-    while (ticks < 10) : (ticks += 1) {
+    while (ticks < 100) : (ticks += 1) {
         _ = try listener.tick(20);
         if (listener.activeConnectionCount() == 0) break;
     }

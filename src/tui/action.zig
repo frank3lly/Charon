@@ -42,6 +42,10 @@ pub const ActionId = enum {
     export_har,
     export_jsonl,
     help,
+    /// Spec 507: `:docs [topic]` opens the Docs workspace tab; `:docs close`
+    /// closes it and returns to the previous workspace.
+    docs_open,
+    docs_close,
     ca_install,
     ca_regen,
     yank,

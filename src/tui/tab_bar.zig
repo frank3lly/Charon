@@ -9,6 +9,9 @@ pub const Tab = enum(u8) {
     repeater = 3,
     fuzzer = 4,
     settings = 5,
+    /// Spec 507: on-demand Docs workspace, opened with ':docs'. Not part of
+    /// the default five; the module bar shows it only while it is open.
+    docs = 6,
 
     pub fn name(self: Tab) []const u8 {
         return switch (self) {
@@ -17,6 +20,7 @@ pub const Tab = enum(u8) {
             .repeater => "Repeater 1",
             .fuzzer => "Fuzzer",
             .settings => "Settings",
+            .docs => "Docs",
         };
     }
 
@@ -27,12 +31,13 @@ pub const Tab = enum(u8) {
             .repeater => "REPEATER 1",
             .fuzzer => "FUZZER",
             .settings => "SETTINGS",
+            .docs => "DOCS",
         };
     }
 };
 
 /// Renders Row 1: Module Bar (Brand, Consecutive Tabs 1-5, Listener Status)
-pub fn renderModuleBar(writer: anytype, width: u16, active_tab: Tab, port: u16, is_listening: bool, repeater_instance: usize) !void {
+pub fn renderModuleBar(writer: anytype, width: u16, active_tab: Tab, port: u16, is_listening: bool, repeater_instance: usize, docs_open: bool) !void {
     var printed_cols: usize = 0;
     try writer.writeAll(Theme.SURFACE_RAISED);
 
@@ -44,30 +49,35 @@ pub fn renderModuleBar(writer: anytype, width: u16, active_tab: Tab, port: u16, 
         printed_cols += brand.len + 1;
     }
 
-    // 2. Tabs 1 to 5
+    // 2. Tabs 1 to 5 (plus the optional Docs tab, Spec 507)
     inline for (std.meta.tags(Tab)) |tab| {
-        const is_active = (tab == active_tab);
-        const tab_bg = if (is_active) Theme.SURFACE_ACTIVE else Theme.SURFACE_RAISED;
-        const text_fg = if (is_active) Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ Theme.UNDERLINE else Theme.FG_TEXT;
-        const key_num = @intFromEnum(tab);
+        // The Docs tab appears only while the workspace is open. The guard is
+        // an if/else rather than `continue` because `docs_open` is runtime
+        // state and cannot drive comptime control flow inside inline for.
+        if (tab != .docs or docs_open) {
+            const is_active = (tab == active_tab);
+            const tab_bg = if (is_active) Theme.SURFACE_ACTIVE else Theme.SURFACE_RAISED;
+            const text_fg = if (is_active) Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ Theme.UNDERLINE else Theme.FG_TEXT;
+            const key_num = @intFromEnum(tab);
 
-        var rep_name_buf: [32]u8 = undefined;
-        const tab_display_name: []const u8 = if (tab == .repeater)
-            std.fmt.bufPrint(&rep_name_buf, "Repeater {d}", .{repeater_instance}) catch "Repeater 1"
-        else
-            tab.name();
+            var rep_name_buf: [32]u8 = undefined;
+            const tab_display_name: []const u8 = if (tab == .repeater)
+                std.fmt.bufPrint(&rep_name_buf, "Repeater {d}", .{repeater_instance}) catch "Repeater 1"
+            else
+                tab.name();
 
-        try writer.writeAll(tab_bg);
-        try writer.print(" {s}{d}{s} {s}{s} ", .{
-            Theme.FG_MUTED,
-            key_num,
-            Theme.RESET ++ tab_bg,
-            text_fg,
-            tab_display_name,
-        });
-        try writer.writeAll(Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_RAISED);
+            try writer.writeAll(tab_bg);
+            try writer.print(" {s}{d}{s} {s}{s} ", .{
+                Theme.FG_MUTED,
+                key_num,
+                Theme.RESET ++ tab_bg,
+                text_fg,
+                tab_display_name,
+            });
+            try writer.writeAll(Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_RAISED);
 
-        printed_cols += 1 + 1 + 1 + tab_display_name.len + 1 + 1; // " N Tab │"
+            printed_cols += 1 + 1 + 1 + tab_display_name.len + 1 + 1; // " N Tab │"
+        }
     }
 
     // 3. Listener state on far right

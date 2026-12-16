@@ -561,6 +561,16 @@ pub const REGISTRY = [_]RegistryEntry{
         .shortcut = null,
     },
     .{
+        .id = .docs_open,
+        .sigil = ':',
+        .name = "docs",
+        .usage = ":docs [topic|close]",
+        .summary = "open the documentation workspace",
+        .arity = .{ .range = .{ .min = 0, .max = 1 } },
+        .is_available = availAlways,
+        .shortcut = null,
+    },
+    .{
         .id = .ca_install,
         .sigil = ':',
         .name = "ca install",

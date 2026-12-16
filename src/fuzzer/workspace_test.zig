@@ -147,6 +147,8 @@ test "AC3: Undersized rendering threshold checks" {
         null,
         null,
         null,
+        false,
+        null,
     );
 
     const out = fbs.getWritten();
@@ -170,7 +172,7 @@ test "AC4: Focus markers on active pane" {
         var fbs = std.io.fixedBufferStream(&buf);
         try fuzzer_view.renderFuzzerWorkspace(fbs.writer(), rect, &ctrl, &ui_conf);
         const out = fbs.getWritten();
-        try testing.expect(std.mem.indexOf(u8, out, "FOCUS") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "▸") != null);
     }
 
     // 2. Focus on Payload Config
@@ -180,7 +182,7 @@ test "AC4: Focus markers on active pane" {
         var fbs = std.io.fixedBufferStream(&buf);
         try fuzzer_view.renderFuzzerWorkspace(fbs.writer(), rect, &ctrl, &ui_conf);
         const out = fbs.getWritten();
-        try testing.expect(std.mem.indexOf(u8, out, "FOCUS") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "▸") != null);
     }
 
     // 3. Focus on Results
@@ -190,7 +192,7 @@ test "AC4: Focus markers on active pane" {
         var fbs = std.io.fixedBufferStream(&buf);
         try fuzzer_view.renderFuzzerWorkspace(fbs.writer(), rect, &ctrl, &ui_conf);
         const out = fbs.getWritten();
-        try testing.expect(std.mem.indexOf(u8, out, "FOCUS") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "▸") != null);
     }
 }
 

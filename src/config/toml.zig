@@ -445,6 +445,9 @@ const Parser = struct {
                     self.config.ui.minimum_width = try self.parseU16(line, val_idx, line_no);
                 } else if (std.mem.eql(u8, key, "minimum_height")) {
                     self.config.ui.minimum_height = try self.parseU16(line, val_idx, line_no);
+                } else if (std.mem.eql(u8, key, "action_bar")) {
+                    // Spec 503 §2: optional contextual action bar, off by default.
+                    self.config.ui.action_bar = try self.parseBool(line, val_idx, line_no);
                 } else {
                     return self.fail(line_no, 1, "Unknown key in [ui]");
                 }

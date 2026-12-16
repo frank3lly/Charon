@@ -562,7 +562,7 @@ pub const TOPICS = [_]HelpTopic{
 pub const TOPIC_ACTIONS = [_]TopicActions{
     .{
         .topic_name = "index",
-        .actions = &.{ .help, .app_quit },
+        .actions = &.{ .help, .docs_open, .app_quit },
     },
     .{
         .topic_name = "proxy",
