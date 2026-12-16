@@ -86,6 +86,18 @@ pub fn main() !void {
     coord.intercept_controller = &intercept_controller;
     coord.intercept_controller_initialized = true;
 
+    // Spec 506/510 (BUG-28): install [[intercept.rules]] from the loaded
+    // config. They were parsed and validated but never applied, so enabling
+    // interception held every non-CONNECT request.
+    if (loaded.config.intercept.rules.len > 0) {
+        const owned_rules = try Charon.intercept.InterceptController.rulesFromConfig(allocator, loaded.config.intercept.rules);
+        defer {
+            for (owned_rules) |*r| r.deinit();
+            allocator.free(owned_rules);
+        }
+        try intercept_controller.setRules(owned_rules);
+    }
+
     // 4. Initialize Event Bus Ring Buffer
     const RB = Charon.event.RingBuffer(1024);
     const event_ring = try RB.init(allocator);

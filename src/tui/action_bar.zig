@@ -107,7 +107,7 @@ pub fn renderActionBarWithContext(
         var filter_buf: [32]u8 = undefined;
         var scope_buf: [32]u8 = undefined;
         const label_str = if (entry.id == .intercept_toggle) blk: {
-            break :blk if (ctx.held_queue_len > 0 or ctx.has_held_request) "Intercept: on" else "Intercept: off";
+            break :blk if (ctx.intercept_enabled) "Intercept: on" else "Intercept: off";
         } else if (entry.id == .proxy_filter or entry.id == .global_filter) blk: {
             if (ctx.filter_active) {
                 break :blk std.fmt.bufPrint(&filter_buf, "Filter: {d}", .{ctx.filter_term_count}) catch "Filter: on";

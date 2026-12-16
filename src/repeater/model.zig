@@ -99,6 +99,11 @@ pub const RepeaterTab = struct {
     id: RepeaterTabId,
     editor: Editor,
     source_exchange_id: ?u64,
+    /// Spec 510 §9.1 (BUG-30): the captured exchange's scheme and port drive
+    /// replays. Before Stage 500 every send hardcoded HTTP to 127.0.0.1:80,
+    /// downgrading cloned HTTPS requests to plaintext.
+    source_scheme: @import("../http/owned_request.zig").Scheme = .http,
+    source_port: u16 = 80,
     state: SendState,
     generation: u32,
     dirty: bool,

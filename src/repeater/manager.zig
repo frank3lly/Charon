@@ -147,6 +147,8 @@ pub const RepeaterManager = struct {
             .id = id,
             .editor = ed,
             .source_exchange_id = exchange_id,
+            .source_scheme = exchange.scheme,
+            .source_port = exchange.port,
             .state = .idle,
             .generation = 1,
             .dirty = false,
@@ -215,10 +217,14 @@ pub const RepeaterManager = struct {
         const editor_bytes = try tab.editor.document.buffer.toOwnedSlice(self.allocator);
         defer self.allocator.free(editor_bytes);
 
+        // Spec 510 §9.1 (BUG-30): replay with the captured exchange's scheme
+        // and port instead of hardcoded HTTP/127.0.0.1:80. Origin-form
+        // requests take the host from the Host header and the port from the
+        // header or this source; absolute-form requests carry their own.
         const default_source: SourceTarget = .{
-            .scheme = .http,
-            .host = "127.0.0.1",
-            .port = 80,
+            .scheme = tab.source_scheme,
+            .host = "",
+            .port = tab.source_port,
         };
 
         const prep_res = prepareRequest(self.allocator, editor_bytes, default_source);

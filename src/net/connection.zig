@@ -83,6 +83,9 @@ pub const Connection = struct {
 
     /// Validated prepared request from editor/modification.
     prepared_request: ?@import("../http/editable_request.zig").PreparedRequest = null,
+    /// Spec 510 §4: set from the parsed request method; suppresses response
+    /// body parsing for HEAD.
+    request_is_head: bool = false,
 
     /// Event summary retained until the complete response reaches the client.
     current_event: Event,

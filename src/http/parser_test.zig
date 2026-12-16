@@ -2,6 +2,7 @@ const std = @import("std");
 const types = @import("types.zig");
 const request_parser = @import("request_parser.zig");
 const response_parser = @import("response_parser.zig");
+const editable_mod = @import("editable_request.zig");
 
 const Method = types.Method;
 const HttpVersion = types.HttpVersion;
@@ -288,4 +289,62 @@ test "Reject method longer than 16 chars" {
     var parser = RequestParser.init();
     const raw = "VERYLONGCUSTOMMETHODNAME / HTTP/1.1\r\nHost: example.com\r\n\r\n";
     try std.testing.expectError(error.InvalidRequestLine, parser.parse(raw));
+}
+
+// Spec 510 §4 (BUG-26): a HEAD response with Content-Length must complete
+// after headers. The old parser waited for a body that never arrived.
+test "Response parser: HEAD with Content-Length completes without a body" {
+
+    const input = "HTTP/1.1 200 OK\r\n" ++
+        "Content-Type: text/html\r\n" ++
+        "Content-Length: 1234\r\n" ++
+        "\r\n";
+
+    var parser = ResponseParser.init();
+    parser.no_body = true;
+    const maybe = try parser.parse(input);
+    const response = maybe orelse return error.ExpectedComplete;
+    try std.testing.expectEqual(@as(u16, 200), response.status_line.status_code);
+    try std.testing.expectEqual(@as(usize, 0), response.body.len);
+    try std.testing.expectEqual(input.len, response.raw.len);
+}
+
+test "Response parser: HEAD with chunked encoding completes without a body" {
+
+    const input = "HTTP/1.1 200 OK\r\n" ++
+        "Transfer-Encoding: chunked\r\n" ++
+        "\r\n";
+
+    var parser = ResponseParser.init();
+    parser.no_body = true;
+    const maybe = try parser.parse(input);
+    const response = maybe orelse return error.ExpectedComplete;
+    try std.testing.expectEqual(@as(usize, 0), response.body.len);
+}
+
+// Spec 510 §9.1 (BUG-30): an origin-form request cloned from an HTTPS
+// exchange must replay over TLS on port 443.
+test "Repeater source: origin-form replay uses the captured scheme and port" {
+    const allocator = std.testing.allocator;
+    const serializer = @import("request_serializer.zig");
+    
+
+    const raw = "GET /api/session HTTP/1.1\r\n" ++
+        "Host: api.target.local\r\n" ++
+        "\r\n";
+
+    const source = editable_mod.SourceTarget{ .scheme = .https, .host = "", .port = 443 };
+    const res = serializer.prepareRequest(allocator, raw, source);
+    switch (res) {
+        .err => return error.UnexpectedValidationError,
+        .ok => |prep| {
+            defer {
+                var mut_prep = prep;
+                mut_prep.deinit();
+            }
+            try std.testing.expectEqual(editable_mod.Scheme.https, prep.scheme);
+            try std.testing.expectEqual(@as(u16, 443), prep.port);
+            try std.testing.expectEqualStrings("api.target.local", prep.host);
+        },
+    }
 }

@@ -1293,6 +1293,11 @@ pub const App = struct {
         return self.active_tab.actionLabel();
     }
 
+    /// Deprecated (Spec 510 §8, BUG-29): the SIGHUP flag now has a single
+    /// owner in main.zig, which reloads the resolved file transactionally.
+    /// This app-side path reloaded *defaults* (null config path) and starved
+    /// main's reload. Kept only for manual/test use; do not wire it back into
+    /// the tick loop.
     pub fn triggerReload(self: *App) void {
         const ctx = @import("../config/mod.zig").ReloadContext{
             .current_session_count = if (self.session_store) |s| s.len else 0,
@@ -1324,9 +1329,11 @@ pub const App = struct {
     }
 
     pub fn tick(self: *App) void {
-        if (@import("../config/mod.zig").getAndClearReloadFlag()) {
-            self.triggerReload();
-        }
+        // Spec 510 §8 (BUG-29): the SIGHUP flag has exactly one owner — main.
+        // App.tick used to consume it here and call triggerReload() with a
+        // null config path, reloading defaults instead of the file and
+        // starving main's transactional reload. Do not re-add a second
+        // consumer.
         if (self.filter_rebuild_in_progress) {
             self.stepFilterRebuild();
         }
@@ -1353,9 +1360,14 @@ pub const App = struct {
     }
 
     pub fn upsertEvent(self: *App, event: Event) !void {
+        // Spec 510 §5 (BUG-27): CONNECT tunnels (id = connection id) and HTTP
+        // exchanges (id = store id) come from two different monotonic
+        // domains. Merging by id alone let one kind overwrite the other's
+        // rows; key by (id, kind) instead.
+        const incoming_tunnel = event.isConnectMethod();
         var found = false;
         for (self.events.items) |*existing| {
-            if (existing.id == event.id) {
+            if (existing.id == event.id and existing.isConnectMethod() == incoming_tunnel) {
                 existing.* = event;
                 found = true;
                 break;
@@ -1363,10 +1375,51 @@ pub const App = struct {
         }
         if (!found) {
             try self.events.append(event);
+
+            // Spec 510 §6 (BUG-27): the TUI list must be bounded like the
+            // SessionStore (history.max_exchanges). Without this the list grew
+            // forever while the store evicted, leaving selectable ghost rows.
+            const cap: usize = if (self.config.history.max_exchanges > 0)
+                self.config.history.max_exchanges
+            else
+                10000;
+            if (self.events.items.len > cap) {
+                _ = self.events.orderedRemove(0);
+                if (self.selected_index > 0) self.selected_index -= 1;
+            }
         }
 
         if (self.active_filter != null) {
             self.triggerFilterRebuild();
+        }
+    }
+
+    /// Spec 506 §3: clears intercept-session state without touching captured
+    /// history — held editors, intercept mode, held-pane focus, and the stale
+    /// held-request viewers. Called on every intercept toggle in both
+    /// directions so the Proxy tab never shows a queue that no longer exists.
+    fn resetInterceptSession(self: *App) void {
+        var it = self.held_editors.iterator();
+        while (it.next()) |entry| {
+            entry.value_ptr.deinit();
+        }
+        self.held_editors.clearRetainingCapacity();
+        self.editor_g_pending = false;
+
+        if (self.mode == .intercept) self.mode = .normal;
+        if (self.intercept_controller) |ctrl| {
+            ctrl.selected_queue_index = 0;
+        }
+        if (self.active_tab == .proxy) {
+            self.focus_ring.set(.history);
+            self.clearProxyViewers();
+            self.loaded_proxy_req_ex_id = null;
+            self.loaded_proxy_res_ex_id = null;
+            self.proxy_is_decoded = false;
+            if (self.proxy_decoded_response) |buf| {
+                self.allocator.free(buf);
+                self.proxy_decoded_response = null;
+            }
         }
     }
 
@@ -1415,6 +1468,7 @@ pub const App = struct {
             .held_queue_len = held_len,
             .has_held_request = has_held,
             .held_request_editable = editable,
+            .intercept_enabled = if (self.intercept_controller) |ctrl| ctrl.enabled else false,
             .has_captured_request = (self.events.items.len > 0),
             .repeater_successful_sends = sends,
             .repeater_has_dirty_tabs = has_dirty,
@@ -1476,7 +1530,17 @@ pub const App = struct {
                     if (self.listener) |l| {
                         if (self.event_ring) |ring| {
                             _ = ctrl.toggle(l, self.session_store, ring);
-                            return .{ .ok = if (ctrl.enabled) "Interception enabled" else "Interception disabled" };
+                            // Spec 506 §3.1/§3.2: the toggle previously left
+                            // the app in .intercept mode with the held
+                            // request's editor and stale viewers on screen.
+                            // Clear intercept-session state in both
+                            // directions; captured history is preserved
+                            // (only :clear removes it).
+                            self.resetInterceptSession();
+                            if (ctrl.enabled) {
+                                return .{ .ok = "Interception enabled" };
+                            }
+                            return .{ .ok = "Interception disabled" };
                         }
                     }
                 }

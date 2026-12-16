@@ -350,10 +350,13 @@ pub const TcpListener = struct {
         const timeout_ns: i128 = @as(i128, @intCast(self.config.connection_timeout_ms)) * std.time.ns_per_ms;
 
         for (self.connections) |*conn| {
-            if (conn.state != .idle) {
-                if (now_ns - conn.last_activity_ns >= timeout_ns) {
-                    self.closeConnection(conn);
-                }
+            // Spec 506 §3.6 (BUG-28): a connection parked in the intercept
+            // gate is exempt from the idle sweep. Its only deadline is the
+            // intercept held timeout; sweeping it at 30 s made forward/drop
+            // fail before the 120 s auto-forward could fire.
+            if (conn.state == .idle or conn.state == .intercepted_request) continue;
+            if (now_ns - conn.last_activity_ns >= timeout_ns) {
+                self.closeConnection(conn);
             }
         }
     }

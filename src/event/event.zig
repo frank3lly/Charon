@@ -76,6 +76,13 @@ pub const Event = struct {
         return self.method[0..self.method_len];
     }
 
+    /// Spec 510 §5 (BUG-27): CONNECT tunnel rows and HTTP exchange rows draw
+    /// their ids from different monotonic domains; the TUI keys rows by
+    /// (id, kind) so the two can never overwrite each other.
+    pub fn isConnectMethod(self: *const Event) bool {
+        return self.method_len == 7 and std.mem.eql(u8, self.method[0..7], "CONNECT");
+    }
+
     pub fn setHost(self: *Event, slice: []const u8) void {
         const copy_len = @min(slice.len, MAX_HOST_LEN);
         @memcpy(self.host[0..copy_len], slice[0..copy_len]);

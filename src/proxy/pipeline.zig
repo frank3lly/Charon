@@ -455,6 +455,7 @@ pub fn processConnection(
         if (result.bytes == 0 and !result.eof) return;
 
         var parser = @import("../http/response_parser.zig").ResponseParser.init();
+        parser.no_body = conn.request_is_head;
         const maybe_response = if (result.eof)
             parser.parseEof(conn.buf[0..conn.buf_len]) catch null
         else
@@ -536,6 +537,11 @@ pub fn processConnection(
         }
         return;
     };
+
+    // Spec 510 §4 (BUG-26): a HEAD response never carries a body regardless
+    // of Content-Length; without this flag the proxy waited for a body that
+    // never arrived and hung until the idle sweep.
+    conn.request_is_head = std.mem.eql(u8, request.request_line.raw_method, "HEAD");
 
     if (std.mem.eql(u8, request.request_line.raw_method, "CONNECT")) {
         const authority = upstream.parseAuthority(request.request_line.target, 443) catch |err| {

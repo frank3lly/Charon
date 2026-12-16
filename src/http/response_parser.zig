@@ -51,6 +51,9 @@ pub const ResponseParser = struct {
     content_length: ?u64 = null,
     is_chunked: bool = false,
     body_start_offset: usize = 0,
+    /// Spec 510 §4 (BUG-26): responses to HEAD never have a body, regardless
+    /// of Content-Length or Transfer-Encoding.
+    no_body: bool = false,
 
     // Chunked parser substates
     chunk_state: ChunkState = .reading_size,
@@ -71,6 +74,7 @@ pub const ResponseParser = struct {
         self.content_length = null;
         self.is_chunked = false;
         self.body_start_offset = 0;
+        self.no_body = false;
         self.chunk_state = .reading_size;
         self.current_chunk_remaining = 0;
     }
@@ -126,7 +130,8 @@ pub const ResponseParser = struct {
                     self.body_start_offset = self.parsed_offset;
 
                     // Check status codes that must not have a body
-                    if ((self.status_code >= 100 and self.status_code < 200) or
+                    if (self.no_body or
+                        (self.status_code >= 100 and self.status_code < 200) or
                         self.status_code == 204 or
                         self.status_code == 304)
                     {

@@ -519,3 +519,157 @@ test "Command dock: editing resets the suggestion highlight" {
     try std.testing.expectEqualStrings(":se", app.dock.getText());
     try std.testing.expect(app.dock.selected_suggestion == null);
 }
+
+// Spec 506 §3/§6 (BUG-13/28): toggling interception off must clear the held
+// queue, its editors, the intercept mode, and the stale held-request view —
+// while captured history stays intact. Before Stage 500 the toggle only
+// flipped the controller flag and the Proxy tab kept showing a dead queue.
+test "Intercept toggle clears held-session state without touching history" {
+    const allocator = std.testing.allocator;
+    const controller_mod = @import("../intercept/controller.zig");
+    const queue_mod = @import("../intercept/queue.zig");
+    const owned_mod = @import("../http/owned_request.zig");
+    const listener_mod = @import("../net/listener.zig");
+    const editor_mod = @import("editor/mod.zig");
+    const ring_mod = @import("../event/ring_buffer.zig");
+
+    var ctrl = try controller_mod.InterceptController.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+    });
+    defer ctrl.deinit();
+
+    var listener = try listener_mod.TcpListener.init(allocator, .{
+        .bind_address = "127.0.0.1",
+        .port = 0, // ephemeral; nothing ever connects
+        .max_connections = 4,
+    });
+    defer listener.deinit();
+    try listener.start();
+
+    const RB = ring_mod.RingBuffer(1024);
+    const ring = try RB.init(allocator);
+    defer ring.deinit();
+
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.intercept_controller = &ctrl;
+    app.listener = &listener;
+    app.event_ring = ring;
+
+    // One captured exchange in history: toggling must NOT remove it.
+    var hist_ev = Event.init();
+    hist_ev.id = 9001;
+    hist_ev.status = 200;
+    try app.upsertEvent(hist_ev);
+
+    // One held request with a live editor, app sitting in intercept mode.
+    var held_req = try owned_mod.OwnedRequest.init(
+        allocator,
+        9002,
+        4242, // connection id that does not exist -> resolve marks it failed
+        .http,
+        "api.target.local",
+        80,
+        "GET /login HTTP/1.1\r\nHost: api.target.local\r\n\r\n",
+    );
+    _ = &held_req;
+    var held = queue_mod.HeldRequest{
+        .request = held_req,
+        .rule_index = null,
+        .enqueued_ns = std.time.nanoTimestamp(),
+        .deadline_ns = null,
+        .original_event = Event.init(),
+    };
+    held.original_event.id = 9002;
+    held.original_event.state = .intercepted;
+    var push_res = ctrl.queue.push(held);
+    switch (push_res) {
+        .evicted => |*e| e.deinit(),
+        .ok => {},
+    }
+    try app.held_editors.put(9002, try editor_mod.Editor.init(
+        allocator,
+        "GET /login HTTP/1.1\r\nHost: api.target.local\r\n\r\n",
+        1024,
+    ));
+    app.mode = .intercept;
+
+    // Toggle off.
+    const result = app.executeAction(.{ .id = .intercept_toggle });
+    try std.testing.expect(result == .ok);
+
+    try std.testing.expect(!ctrl.enabled);
+    try std.testing.expectEqual(@as(usize, 0), ctrl.queue.len);
+    try std.testing.expectEqual(@import("vim.zig").Mode.normal, app.mode);
+    try std.testing.expectEqual(@as(usize, 0), app.held_editors.count());
+    try std.testing.expectEqual(@import("pane.zig").PaneType.history, app.focus_ring.active());
+
+    // Captured history survived the toggle.
+    try std.testing.expectEqual(@as(usize, 1), app.events.items.len);
+
+    // Toggling back on does not resurrect stale held state.
+    const result_on = app.executeAction(.{ .id = .intercept_toggle });
+    try std.testing.expect(result_on == .ok);
+    try std.testing.expect(ctrl.enabled);
+    try std.testing.expectEqual(@as(usize, 0), ctrl.queue.len);
+    try std.testing.expectEqual(@import("vim.zig").Mode.normal, app.mode);
+}
+
+// Spec 510 §5/§6 (BUG-27): CONNECT tunnels and HTTP exchanges come from two
+// different id domains; rows must merge only within their own kind, and the
+// TUI list must stay bounded like the SessionStore.
+test "Event upsert: CONNECT and HTTP rows with the same numeric id never merge" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+
+    // A CONNECT tunnel row keyed by connection id 7.
+    var tunnel = Event.init();
+    tunnel.id = 7;
+    tunnel.setMethod("CONNECT");
+    tunnel.state = .intercepted;
+    try app.upsertEvent(tunnel);
+
+    // An HTTP exchange whose store id is also 7.
+    var http = Event.init();
+    http.id = 7;
+    http.setMethod("GET");
+    http.state = .passthrough;
+    try app.upsertEvent(http);
+
+    try std.testing.expectEqual(@as(usize, 2), app.events.items.len);
+
+    // A response update for the HTTP exchange merges into its own row only.
+    var http_update = http;
+    http_update.status = 200;
+    try app.upsertEvent(http_update);
+    try std.testing.expectEqual(@as(usize, 2), app.events.items.len);
+
+    const rows = app.events.items;
+    try std.testing.expect(rows[0].isConnectMethod());
+    try std.testing.expect(rows[0].id == 7);
+    try std.testing.expect(!rows[1].isConnectMethod());
+    try std.testing.expectEqual(@as(?u16, 200), rows[1].status);
+}
+
+test "Event upsert: the TUI list is bounded like the session store" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    // Shrink the cap for the test.
+    app.config.history.max_exchanges = 4;
+
+    var i: u64 = 1;
+    while (i <= 6) : (i += 1) {
+        var ev = Event.init();
+        ev.id = i;
+        ev.setMethod("GET");
+        try app.upsertEvent(ev);
+    }
+
+    try std.testing.expectEqual(@as(usize, 4), app.events.items.len);
+    // The oldest ids were evicted; the newest (6) survived.
+    try std.testing.expectEqual(@as(u64, 6), app.events.items[app.events.items.len - 1].id);
+    try std.testing.expectEqual(@as(u64, 3), app.events.items[0].id);
+}

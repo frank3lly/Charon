@@ -74,6 +74,10 @@ pub const ActionContext = struct {
     held_queue_len: usize = 0,
     has_held_request: bool = false,
     held_request_editable: bool = false,
+    /// Spec 506 §3.6: the intercept toggle's label must derive from the
+    /// controller's enabled state, not from queue occupancy, or the bar says
+    /// "Intercept: off" right after enabling.
+    intercept_enabled: bool = false,
     has_captured_request: bool = false,
     repeater_successful_sends: usize = 0,
     repeater_has_dirty_tabs: bool = false,

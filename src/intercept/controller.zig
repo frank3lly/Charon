@@ -61,6 +61,53 @@ pub const InterceptController = struct {
         self.queue.deinit();
     }
 
+    /// Spec 506 §7.2 (BUG-28): translate `[[intercept.rules]]` from the config
+    /// model into owned controller rules. Rule.init clones every field, so
+    /// the config may be freed afterwards. Empty host/path mean "match any".
+    pub fn rulesFromConfig(
+        allocator: std.mem.Allocator,
+        cfg_rules: []const @import("../config/model.zig").InterceptRuleConfig,
+    ) ![]Rule {
+        const MethodT = @import("../http/types.zig").Method;
+        const out = try allocator.alloc(Rule, cfg_rules.len);
+        var n: usize = 0;
+        errdefer {
+            for (out[0..n]) |*r| r.deinit();
+            allocator.free(out);
+        }
+
+        for (cfg_rules, 0..) |*rc, i| {
+            var methods_buf: [16]MethodT = undefined;
+            var methods_len: usize = 0;
+            for (rc.methods) |m| {
+                if (methods_len < methods_buf.len) {
+                    methods_buf[methods_len] = MethodT.fromSlice(m);
+                    methods_len += 1;
+                }
+            }
+
+            const host_opt: ?[]const u8 = if (rc.host.len > 0) rc.host else null;
+            const path_opt: ?[]const u8 = if (rc.path.len > 0) rc.path else null;
+            const ct_opt: ?[]const u8 = if (rc.content_types.len > 0) rc.content_types[0] else null;
+
+            var name_buf: [32]u8 = undefined;
+            const name = std.fmt.bufPrint(&name_buf, "rule-{d}", .{i}) catch "rule";
+
+            out[i] = try Rule.init(
+                allocator,
+                name,
+                rc.enabled,
+                host_opt,
+                path_opt,
+                methods_buf[0..methods_len],
+                ct_opt,
+            );
+            n += 1;
+        }
+
+        return out;
+    }
+
     pub fn setRules(self: *InterceptController, new_rules: []const Rule) !void {
         for (self.rules) |*r| {
             r.deinit();
@@ -152,6 +199,13 @@ pub const InterceptController = struct {
                     var ev = entry.original_event;
                     ev.state = if (resolution == .timeout) .timed_out else .forwarded;
                     event_ring.publish(ev);
+
+                    // Spec 506 §3.6 (BUG-28): keep the connection's event in
+                    // sync so the final history row reflects the resolution
+                    // instead of republishing `.intercepted` at completion.
+                    if (conn.has_current_event and conn.current_event.id == entry.original_event.id) {
+                        conn.current_event.state = ev.state;
+                    }
                 } else {
                     if (session_store) |store| {
                         store.setError(entry.request.exchange_id, "connection not found") catch {};
