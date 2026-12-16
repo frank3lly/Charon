@@ -108,7 +108,8 @@ scratch/
 *.tmp
 *.bak
 
-
-specs
-docs
-doc.zig
+# Merge/patch debris
+*.orig
+*.rej
+*.orig.*
+*.rej.*

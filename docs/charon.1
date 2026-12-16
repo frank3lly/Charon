@@ -1,0 +1,233 @@
+.TH CHARON 1 "September 2026" "Charon 0.1.0" "User Commands"
+.SH NAME
+charon \- terminal HTTP/HTTPS inspection and resilience testing tool
+.SH SYNOPSIS
+.B charon
+[\fIoptions\fR]
+.SH DESCRIPTION
+.B charon
+is a native terminal-based HTTP/HTTPS reverse and forward interception proxy and active resilience testing tool.
+It provides an asynchronous non-blocking event-driven core, TLS termination with dynamic per-host certificate forging,
+a Vim-modal text-based user interface (TUI), and high-throughput security fuzzing capabilities.
+.PP
+Stage 300 implements the foundational terminal UI workspaces (Dashboard, Proxy, Repeater, Fuzzer, and Settings),
+single-position and synchronized multi-position payload testing, external out-of-core result sorting,
+and live content decompression.
+.PP
+\fBNote:\fR In this build (Stage 300), Pitchfork, Cluster Bomb, automatic redirects, import, and plugins are not available.
+.SH OPTIONS
+.TP
+.BI \-\-config " PATH"
+Path to configuration file. If omitted, Charon searches standard XDG configuration locations.
+.TP
+.BI \-\-host " HOST"
+Proxy listen host address [default: 127.0.0.1].
+.TP
+.BI \-\-port " PORT"
+Proxy listen port [default: 8080].
+.TP
+.BI \-\-max\-connections " N"
+Maximum concurrent proxy client connections [default: 1024].
+.TP
+.BI \-\-ca\-cert " PATH"
+Path to root CA certificate file used to sign forged upstream TLS certificates.
+.TP
+.BI \-\-ca\-key " PATH"
+Path to root CA private key file (must possess strict 0600 file permissions).
+.TP
+.B \-\-insecure\-upstream
+Disable upstream TLS certificate verification.
+.TP
+.B \-\-intercept
+Enable proxy request interception mode immediately at startup.
+.TP
+.B \-\-no\-intercept
+Disable proxy request interception mode at startup (default).
+.TP
+.BR \-h ", " \-\-help
+Display command-line options and usage information and exit.
+.TP
+.BR \-V ", " \-\-version
+Display version information (\fBcharon 0.1.0\fR) and exit.
+.SH WORKSPACES
+Charon organizes workflows into five primary workspaces accessible via number keys (\fB1\fR through \fB5\fR) or tab navigation (\fBgt\fR / \fBgT\fR):
+.TP
+.B 1: Dashboard (index)
+System overview, active proxy telemetry, connection throughput, and attack monitors.
+.TP
+.B 2: Proxy
+Live traffic history table, request viewer/editor, and response inspector. Supports real-time streaming interception.
+.TP
+.B 3: Repeater
+Isolated manual request replay environment with tabbed instances and response diff viewing.
+.TP
+.B 4: Fuzzer
+High-performance resilience and security parameter fuzzing engine with configurable payload engines.
+.TP
+.B 5: Settings
+Runtime configuration viewer, target scope definition, TLS CA certificate administration, and visual theme selection.
+.SH COMMANDS
+Charon features an integrated command dock opened using \fB:\fR for system commands and \fB/\fR for workspace actions.
+Supported commands include:
+.TP
+.BI ":help [" topic "]"
+Open the built-in documentation overlay. When called without arguments, opens the index.
+.TP
+.B ":q, :quit"
+Initiate graceful shutdown.
+.TP
+.B ":clear"
+Clear current session history.
+.TP
+.B ":ca"
+Manage CA certificates and inspect fingerprint.
+.TP
+.B "/proxy"
+Switch to the Proxy workspace.
+.TP
+.B "/repeater"
+Switch to the Repeater workspace.
+.TP
+.B "/fuzzer"
+Switch to the Fuzzer workspace.
+.TP
+.BI "/find " query
+Search for matching strings across visible events and document buffers.
+.TP
+.BI "/filter " expression
+Filter proxy history entries based on criteria.
+.TP
+.BI "/scope " rule
+Configure include/exclude target URL and domain scope rules.
+.TP
+.BI "/theme " name
+Select syntax and interface theme palette.
+.TP
+.BI "/export " format
+Export captured traffic or fuzzing results.
+.SH FUZZER
+The Charon Fuzzer executes high-speed parameterized HTTP requests against target endpoints.
+Payload insertion points are specified in the request template using section markers (\fB§marker§\fR).
+.PP
+Supported attack modes:
+.TP
+.B Sniper
+Iterates through each marker position sequentially, testing each payload while leaving other positions untouched.
+.TP
+.B Battering Ram
+Replaces all marked positions simultaneously with the identical payload value for each iteration.
+.PP
+\fBNote:\fR Pitchfork (parallel independent payload sets) and Cluster Bomb (cartesian product matrix) are not available in Stage 300.
+Automatic redirects, import, and plugins are also not available.
+.PP
+Results are spooled out-of-core to temporary disk storage and support multi-criteria external merge sorting,
+instant pagination, payload filtering, and JSONL/CSV export.
+.SH CONFIGURATION
+Configuration files use TOML syntax. Charon recognizes the following configuration sections:
+.TP
+.B [proxy]
+\fBhost\fR, \fBport\fR, \fBmax_connections\fR, \fBconnect_timeout_ms\fR, \fBidle_timeout_ms\fR.
+.TP
+.B [tls]
+\fBca_cert_path\fR, \fBca_key_path\fR, \fBupstream_verify\fR, \fBcipher_suites\fR.
+.TP
+.B [history]
+\fBmax_exchanges\fR, \fBmax_request_bytes\fR, \fBmax_response_bytes\fR.
+.TP
+.B [intercept]
+\fBenabled\fR, \fBqueue_depth\fR, \fBheld_timeout_ms\fR.
+.TP
+.B [repeater]
+\fBauto_content_length\fR, \fBfollow_redirects\fR, \fBmax_history_per_tab\fR.
+.TP
+.B [fuzzer]
+\fBworkers\fR, \fBdelay_ms\fR, \fBtimeout_ms\fR, \fBmax_retries\fR.
+.TP
+.B [scope]
+\fBmode\fR, \fBinclude\fR, \fBexclude\fR.
+.TP
+.B [ui]
+\fBtheme\fR, \fBcompact_width\fR, \fBcolor_mode\fR.
+.SH FILES
+.TP
+.I ~/.config/charon/config.toml
+User configuration file.
+.TP
+.I ~/.local/share/charon/ca.crt
+Self-signed root CA certificate for client browser installation.
+.TP
+.I ~/.local/share/charon/ca.key
+Root CA private key (permissions must be 0600).
+.TP
+.I /tmp/charon-sort-*
+Ephemeral out-of-core sorted run files, automatically unlinked at shutdown.
+.SH ENVIRONMENT
+.TP
+.B XDG_CONFIG_HOME
+Specifies the directory for configuration files (defaults to \fI$HOME/.config\fR).
+.TP
+.B XDG_DATA_HOME
+Specifies the directory for runtime data and CA files (defaults to \fI$HOME/.local/share\fR).
+.TP
+.B HOME
+User home directory.
+.TP
+.B TERM
+Terminal type identifier used for capability detection and raw-mode escape sequences.
+.SH SECURITY
+When intercepting HTTPS traffic, Charon acts as a TLS termination proxy by generating dynamic certificates signed by its local Root CA.
+Private keys are generated with secure file permissions (0600) and restricted to the local user.
+Upstream certificates are strictly verified against system trust anchors unless overridden by the \fB\-\-insecure\-upstream\fR flag.
+Diagnostic logs, status lines, and export buffers redact sensitive fields (e.g. Authorization headers, Session cookies, and CA private keys).
+.SH EXIT STATUS
+.TP
+.B 0
+Successful completion, normal exit via user quit (\fB:q\fR, \fBCtrl-C\fR), or clean teardown following \fBSIGINT\fR or \fBSIGTERM\fR.
+.TP
+.B 1
+Fatal runtime error or subsystem teardown failure.
+.TP
+.B 2
+Command-line option parsing error, invalid argument, or configuration validation error.
+.SH EXAMPLES
+Start proxy on default address (127.0.0.1:8080):
+.IP
+.B charon
+.PP
+Start proxy listening on port 9090 with intercept mode enabled:
+.IP
+.B charon \-\-port 9090 \-\-intercept
+.PP
+Specify custom configuration file and disable upstream TLS verification:
+.IP
+.B charon \-\-config /etc/charon/proxy.toml \-\-insecure\-upstream
+.PP
+Access built-in help overlay for fuzzer documentation:
+.IP
+In normal mode, type \fB:help fuzzer\fR and press \fBEnter\fR.
+.PP
+Other canonical help topics include:
+.B index\fR,
+.B proxy\fR,
+.B intercept\fR,
+.B repeater\fR,
+.B fuzzer\fR,
+.B payloads\fR,
+.B results\fR,
+.B visual\fR,
+.B commands\fR,
+.B filter\fR,
+.B scope\fR,
+.B themes\fR,
+.B decompression\fR,
+.B config\fR,
+.B export\fR,
+.B clipboard\fR,
+.B keys\fR,
+and
+.B security\fR.
+.SH SEE ALSO
+.BR curl (1),
+.BR openssl (1)
+.SH AUTHORS
+Charon is written and maintained by the Charon Project Contributors.
