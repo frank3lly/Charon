@@ -202,19 +202,41 @@ Complete Charon's feature set to achieve full parity with Burp Suite's core tool
 
 ## Upcoming Sub-Specs
 
+All sub-specs are written and linked below. None are implemented; they are
+executable against the post-Stage-500 codebase (real module paths, real
+registries, real test commands).
+
 | Spec | Deliverable | Description |
 |---|---|---|
-| `401_pitchfork_clusterbomb.md` | 400-01, 400-02 | Multi-list attack types, combinatorial logic, user warnings |
-| `402_grep_extract.md` | 400-03, 400-04 | Regex extraction, recursive chaining, extract column in results |
-| `403_response_diff.md` | 400-05 | Myers diff implementation, side-by-side renderer |
-| `404_cookie_jar.md` | 400-06 | Cookie storage, Set-Cookie parsing, domain/path matching |
-| `405_import.md` | 400-07, 400-08 | HAR deserialization, curl command parser |
-| `406_plugin_api.md` | 400-09 | C ABI design, plugin lifecycle, event hooks, dynamic loading |
-| `407_http2.md` | 400-10 | ALPN negotiation, H2 detection, downgrade strategy |
-| `408_windows.md` | 400-11 | IOCP event loop, Windows console rendering |
-| `409_keybindings.md` | 400-12 | Config-based remapping, key sequence parser |
-| `410_performance.md` | 400-13 | Profiling methodology, hot path optimization, benchmark suite |
-| `411_release.md` | 400-14 | CI/CD, binary signing, package manager submissions |
+| [401_pitchfork_clusterbomb.md](401_pitchfork_clusterbomb.md) | 400-01, 400-02 | Multi-list attack types, checked enumeration, confirmation gates |
+| [402_grep_extract.md](402_grep_extract.md) | 400-03, 400-04 | Bounded regex extraction, Extract column, chained attacks |
+| [403_response_diff.md](403_response_diff.md) | 400-05 | Myers diff, side-by-side Repeater view, `/diff` made real |
+| [404_cookie_jar.md](404_cookie_jar.md) | 400-06 | RFC 6265 subset jar, auto-attach, worker snapshots |
+| [405_import.md](405_import.md) | 400-07, 400-08 | HAR 1.2 import, curl parser into Repeater tabs |
+| [406_plugin_api.md](406_plugin_api.md) | 400-09 | Versioned C ABI, deadline-bounded hooks, example plugin |
+| [407_http2.md](407_http2.md) | 400-10 | ALPN detection, H2 badge, H2→H1 downgrade with retry |
+| [408_windows.md](408_windows.md) | 400-11 | IOCP loop, Windows console, cross-compile + native CI |
+| [409_keybindings.md](409_keybindings.md) | 400-12 | `[[keybindings]]` overlay on the Stage 505 context table |
+| [410_performance.md](410_performance.md) | 400-13 | Bench suite, committed baselines, 20% regression gates |
+| [411_release.md](411_release.md) | 400-14 | Reproducible signed artifacts, changelog, v1.0 checklist |
+
+### Execution order and gates
+
+1. **Do not start Stage 400 until the Stage 500 remaining column is empty**
+   (see [`STATUS.md §5`](../STATUS.md)). Building features on a dishonest
+   trunk is how this project got lost the first time.
+2. Order: [410](410_performance.md) (baseline the current truth) →
+   [401](401_pitchfork_clusterbomb.md) →
+   [402](402_grep_extract.md) → [403](403_response_diff.md) →
+   [404](404_cookie_jar.md) → [405](405_import.md) →
+   [409](409_keybindings.md) → [406](406_plugin_api.md) (after perf, per its
+   dependency) → [407](407_http2.md) → [408](408_windows.md) →
+   [411](411_release.md) last.
+3. One sub-spec per PR, evidence attached, STATUS updated in the same PR —
+   the Stage 500 process rules apply unchanged.
+4. Workflow-file changes ([408](408_windows.md),
+   [411](411_release.md)) ride the SSH-push path; the HTTPS PAT lacks
+   `workflow` scope (see the Stage 500 session history in `STATUS.md`).
 
 ---
 

@@ -4,8 +4,11 @@ A terminal HTTP/HTTPS intercepting proxy written in Zig. Charon is aimed at the 
 core workflows as Burp Suite's Proxy, Repeater, and Intruder, but as a keyboard-driven
 terminal application.
 
-> **Read this first:** [`specs/human.md`](specs/human.md) is the map of the project:
-> what it is, how it works, why it currently feels broken, and the recovery plan.
+> **Read this first:** [`specs/500_correction/500_correction.md`](specs/500_correction/500_correction.md)
+> is the recovery plan and its verified progress table. A personal guide
+> (`specs/human.md`) and a live status dashboard (`specs/STATUS.md`) are kept
+> local-only on the maintainer's machine by design; the repo itself carries the
+> specs and the man page.
 
 ## Current status (honest)
 
@@ -17,7 +20,7 @@ terminal application.
 > Ctrl+Enter/Ctrl-S sends, intercept toggle reset, intercept rules, HEAD hangs,
 > HTTPS replay, the always-on option bar, literal FOCUS labels, and `:docs`.
 >
-> Still open, tracked with evidence in [`specs/STATUS.md §4`](specs/STATUS.md):
+> Still open (tracked in the Stage 500 master's progress table):
 > Proxy detail panes render synthetic bytes, themes are unwired, Dashboard/Settings
 > are placeholders, proxy DNS blocks the UI, and the golden-frame harness is unbuilt.
 
@@ -38,7 +41,7 @@ Requirements: Zig 0.14.0, OpenSSL development headers/libraries (`libssl-dev` on
 Debian/Ubuntu), and a terminal of at least 80x24.
 
 > Until Stage 502, a clean checkout of `300_fuzzer_polish` may fail at install because
-> `docs/charon.1` was ignored by git. See `specs/STATUS.md` and the Build Doctor in
+> `docs/charon.1` was ignored by git. That is fixed on `main`; the Build Doctor lives in
 > `specs/500_correction/502_build_and_toolchain.md`.
 
 ## Quick start
@@ -70,10 +73,9 @@ write is isatty-guarded. `test-scale` stays separate.
 
 | Document | Purpose |
 |---|---|
-| [`specs/human.md`](specs/human.md) | The human guide: architecture, bugs, recovery, resources |
-| [`specs/STATUS.md`](specs/STATUS.md) | Reality dashboard and stage status |
-| [`specs/500_correction/500_correction.md`](specs/500_correction/500_correction.md) | Recovery master plan |
+| [`specs/500_correction/500_correction.md`](specs/500_correction/500_correction.md) | Recovery master plan + verified progress |
 | [`specs/600_agent_mode/600_agent_mode.md`](specs/600_agent_mode/600_agent_mode.md) | Agent control plan |
+| [`specs/400_advanced_ecosystem/400_advanced_ecosystem.md`](specs/400_advanced_ecosystem/400_advanced_ecosystem.md) | Stage 400 master + 11 sub-specs |
 | [`desing-reference/charon-tui-proposal.html`](desing-reference/charon-tui-proposal.html) | Visual source of truth |
 | [`docs/charon.1`](docs/charon.1) | Man page |
 
