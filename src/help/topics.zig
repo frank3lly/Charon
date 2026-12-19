@@ -33,7 +33,7 @@ pub const TOPICS = [_]HelpTopic{
         \\- proxy          HTTP/HTTPS capturing proxy, exchange history, and details
         \\- intercept      Request interception gate, hold queue, and editing
         \\- repeater       Manual request crafting, replay tabs, and response comparison
-        \\- fuzzer         Target resilience testing, Sniper and Battering Ram attacks
+        \\- fuzzer         Target resilience testing: Sniper, Battering Ram, Pitchfork, Cluster Bomb
         \\- payloads       Wordlist files, character sets, and parameter markers
         \\- results        Attack results table, paging, metrics, and sorting
         \\- visual         Vim-like visual character and line selection modes
@@ -176,6 +176,8 @@ pub const TOPICS = [_]HelpTopic{
         \\
         \\- Sniper: Replaces marked positions one by one using a single payload set
         \\- Battering Ram: Injects the identical payload into all positions simultaneously
+        \\- Pitchfork: One payload set per position, iterated in lockstep
+        \\- Cluster Bomb: Cartesian product; large runs ask for confirmation
         \\
         \\# Workflow
         \\

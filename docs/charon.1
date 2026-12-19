@@ -122,9 +122,18 @@ Iterates through each marker position sequentially, testing each payload while l
 .TP
 .B Battering Ram
 Replaces all marked positions simultaneously with the identical payload value for each iteration.
+.TP
+.B Pitchfork
+Carries one payload set per marker position and iterates them in lockstep; the run length is the shortest set.
+.TP
+.B Cluster Bomb
+Runs the cartesian product of all per-position payload sets. Totals above 10,000 requests require an explicit confirmation; totals above 10,000,000 are refused.
 .PP
-\fBNote:\fR Pitchfork (parallel independent payload sets) and Cluster Bomb (cartesian product matrix) are not available in Stage 300.
-Automatic redirects, import, and plugins are also not available.
+For Pitchfork and Cluster Bomb, repeat
+.B /payloads
+once per marker position to arm each slot in order; the Payload Configuration pane lists every configured position.
+.PP
+Automatic redirects, import, and plugins are not available in this build.
 .PP
 Results are spooled out-of-core to temporary disk storage and support multi-criteria external merge sorting,
 instant pagination, payload filtering, and JSONL/CSV export.

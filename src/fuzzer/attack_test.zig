@@ -13,7 +13,9 @@ const Scheme = @import("../http/owned_request.zig").Scheme;
 const AttackPlan = plan_mod.AttackPlan;
 const createPlan = plan_mod.createPlan;
 const PreparedTarget = plan_mod.PreparedTarget;
-const taskForOrdinal = plan_mod.taskForOrdinal;
+const taskIndicesFor = plan_mod.taskIndicesFor;
+const planTotal = plan_mod.planTotal;
+const cluster_bomb_confirm_threshold = plan_mod.cluster_bomb_confirm_threshold;
 const JobQueue = job_queue_mod.JobQueue;
 const Job = job_queue_mod.Job;
 const RateLimiter = rate_limiter_mod.RateLimiter;
@@ -30,6 +32,14 @@ const TransportResult = worker_mod.TransportResult;
 const MemorySource = payload_mod.MemorySource;
 const NumericSource = payload_mod.NumericSource;
 const PayloadSource = payload_mod.PayloadSource;
+
+/// Test helper: single-source plans take a one-element slice now.
+fn singleSourceSlice(allocator: std.mem.Allocator, src: PayloadSource) ![]PayloadSource {
+    const slice = try allocator.alloc(PayloadSource, 1);
+    errdefer allocator.free(slice);
+    slice[0] = src;
+    return slice;
+}
 
 test "JobQueue: FIFO push/pop and wrap" {
     const allocator = std.testing.allocator;
@@ -277,32 +287,34 @@ test "ResultSpool: duplicate completion detection" {
 
 test "plan: Sniper and Battering Ram task mapping" {
     // Sniper: 2 positions, 3 payloads (total 6 jobs)
-    const t0 = taskForOrdinal(.sniper, 0, 3);
+    const counts = [_]u64{3};
+
+    const t0 = taskIndicesFor(.sniper, 0, &counts);
     try std.testing.expectEqual(@as(?u8, 0), t0.position_index);
     try std.testing.expectEqual(@as(u64, 0), t0.payload_index);
 
-    const t1 = taskForOrdinal(.sniper, 1, 3);
+    const t1 = taskIndicesFor(.sniper, 1, &counts);
     try std.testing.expectEqual(@as(?u8, 0), t1.position_index);
     try std.testing.expectEqual(@as(u64, 1), t1.payload_index);
 
-    const t2 = taskForOrdinal(.sniper, 2, 3);
+    const t2 = taskIndicesFor(.sniper, 2, &counts);
     try std.testing.expectEqual(@as(?u8, 0), t2.position_index);
     try std.testing.expectEqual(@as(u64, 2), t2.payload_index);
 
-    const t3 = taskForOrdinal(.sniper, 3, 3);
+    const t3 = taskIndicesFor(.sniper, 3, &counts);
     try std.testing.expectEqual(@as(?u8, 1), t3.position_index);
     try std.testing.expectEqual(@as(u64, 0), t3.payload_index);
 
-    const t5 = taskForOrdinal(.sniper, 5, 3);
+    const t5 = taskIndicesFor(.sniper, 5, &counts);
     try std.testing.expectEqual(@as(?u8, 1), t5.position_index);
     try std.testing.expectEqual(@as(u64, 2), t5.payload_index);
 
     // Battering Ram: position_index is null, payload_index = ordinal
-    const b0 = taskForOrdinal(.battering_ram, 0, 3);
+    const b0 = taskIndicesFor(.battering_ram, 0, &counts);
     try std.testing.expectEqual(@as(?u8, null), b0.position_index);
     try std.testing.expectEqual(@as(u64, 0), b0.payload_index);
 
-    const b2 = taskForOrdinal(.battering_ram, 2, 3);
+    const b2 = taskIndicesFor(.battering_ram, 2, &counts);
     try std.testing.expectEqual(@as(?u8, null), b2.position_index);
     try std.testing.expectEqual(@as(u64, 2), b2.payload_index);
 }
@@ -321,14 +333,17 @@ test "plan: createPlan bounds and error handling" {
         .is_head = false,
     };
 
-    const payloads = PayloadSource{ .numeric = try NumericSource.init(1, 10, 1) };
+    const payload_one = PayloadSource{ .numeric = try NumericSource.init(1, 10, 1) };
+    const payloads = try singleSourceSlice(allocator, payload_one);
     const dummy_addr = [_]std.net.Address{try std.net.Address.parseIp4("127.0.0.1", 80)};
 
-    // Error: NoPositions
+    // Error: NoPositions — ownership stays with the caller.
     const res_no_pos = createPlan(allocator, 1, .sniper, compiled_no_pos, payloads, 10, 0, 5000, target, &dummy_addr);
     try std.testing.expectError(error.NoPositions, res_no_pos);
 
-    // Clean target after error
+    // Clean up the still-owned slice and target after the error.
+    payloads[0].deinit(allocator);
+    allocator.free(payloads);
     var target_mut = target;
     target_mut.deinit(allocator);
 }
@@ -400,7 +415,8 @@ test "attack runtime: baseline failure prevents any fuzz job" {
     };
 
     const dummy_addr = [_]std.net.Address{try std.net.Address.parseIp4("127.0.0.1", 80)};
-    const payloads = PayloadSource{ .numeric = try NumericSource.init(1, 5, 1) };
+    const payload_one = PayloadSource{ .numeric = try NumericSource.init(1, 5, 1) };
+    const payloads = try singleSourceSlice(allocator, payload_one);
 
     const plan = try createPlan(allocator, 1, .sniper, template, payloads, 2, 0, 5000, target, &dummy_addr);
     const runtime = try AttackRuntime.create(allocator, plan, true);
@@ -510,7 +526,8 @@ test "attack runtime: Sniper exact enumeration (2 positions x 3 payloads = 6 req
     };
 
     const dummy_addr = [_]std.net.Address{try std.net.Address.parseIp4("127.0.0.1", 80)};
-    const payloads = PayloadSource{ .memory = try MemorySource.init(allocator, &[_][]const u8{ "alpha", "beta", "gamma" }) };
+    const payload_one = PayloadSource{ .memory = try MemorySource.init(allocator, &[_][]const u8{ "alpha", "beta", "gamma" } ) };
+    const payloads = try singleSourceSlice(allocator, payload_one);
 
     const plan = try createPlan(allocator, 100, .sniper, template, payloads, 4, 0, 5000, target, &dummy_addr);
     try std.testing.expectEqual(@as(u64, 6), plan.total_jobs);
@@ -579,7 +596,8 @@ test "attack runtime: Battering Ram exact enumeration (2 positions, 3 payloads =
     };
 
     const dummy_addr = [_]std.net.Address{try std.net.Address.parseIp4("127.0.0.1", 80)};
-    const payloads = PayloadSource{ .memory = try MemorySource.init(allocator, &[_][]const u8{ "alpha", "beta", "gamma" }) };
+    const payload_one = PayloadSource{ .memory = try MemorySource.init(allocator, &[_][]const u8{ "alpha", "beta", "gamma" } ) };
+    const payloads = try singleSourceSlice(allocator, payload_one);
 
     const plan = try createPlan(allocator, 101, .battering_ram, template, payloads, 3, 0, 5000, target, &dummy_addr);
     try std.testing.expectEqual(@as(u64, 3), plan.total_jobs);
@@ -635,7 +653,8 @@ test "attack runtime: concurrency 1 and 64" {
             .is_head = false,
         };
         const dummy_addr = [_]std.net.Address{try std.net.Address.parseIp4("127.0.0.1", 80)};
-        const payloads = PayloadSource{ .numeric = try NumericSource.init(1, 10, 1) };
+        const payload_one = PayloadSource{ .numeric = try NumericSource.init(1, 10, 1) };
+    const payloads = try singleSourceSlice(allocator, payload_one);
         const plan = try createPlan(allocator, 1, .sniper, template, payloads, 1, 0, 5000, target, &dummy_addr);
         const runtime = try AttackRuntime.create(allocator, plan, false);
         defer runtime.destroy();
@@ -664,7 +683,8 @@ test "attack runtime: concurrency 1 and 64" {
             .is_head = false,
         };
         const dummy_addr = [_]std.net.Address{try std.net.Address.parseIp4("127.0.0.1", 80)};
-        const payloads = PayloadSource{ .numeric = try NumericSource.init(1, 64, 1) };
+        const payload_one = PayloadSource{ .numeric = try NumericSource.init(1, 64, 1) };
+    const payloads = try singleSourceSlice(allocator, payload_one);
         const plan = try createPlan(allocator, 2, .sniper, template, payloads, 64, 0, 5000, target, &dummy_addr);
         const runtime = try AttackRuntime.create(allocator, plan, false);
         defer runtime.destroy();
@@ -696,7 +716,8 @@ test "attack runtime: pause, resume, and cancel" {
     };
     const dummy_addr = [_]std.net.Address{try std.net.Address.parseIp4("127.0.0.1", 80)};
     // 500 jobs with small delay
-    const payloads = PayloadSource{ .numeric = try NumericSource.init(1, 500, 1) };
+    const payload_one = PayloadSource{ .numeric = try NumericSource.init(1, 500, 1) };
+    const payloads = try singleSourceSlice(allocator, payload_one);
     const plan = try createPlan(allocator, 3, .sniper, template, payloads, 4, 1, 5000, target, &dummy_addr);
     const runtime = try AttackRuntime.create(allocator, plan, false);
     defer runtime.destroy();
@@ -746,7 +767,8 @@ test "attack runtime: stress 10,000 jobs throughput" {
         .is_head = false,
     };
     const dummy_addr = [_]std.net.Address{try std.net.Address.parseIp4("127.0.0.1", 80)};
-    const payloads = PayloadSource{ .numeric = try NumericSource.init(1, 10_000, 1) };
+    const payload_one = PayloadSource{ .numeric = try NumericSource.init(1, 10_000, 1) };
+    const payloads = try singleSourceSlice(allocator, payload_one);
     const plan = try createPlan(allocator, 4, .sniper, template, payloads, 16, 0, 5000, target, &dummy_addr);
     const runtime = try AttackRuntime.create(allocator, plan, false);
     defer runtime.destroy();
@@ -765,4 +787,241 @@ test "attack runtime: stress 10,000 jobs throughput" {
     try std.testing.expectEqual(Phase.completed, @as(Phase, @enumFromInt(runtime.control.phase_atomic.load(.acquire))));
     try std.testing.expectEqual(@as(u64, 10_000), runtime.counters.committed.load(.acquire));
     try std.testing.expectEqual(@as(u64, 10_000), runtime.counters.succeeded.load(.acquire));
+}
+
+// ---------------------------------------------------------------------------
+// Spec 401: Pitchfork and Cluster Bomb
+// ---------------------------------------------------------------------------
+
+/// Test helper: two per-position sources (multi-list plans).
+fn twoSourceSlice(allocator: std.mem.Allocator, a: PayloadSource, b: PayloadSource) ![]PayloadSource {
+    const slice = try allocator.alloc(PayloadSource, 2);
+    errdefer allocator.free(slice);
+    slice[0] = a;
+    slice[1] = b;
+    return slice;
+}
+
+test "plan: Pitchfork enumeration is lockstep over every source" {
+    // Two sources of 2 and 3 payloads: total = min(2, 3) = 2, and every
+    // source contributes its ordinal-th payload (Spec 401 §3.1).
+    const counts = [_]u64{ 2, 3 };
+
+    try std.testing.expectEqual(@as(u64, 2), try planTotal(.pitchfork, 2, &counts));
+
+    const t0 = taskIndicesFor(.pitchfork, 0, &counts);
+    try std.testing.expectEqual(@as(?u8, null), t0.position_index);
+    try std.testing.expectEqual(@as(u64, 0), t0.multi_payloads[0]);
+    try std.testing.expectEqual(@as(u64, 0), t0.multi_payloads[1]);
+
+    const t1 = taskIndicesFor(.pitchfork, 1, &counts);
+    try std.testing.expectEqual(@as(u64, 1), t1.multi_payloads[0]);
+    try std.testing.expectEqual(@as(u64, 1), t1.multi_payloads[1]);
+}
+
+test "plan: Cluster Bomb enumeration is mixed-radix, last position fastest" {
+    // 2 x 3 = 6 requests in the documented Burp order: the last position
+    // is the fastest-varying digit (Spec 401 §3.1).
+    const counts = [_]u64{ 2, 3 };
+
+    try std.testing.expectEqual(@as(u64, 6), try planTotal(.cluster_bomb, 2, &counts));
+
+    const expected = [_][2]u64{
+        .{ 0, 0 }, .{ 0, 1 }, .{ 0, 2 },
+        .{ 1, 0 }, .{ 1, 1 }, .{ 1, 2 },
+    };
+    for (expected, 0..) |pair, ordinal| {
+        const t = taskIndicesFor(.cluster_bomb, ordinal, &counts);
+        try std.testing.expectEqual(@as(?u8, null), t.position_index);
+        try std.testing.expectEqual(pair[0], t.multi_payloads[0]);
+        try std.testing.expectEqual(pair[1], t.multi_payloads[1]);
+    }
+}
+
+test "plan: multi-list source count contract" {
+    const allocator = std.testing.allocator;
+
+    const raw = "GET /test?a=§x§&b=§y§ HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    var compiled = try template_mod.compile(allocator, raw, 0, true, null);
+    defer compiled.deinit();
+
+    const target = PreparedTarget{
+        .scheme = .http,
+        .host = try allocator.dupe(u8, "example.com"),
+        .port = 80,
+        .is_head = false,
+    };
+    const dummy_addr = [_]std.net.Address{try std.net.Address.parseIp4("127.0.0.1", 80)};
+
+    // One source for a two-position pitchfork is a contract violation.
+    const payload_one = PayloadSource{ .memory = try MemorySource.init(allocator, &[_][]const u8{ "a", "b" }) };
+    const payloads = try singleSourceSlice(allocator, payload_one);
+
+    const res = createPlan(allocator, 9, .pitchfork, compiled, payloads, 2, 0, 5000, target, &dummy_addr);
+    try std.testing.expectError(error.SourceCountMismatch, res);
+
+    // Ownership stays with the caller after the error.
+    payloads[0].deinit(allocator);
+    allocator.free(payloads);
+    var target_mut = target;
+    target_mut.deinit(allocator);
+}
+
+test "plan: Cluster Bomb refuses totals over the hard cap" {
+    const counts = [_]u64{ 1000, 1000, 1000 };
+    try std.testing.expectError(error.TooManyRequests, planTotal(.cluster_bomb, 3, &counts));
+
+    // The confirmation band stays legal at the plan level (the gate is the
+    // controller's job, Spec 401 §3.3).
+    const band = [_]u64{ 50, 40, 30 };
+    try std.testing.expectEqual(@as(u64, 60_000), try planTotal(.cluster_bomb, 3, &band));
+    try std.testing.expect(cluster_bomb_confirm_threshold < 60_000);
+}
+
+test "attack runtime: Pitchfork exact sequence (lockstep, 1 worker)" {
+    const allocator = std.testing.allocator;
+
+    var recorder = RequestRecorder.init(allocator);
+    defer recorder.deinit(allocator);
+    global_recorder = &recorder;
+    global_allocator = allocator;
+    defer {
+        global_recorder = null;
+        global_allocator = null;
+    }
+
+    const raw = "GET /login?u=§user§&p=§pass§ HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    const template = try template_mod.compile(allocator, raw, 0, true, null);
+
+    const target = PreparedTarget{
+        .scheme = .http,
+        .host = try allocator.dupe(u8, "example.com"),
+        .port = 80,
+        .is_head = false,
+    };
+    const dummy_addr = [_]std.net.Address{try std.net.Address.parseIp4("127.0.0.1", 80)};
+
+    const src_a = PayloadSource{ .memory = try MemorySource.init(allocator, &[_][]const u8{ "alice", "bob" }) };
+    const src_b = PayloadSource{ .memory = try MemorySource.init(allocator, &[_][]const u8{ "x", "y", "z" }) };
+    const payloads = try twoSourceSlice(allocator, src_a, src_b);
+
+    // min(2, 3) = 2 requests: the longer list is truncated with a plan-level
+    // total, never a partial job (Spec 401 acceptance 3).
+    const plan = try createPlan(allocator, 200, .pitchfork, template, payloads, 1, 0, 5000, target, &dummy_addr);
+    try std.testing.expectEqual(@as(u64, 2), plan.total_jobs);
+
+    const runtime = try AttackRuntime.create(allocator, plan, true);
+    defer runtime.destroy();
+
+    for (runtime.workers) |*w| {
+        w.transport_override = mockRecordingTransport;
+    }
+
+    try runtime.start();
+    while (runtime.control.phase_atomic.load(.acquire) != @intFromEnum(Phase.completed)) {
+        std.time.sleep(1 * std.time.ns_per_ms);
+    }
+    runtime.joinAll();
+
+    try std.testing.expectEqual(@as(u64, 2), runtime.counters.committed.load(.acquire));
+    // 1 baseline + 2 fuzz requests.
+    try std.testing.expectEqual(@as(usize, 3), recorder.requests.items.len);
+
+    // One worker => completion order == ordinal order.
+    try std.testing.expect(std.mem.indexOf(u8, recorder.requests.items[1], "u=alice&p=x") != null);
+    try std.testing.expect(std.mem.indexOf(u8, recorder.requests.items[2], "u=bob&p=y") != null);
+}
+
+test "attack runtime: Cluster Bomb exact sequence (cartesian, 1 worker)" {
+    const allocator = std.testing.allocator;
+
+    var recorder = RequestRecorder.init(allocator);
+    defer recorder.deinit(allocator);
+    global_recorder = &recorder;
+    global_allocator = allocator;
+    defer {
+        global_recorder = null;
+        global_allocator = null;
+    }
+
+    const raw = "GET /login?u=§user§&p=§pass§ HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    const template = try template_mod.compile(allocator, raw, 0, true, null);
+
+    const target = PreparedTarget{
+        .scheme = .http,
+        .host = try allocator.dupe(u8, "example.com"),
+        .port = 80,
+        .is_head = false,
+    };
+    const dummy_addr = [_]std.net.Address{try std.net.Address.parseIp4("127.0.0.1", 80)};
+
+    const src_a = PayloadSource{ .memory = try MemorySource.init(allocator, &[_][]const u8{ "alice", "bob" }) };
+    const src_b = PayloadSource{ .memory = try MemorySource.init(allocator, &[_][]const u8{ "x", "y", "z" }) };
+    const payloads = try twoSourceSlice(allocator, src_a, src_b);
+
+    // 2 x 3 = 6 requests, last position fastest.
+    const plan = try createPlan(allocator, 201, .cluster_bomb, template, payloads, 1, 0, 5000, target, &dummy_addr);
+    try std.testing.expectEqual(@as(u64, 6), plan.total_jobs);
+
+    const runtime = try AttackRuntime.create(allocator, plan, true);
+    defer runtime.destroy();
+
+    for (runtime.workers) |*w| {
+        w.transport_override = mockRecordingTransport;
+    }
+
+    try runtime.start();
+    while (runtime.control.phase_atomic.load(.acquire) != @intFromEnum(Phase.completed)) {
+        std.time.sleep(1 * std.time.ns_per_ms);
+    }
+    runtime.joinAll();
+
+    try std.testing.expectEqual(@as(u64, 6), runtime.counters.committed.load(.acquire));
+    // 1 baseline + 6 fuzz requests.
+    try std.testing.expectEqual(@as(usize, 7), recorder.requests.items.len);
+
+    const expected = [_][]const u8{
+        "u=alice&p=x", "u=alice&p=y", "u=alice&p=z",
+        "u=bob&p=x",   "u=bob&p=y",   "u=bob&p=z",
+    };
+    for (expected, 0..) |frag, i| {
+        try std.testing.expect(std.mem.indexOf(u8, recorder.requests.items[i + 1], frag) != null);
+    }
+}
+
+test "controller: Cluster Bomb confirmation gate (10k band)" {
+    const controller_mod = @import("controller.zig");
+    const allocator = std.testing.allocator;
+
+    var ctrl = try controller_mod.FuzzerController.init(allocator);
+    defer ctrl.deinit();
+
+    // Two positions in the template. Replace the draft editor content via
+    // the gap-buffer API: delete everything, insert the new template, bump
+    // the revision so positionCount() sees the compiled result.
+    const raw = "GET /t?u=§user§&p=§pass§ HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    _ = ctrl.model.editor.document.buffer.deleteBefore(ctrl.model.editor.document.buffer.len());
+    try ctrl.model.editor.document.buffer.insert(raw);
+    ctrl.model.editor.document.revision +%= 1;
+    try ctrl.recompileTemplate(true);
+
+    ctrl.model.attack_type = .cluster_bomb;
+
+    // Arm slot 0 and slot 1 (200 x 100 = 20,000 requests: in the band).
+    try ctrl.setNumericRange(1, 200, 1);
+    try ctrl.setNumericRange(1, 100, 1);
+    try std.testing.expect(ctrl.model.payload_slots[0] != null);
+    try std.testing.expect(ctrl.model.payload_slots[1] != null);
+
+    // The gate fires before any plan/network work.
+    const res = ctrl.startAttackWithStore(null);
+    try std.testing.expectError(error.NeedsConfirmation, res);
+    try std.testing.expect(ctrl.model.confirmation != null);
+    try std.testing.expectEqual(@import("model.zig").ConfirmationKind.cluster_bomb_confirm, ctrl.model.confirmation.?.kind);
+    try std.testing.expect(std.mem.indexOf(u8, ctrl.model.confirmation.?.prompt, "20") != null);
+
+    // Declining leaves the draft untouched and clears the confirmation.
+    try ctrl.handleConfirmation(false, null);
+    try std.testing.expect(ctrl.model.confirmation == null);
+    try std.testing.expect(ctrl.model.state == .draft);
 }

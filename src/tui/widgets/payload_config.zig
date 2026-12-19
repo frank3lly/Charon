@@ -5,6 +5,20 @@ const cells = @import("../cells.zig");
 const model_mod = @import("../../fuzzer/model.zig");
 const FuzzerModel = model_mod.FuzzerModel;
 
+/// Spec 401: slot summary line for a per-position payload source, e.g.
+/// "Pos 2: Wordlist users.txt (1000)". Rendered under the fixed fields.
+fn slotSummary(buf: []u8, slot_index: usize, cfg: *const model_mod.PayloadConfig) []const u8 {
+    return switch (cfg.*) {
+        .wordlist => |wl| blk: {
+            const path = wl.path orelse "(wordlist)";
+            const n: u64 = if (wl.indexed) |*idx| idx.count() else 0;
+            break :blk std.fmt.bufPrint(buf, "Pos {d}: Wordlist {s} ({d})", .{ slot_index + 1, path, n }) catch "Pos: wordlist";
+        },
+        .numeric_range => |n| std.fmt.bufPrint(buf, "Pos {d}: Range {d}..{d} step {d} ({d})", .{ slot_index + 1, n.start, n.end, n.step, n.count() }) catch "Pos: range",
+        .charset => |c| std.fmt.bufPrint(buf, "Pos {d}: Charset len {d}..{d} ({d})", .{ slot_index + 1, c.min_length, c.max_length, c.count() }) catch "Pos: charset",
+    };
+}
+
 pub fn render(
     writer: anytype,
     model: *const FuzzerModel,
@@ -12,12 +26,46 @@ pub fn render(
     width: u16,
     height: u16,
     focused: bool,
+    first_row: u16,
 ) !void {
     if (width == 0 or height == 0) return;
 
-    var row: u16 = 0;
-    while (row < height) : (row += 1) {
-        if (row >= 7) {
+    // Fixed fields occupy rows 0..6; multi-list types use the remaining
+    // rows for per-position slot summaries (Spec 401 §3.9), one row per
+    // slot, fields rendered exactly once.
+    const fixed_rows: u16 = 7;
+
+    var row: u16 = first_row;
+    const end_row: u16 = first_row + height;
+    while (row < end_row) : (row += 1) {
+        if (row >= fixed_rows) {
+            // Slot summary region.
+            if (model.attack_type.isMultiList()) {
+                const pos_count = model.positionCount() orelse 0;
+                const slot_idx: usize = @intCast(row - fixed_rows);
+                if (slot_idx < pos_count) {
+                    try writer.writeAll(Theme.SURFACE);
+                    try writer.writeAll(Theme.FG_MUTED ++ "  ");
+                    var printed: usize = 2;
+                    if (model.payload_slots[slot_idx]) |*cfg| {
+                        var summary_buf: [128]u8 = undefined;
+                        const summary = slotSummary(&summary_buf, slot_idx, cfg);
+                        try writer.writeAll(Theme.FG_TEXT);
+                        const written = try cells.writeClipped(writer, summary, width -| printed);
+                        printed += written;
+                    } else {
+                        const empty = "(empty — run /payloads to arm this position)";
+                        try writer.writeAll(Theme.FG_MUTED);
+                        const written = try cells.writeClipped(writer, empty, width -| printed);
+                        printed += written;
+                    }
+                    if (width > printed) {
+                        try cells.spaces(writer, width - printed);
+                    }
+                    try writer.writeAll(Theme.RESET);
+                    continue;
+                }
+            }
             try writer.writeAll(Theme.SURFACE);
             try cells.spaces(writer, width);
             continue;

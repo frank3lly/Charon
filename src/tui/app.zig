@@ -2362,9 +2362,27 @@ pub const App = struct {
             .fuzzer_start => {
                 const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
                 ctrl.startAttackWithStore(self.session_store) catch |err| {
+                    // Spec 401 §3.3: cluster bomb in the 10k band stages a
+                    // confirmation with the exact total instead of starting.
+                    if (err == error.NeedsConfirmation) {
+                        if (ctrl.model.confirmation) |conf| {
+                            self.confirmation_modal = .{
+                                .prompt = conf.prompt,
+                                .action = .fuzzer_start,
+                            };
+                            return .{ .needs_confirmation = self.confirmation_modal.? };
+                        }
+                    }
                     return .{ .err = .{ .message = switch (err) {
                         error.AttackIdExhausted => "Attack ID space exhausted",
-                        error.InvalidState => "Cannot start attack in current state",
+                        error.InvalidState => blk: {
+                            break :blk if (ctrl.model.diagnostic) |d| d else "Cannot start attack in current state";
+                        },
+                        error.EmptyPayloadSource => blk: {
+                            break :blk if (ctrl.model.diagnostic) |d| d else "Payload source is not configured";
+                        },
+                        error.SourceCountMismatch => "Payload sources must match positions",
+                        error.TooManyRequests => "Attack exceeds the 10,000,000 request cap",
                         else => @errorName(err),
                     } } };
                 };
@@ -2848,15 +2866,17 @@ pub const App = struct {
                             self.status_message = "Cloned to Fuzzer";
                         }
                     },
-                    .fuzzer_mark_position, .fuzzer_clear_positions => {
+                    .fuzzer_mark_position, .fuzzer_clear_positions, .fuzzer_start => {
                         if (self.fuzzer_controller) |ctrl| {
-                            ctrl.handleConfirmation(true, self.session_store) catch {};
+                            ctrl.handleConfirmation(true, self.session_store) catch |err| {
+                                self.status_message = if (ctrl.model.diagnostic) |d| d else @errorName(err);
+                            };
                         }
                     },
                     else => {},
                 }
             } else {
-                if (conf.action == .fuzzer_open_from_proxy or conf.action == .fuzzer_mark_position or conf.action == .fuzzer_clear_positions) {
+                if (conf.action == .fuzzer_open_from_proxy or conf.action == .fuzzer_mark_position or conf.action == .fuzzer_clear_positions or conf.action == .fuzzer_start) {
                     if (self.fuzzer_controller) |ctrl| {
                         ctrl.handleConfirmation(false, self.session_store) catch {};
                     }

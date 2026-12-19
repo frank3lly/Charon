@@ -327,9 +327,12 @@ fn renderFullLayout(writer: anytype, rect: Rect, ctrl: *const FuzzerController) 
             }
             try writer.writeAll(focus_badge);
         } else {
-            // Render one field row of payload config form
+            // Render one field row of payload config form. The widget maps
+            // the pane-relative row (y-1) to its content: fixed fields
+            // first, then multi-list slot summaries, then blank filler —
+            // each row exactly once (BUG-16).
             const form_line = y - 1;
-            try payload_config_widget.render(writer, model, ctrl.selected_field, dims.payload_width, 1, config_focused and (ctrl.selected_field == form_line));
+            try payload_config_widget.render(writer, model, ctrl.selected_field, dims.payload_width, 1, config_focused, form_line);
         }
 
         try writer.writeAll(Theme.RESET ++ "\r\n");
@@ -471,7 +474,7 @@ fn renderCompactLayout(writer: anytype, rect: Rect, ctrl: *const FuzzerControlle
                 },
                 1 => {
                     const form_line = y - 1;
-                    try payload_config_widget.render(writer, model, ctrl.selected_field, rect.width, 1, ctrl.selected_field == form_line);
+                    try payload_config_widget.render(writer, model, ctrl.selected_field, rect.width, 1, ctrl.selected_field == form_line, form_line);
                 },
                 2 => {
                     const col_vis = fuzzer_results_widget.computeColumnVisibility(rect.width);

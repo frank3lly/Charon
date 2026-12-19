@@ -3,7 +3,7 @@
 **Spec ID:** `401_pitchfork_clusterbomb`  
 **Parent:** [Stage 400](400_advanced_ecosystem.md)  
 **Deliverables:** 400-01, 400-02  
-**Status:** Required for Stage 400  
+**Status:** Implemented (2026-12-18) — both types produce byte-exact fixture sequences (lockstep zip and mixed-radix cartesian, last position fastest); per-position sources arm in order via repeated `/payloads`; cluster bomb shows the exact total and requires confirmation in the 10k–10M band, refuses beyond 10M; pitchfork truncation is a diagnostic; the payload pane lists every configured slot (also fixes the duplicated field rows, BUG-16). Remaining polish: results-table per-position payload display currently shows position 1's payload for multi-list rows.  
 **Depends on:** Stage 500 exit (the fuzzer engine from Stage 300 is real and tested; do not start before the Stage 500 remaining column is empty)  
 **Target files:** `src/fuzzer/model.zig`, `plan.zig`, `payload/source.zig`, `payload/mod.zig`, `controller.zig`, `dispatcher.zig`, `attack_runtime.zig`, `src/tui/widgets/payload_config.zig`, `src/tui/views/fuzzer.zig`, `src/config/model.zig`, `src/tui/command_registry.zig`, `src/help/topics.zig`, `docs/charon.1`, `src/fuzzer/attack_test.zig`
 

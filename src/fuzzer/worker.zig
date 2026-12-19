@@ -141,10 +141,80 @@ pub const Worker = struct {
 
                     _ = runtime.counters.started.fetchAdd(1, .release);
 
-                    const task = plan_mod.taskForOrdinal(plan.attack_type, ordinal, plan.payload_count);
+                    const task = plan.taskFor(ordinal);
+                    const arena_alloc = self.arena.allocator();
 
-                    // Read payload
-                    const lease = plan.payloads.readAt(task.payload_index, &self.scratch) catch {
+                    if (plan.multiList()) {
+                        // Spec 401: pitchfork/cluster_bomb read one payload
+                        // per position. Each payload is copied into the
+                        // worker arena before the next read because the
+                        // scratch holds only one payload at a time; the
+                        // bound is MAX_POSITIONS x max_payload_bytes =
+                        // 32 x 64 KiB = 2 MiB, exactly the arena cap.
+                        const reps = arena_alloc.alloc(substitute_mod.Replacement, plan.position_count) catch {
+                            _ = self.arena.reset(.retain_capacity);
+                            continue;
+                        };
+                        var preview_bytes: []const u8 = &.{};
+                        var read_failed = false;
+                        for (0..plan.position_count) |p| {
+                            const lease = plan.payloads[p].readAt(task.multi_payloads[p], &self.scratch) catch {
+                                read_failed = true;
+                                break;
+                            };
+                            const copy = arena_alloc.dupe(u8, lease.bytes) catch {
+                                read_failed = true;
+                                break;
+                            };
+                            reps[p] = .{ .position_index = @intCast(p), .bytes = copy };
+                            if (p == 0) preview_bytes = copy;
+                        }
+
+                        if (read_failed) {
+                            const env = self.makeEnvelope(
+                                plan.attack_id,
+                                ordinal,
+                                null,
+                                task.payload_index,
+                                preview_bytes,
+                                0,
+                                start_ns,
+                                .{ .error_code = .payload_read },
+                            );
+                            self.ring.push(.{ .fuzz = env }, &runtime.writer_wakeup);
+                            _ = self.arena.reset(.retain_capacity);
+                            continue;
+                        }
+
+                        const prep_res = self.substituteReps(arena_alloc, plan, reps);
+                        const prepared_bytes = prep_res catch |err| {
+                            const code: WorkerErrorCode = switch (err) {
+                                error.PayloadContainsNul => .payload_read,
+                                error.SizeOverflow, error.GeneratedRequestTooLarge => .substitution,
+                                error.OutOfMemory => .out_of_memory,
+                                else => .request_invalid,
+                            };
+                            const env = self.makeEnvelope(
+                                plan.attack_id,
+                                ordinal,
+                                null,
+                                task.payload_index,
+                                preview_bytes,
+                                preview_bytes.len,
+                                start_ns,
+                                .{ .error_code = code },
+                            );
+                            self.ring.push(.{ .fuzz = env }, &runtime.writer_wakeup);
+                            _ = self.arena.reset(.retain_capacity);
+                            continue;
+                        };
+
+                        self.finishFuzzJob(runtime, plan, ordinal, task, preview_bytes, prepared_bytes, start_ns);
+                        continue;
+                    }
+
+                    // Single-list path (sniper / battering_ram).
+                    const lease = plan.payloads[0].readAt(task.payload_index, &self.scratch) catch {
                         const env = self.makeEnvelope(
                             plan.attack_id,
                             ordinal,
@@ -160,7 +230,6 @@ pub const Worker = struct {
                     };
 
                     // Substitute into arena
-                    const arena_alloc = self.arena.allocator();
                     const prep_res = self.substituteAndPrepare(
                         arena_alloc,
                         plan,
@@ -190,39 +259,70 @@ pub const Worker = struct {
                         continue;
                     };
 
-                    const deadline = @as(i128, @intCast(start_ns)) + @as(i128, @intCast(plan.timeout_ns));
-
-                    // Execute nonblocking transport
-                    const tr = self.executeTransport(
-                        plan.target.scheme,
-                        plan.target.host,
-                        plan.target.port,
-                        prepared_bytes,
-                        plan.target.is_head,
-                        plan.addresses,
-                        deadline,
-                        &runtime.control.cancel,
-                    );
-
-                    const env = self.makeEnvelope(
-                        plan.attack_id,
-                        ordinal,
-                        task.position_index,
-                        task.payload_index,
-                        lease.bytes,
-                        lease.bytes.len,
-                        start_ns,
-                        tr,
-                    );
-
-                    self.ring.push(.{ .fuzz = env }, &runtime.writer_wakeup);
-                    _ = self.arena.reset(.retain_capacity);
+                    self.finishFuzzJob(runtime, plan, ordinal, task, lease.bytes, prepared_bytes, start_ns);
                 },
             }
         }
 
         _ = runtime.counters.workers_exited.fetchAdd(1, .release);
         runtime.writer_wakeup.notify();
+    }
+
+    /// Shared tail of both fuzz paths: transport, envelope, ring publish,
+    /// arena reset. Keeping it in one place guarantees multi-list and
+    /// single-list jobs behave identically after substitution.
+    fn finishFuzzJob(
+        self: *Worker,
+        runtime: *AttackRuntime,
+        plan: *const plan_mod.AttackPlan,
+        ordinal: u64,
+        task: plan_mod.TaskIndices,
+        payload_bytes: []const u8,
+        prepared_bytes: []const u8,
+        start_ns: u64,
+    ) void {
+        const deadline = @as(i128, @intCast(start_ns)) + @as(i128, @intCast(plan.timeout_ns));
+
+        const tr = self.executeTransport(
+            plan.target.scheme,
+            plan.target.host,
+            plan.target.port,
+            prepared_bytes,
+            plan.target.is_head,
+            plan.addresses,
+            deadline,
+            &runtime.control.cancel,
+        );
+
+        const env = self.makeEnvelope(
+            plan.attack_id,
+            ordinal,
+            task.position_index,
+            task.payload_index,
+            payload_bytes,
+            payload_bytes.len,
+            start_ns,
+            tr,
+        );
+
+        self.ring.push(.{ .fuzz = env }, &runtime.writer_wakeup);
+        _ = self.arena.reset(.retain_capacity);
+    }
+
+    fn substituteReps(
+        self: *Worker,
+        allocator: std.mem.Allocator,
+        plan: *const plan_mod.AttackPlan,
+        reps: []const substitute_mod.Replacement,
+    ) ![]const u8 {
+        _ = self;
+        const source_target: substitute_mod.SourceTarget = .{
+            .scheme = plan.target.scheme,
+            .host = plan.target.host,
+            .port = plan.target.port,
+        };
+        const prep = try substitute_mod.substituteAndPrepare(allocator, &plan.template, reps, source_target, 1024 * 1024);
+        return prep.wire;
     }
 
     fn substituteAndPrepare(

@@ -211,6 +211,11 @@ pub const FuzzerController = struct {
             if (conf.target_raw) |r| {
                 self.model.allocator.free(r);
             }
+            // Spec 401: the cluster-bomb prompt is the only heap-owned
+            // prompt; it must be freed with the confirmation.
+            if (conf.kind == .cluster_bomb_confirm) {
+                self.model.allocator.free(conf.prompt);
+            }
         }
 
         if (!accept) return;
@@ -236,6 +241,12 @@ pub const FuzzerController = struct {
                 self.model.results = ResultViewState.init(self.model.allocator);
                 self.model.state = .draft;
                 self.model.active_attack_id = null;
+            },
+            .cluster_bomb_confirm => {
+                // Spec 401 §3.3: accept retries the start with the gate
+                // satisfied; decline leaves the draft untouched.
+                self.model.cluster_bomb_confirmed = true;
+                try self.startAttackWithStore(store);
             },
         }
     }
@@ -269,7 +280,8 @@ pub const FuzzerController = struct {
         }
         switch (self.selected_field) {
             0 => {
-                self.model.attack_type = if (self.model.attack_type == .sniper) .battering_ram else .sniper;
+                // Spec 401: four attack types, cycled in a fixed order.
+                self.model.attack_type = self.model.attack_type.next();
                 self.model.config_dirty = true;
             },
             1 => {
@@ -295,7 +307,7 @@ pub const FuzzerController = struct {
         }
         switch (self.selected_field) {
             0 => {
-                self.model.attack_type = if (self.model.attack_type == .sniper) .battering_ram else .sniper;
+                self.model.attack_type = self.model.attack_type.prev();
                 self.model.config_dirty = true;
             },
             1 => {
@@ -381,6 +393,9 @@ pub const FuzzerController = struct {
             },
         };
         self.model.config_dirty = true;
+        // A wordlist config is only usable as a slot once its index exists
+        // (Spec 401 §3.2: wordlists complete asynchronously).
+        if (indexed != null) try self.commitPayloadSlot();
     }
 
     pub fn setNumericRange(self: *FuzzerController, start: i64, end: i64, step: i64) FuzzerWorkspaceError!void {
@@ -393,6 +408,7 @@ pub const FuzzerController = struct {
         self.model.payload_kind = .numeric_range;
         self.model.payload_config = .{ .numeric_range = source };
         self.model.config_dirty = true;
+        try self.commitPayloadSlot();
     }
 
     pub fn setCharset(self: *FuzzerController, symbols: []const u8, min_length: u8, max_length: u8) FuzzerWorkspaceError!void {
@@ -405,6 +421,7 @@ pub const FuzzerController = struct {
         self.model.payload_kind = .charset;
         self.model.payload_config = .{ .charset = source };
         self.model.config_dirty = true;
+        try self.commitPayloadSlot();
     }
 
     pub fn startIndexingWordlist(self: *FuzzerController, path: []const u8) FuzzerWorkspaceError!void {
@@ -507,6 +524,89 @@ pub const FuzzerController = struct {
                 return .{ .charset = try self.model.payload_config.charset.cloneFrozen(allocator) };
             },
         };
+    }
+
+    /// Deep copy of a payload config (Spec 401 slot storage). The slot owns
+    /// its clone; the working config stays live for the next `/payloads`.
+    fn clonePayloadConfig(allocator: std.mem.Allocator, cfg: *const payload_mod.PayloadConfig) FuzzerWorkspaceError!payload_mod.PayloadConfig {
+        return switch (cfg.*) {
+            .wordlist => |wl| blk: {
+                var cloned = payload_mod.WordlistConfig{};
+                errdefer cloned.deinit(allocator);
+                if (wl.path) |p| {
+                    cloned.path = try allocator.dupe(u8, p);
+                }
+                if (wl.indexed) |*idx| {
+                    cloned.indexed = try idx.cloneFrozen(allocator);
+                }
+                break :blk .{ .wordlist = cloned };
+            },
+            .numeric_range => |*n| .{ .numeric_range = try n.cloneFrozen(allocator) },
+            .charset => |*c| .{ .charset = try c.cloneFrozen(allocator) },
+        };
+    }
+
+    /// Spec 401 §3.2: for pitchfork/cluster_bomb, a completed payload
+    /// config is cloned into the first empty per-position slot, in position
+    /// order. Repeated `/payloads` commands arm each position in turn.
+    fn commitPayloadSlot(self: *FuzzerController) FuzzerWorkspaceError!void {
+        if (!self.model.attack_type.isMultiList()) return;
+
+        const pos_count = self.model.positionCount() orelse {
+            self.setDiagnostic("Mark payload positions before configuring sources");
+            return error.InvalidState;
+        };
+
+        for (&self.model.payload_slots, 0..) |*slot, i| {
+            if (i >= pos_count) break;
+            if (slot.* == null) {
+                slot.* = try clonePayloadConfig(self.model.allocator, &self.model.payload_config);
+                return;
+            }
+        }
+
+        var msg_buf: [96]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, "All {d} payload slots are set; attack is fully configured", .{pos_count}) catch "All payload slots are set";
+        self.setDiagnostic(msg);
+        return error.InvalidState;
+    }
+
+    fn setDiagnostic(self: *FuzzerController, msg: []const u8) void {
+        if (self.model.diagnostic) |d| self.model.allocator.free(d);
+        self.model.diagnostic = self.model.allocator.dupe(u8, msg) catch null;
+    }
+
+    /// Payload count of a slot config without building a source (used by the
+    /// cluster-bomb pre-flight gate and the pitchfork truncation notice).
+    fn slotCount(cfg: *const payload_mod.PayloadConfig) u64 {
+        return switch (cfg.*) {
+            .wordlist => |wl| if (wl.indexed) |*idx| idx.count() else 0,
+            .numeric_range => |*n| n.count(),
+            .charset => |*c| c.count(),
+        };
+    }
+
+    /// Frozen source for slot `i` (Spec 401 §3.1); the caller owns the clone.
+    fn getPayloadSourceAt(self: *const FuzzerController, allocator: std.mem.Allocator, slot_index: usize) !payload_mod.PayloadSource {
+        const cfg = self.model.payload_slots[slot_index] orelse return error.EmptyPayloadSource;
+        return switch (cfg) {
+            .wordlist => |wl| blk: {
+                if (wl.indexed == null) return error.EmptyPayloadSource;
+                break :blk .{ .wordlist = try wl.indexed.?.cloneFrozen(allocator) };
+            },
+            .numeric_range => |n| .{ .numeric = try n.cloneFrozen(allocator) },
+            .charset => |c| .{ .charset = try c.cloneFrozen(allocator) },
+        };
+    }
+
+    /// Number of configured slots within [0, pos_count).
+    fn configuredSlotCount(self: *const FuzzerController, pos_count: usize) usize {
+        var n: usize = 0;
+        for (self.model.payload_slots, 0..) |slot, i| {
+            if (i >= pos_count) break;
+            if (slot != null) n += 1;
+        }
+        return n;
     }
 
     pub fn recompileTemplate(self: *FuzzerController, require_positions: bool) FuzzerWorkspaceError!void {
@@ -660,9 +760,91 @@ pub const FuzzerController = struct {
         var template_owned = true;
         errdefer if (template_owned) attack_template.deinit();
 
-        var payloads = try self.getPayloadSource(self.model.allocator);
+        var payloads_slice: []payload_mod.PayloadSource = undefined;
+        {
+            const pos_count: usize = attack_template.positions.len;
+
+            if (self.model.attack_type.isMultiList()) {
+                // Spec 401 §3.1: one source per position, every slot armed.
+                const configured = self.configuredSlotCount(pos_count);
+                if (configured < pos_count) {
+                    var msg_buf: [96]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&msg_buf, "Configure all {d} payload sources ({d} set)", .{ pos_count, configured }) catch "Payload sources incomplete";
+                    self.setDiagnostic(msg);
+                    return error.EmptyPayloadSource;
+                }
+
+                // Pre-flight the plan total before cloning sources, so a
+                // refusal costs no allocations (Spec 401 §3.3).
+                var counts_buf: [position_mod.MAX_POSITIONS]u64 = undefined;
+                for (0..pos_count) |i| {
+                    counts_buf[i] = slotCount(&self.model.payload_slots[i].?);
+                }
+                const counts = counts_buf[0..pos_count];
+
+                const total = plan_mod.planTotal(self.model.attack_type, pos_count, counts) catch |err| {
+                    if (err == error.TooManyRequests) {
+                        self.setDiagnostic("Cluster bomb exceeds the 10,000,000 request cap");
+                    }
+                    return err;
+                };
+
+                if (self.model.attack_type == .cluster_bomb and
+                    total > plan_mod.cluster_bomb_confirm_threshold and
+                    !self.model.cluster_bomb_confirmed)
+                {
+                    var msg_buf: [96]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&msg_buf, "Cluster bomb will send {d} requests. Continue? [y/N]", .{total}) catch "Cluster bomb: confirm request count [y/N]";
+                    if (self.model.confirmation) |old| {
+                        if (old.target_raw) |r| self.model.allocator.free(r);
+                        if (old.kind == .cluster_bomb_confirm) self.model.allocator.free(old.prompt);
+                    }
+                    self.model.confirmation = .{ .prompt = self.model.allocator.dupe(u8, msg) catch "Cluster bomb: confirm [y/N]", .kind = .cluster_bomb_confirm };
+                    return error.NeedsConfirmation;
+                }
+
+                // Pitchfork lockstep truncation is a diagnostic, never a
+                // refusal (Spec 401 acceptance 3).
+                if (self.model.attack_type == .pitchfork) {
+                    var max_count: u64 = counts[0];
+                    var min_count: u64 = counts[0];
+                    for (counts[1..]) |c| {
+                        if (c > max_count) max_count = c;
+                        if (c < min_count) min_count = c;
+                    }
+                    if (max_count > min_count) {
+                        var msg_buf: [96]u8 = undefined;
+                        const msg = std.fmt.bufPrint(&msg_buf, "Pitchfork: lists truncated to {d} requests (longest {d})", .{ min_count, max_count }) catch "Pitchfork: lists truncated to the shortest";
+                        self.setDiagnostic(msg);
+                    }
+                }
+
+                const slice = try self.model.allocator.alloc(payload_mod.PayloadSource, pos_count);
+                var cloned: usize = 0;
+                errdefer {
+                    for (slice[0..cloned]) |*src| src.deinit(self.model.allocator);
+                    self.model.allocator.free(slice);
+                }
+                for (0..pos_count) |i| {
+                    slice[i] = try self.getPayloadSourceAt(self.model.allocator, i);
+                    cloned += 1;
+                }
+                payloads_slice = slice;
+            } else {
+                const slice = try self.model.allocator.alloc(payload_mod.PayloadSource, 1);
+                errdefer {
+                    slice[0].deinit(self.model.allocator);
+                    self.model.allocator.free(slice);
+                }
+                slice[0] = try self.getPayloadSource(self.model.allocator);
+                payloads_slice = slice;
+            }
+        }
         var payloads_owned = true;
-        errdefer if (payloads_owned) payloads.deinit(self.model.allocator);
+        errdefer if (payloads_owned) {
+            for (payloads_slice) |*src| src.deinit(self.model.allocator);
+            self.model.allocator.free(payloads_slice);
+        };
 
         var source_target = request_serializer.SourceTarget{
             .scheme = .http,
@@ -706,7 +888,7 @@ pub const FuzzerController = struct {
             attack_id,
             self.model.attack_type,
             attack_template,
-            payloads,
+            payloads_slice,
             self.model.concurrency,
             self.model.delay_ms,
             self.model.request_timeout_ms,
@@ -718,6 +900,10 @@ pub const FuzzerController = struct {
         target_owned = false;
         var plan_owned = true;
         errdefer if (plan_owned) plan.deinit();
+
+        // The confirmed flag gates exactly one start; a later cluster bomb
+        // must ask again.
+        self.model.cluster_bomb_confirmed = false;
 
         const runtime = try AttackRuntime.create(self.model.allocator, plan, false);
         plan_owned = false;

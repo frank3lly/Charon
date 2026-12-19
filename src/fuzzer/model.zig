@@ -21,11 +21,42 @@ pub const FuzzerPane = enum {
 pub const AttackType = enum {
     sniper,
     battering_ram,
+    pitchfork,
+    cluster_bomb,
 
     pub fn label(self: AttackType) []const u8 {
         return switch (self) {
             .sniper => "Sniper",
             .battering_ram => "Battering Ram",
+            .pitchfork => "Pitchfork",
+            .cluster_bomb => "Cluster Bomb",
+        };
+    }
+
+    /// Spec 401: pitchfork/cluster_bomb carry one payload source per
+    /// position; the single-list types carry one source for all positions.
+    pub fn isMultiList(self: AttackType) bool {
+        return switch (self) {
+            .pitchfork, .cluster_bomb => true,
+            .sniper, .battering_ram => false,
+        };
+    }
+
+    pub fn next(self: AttackType) AttackType {
+        return switch (self) {
+            .sniper => .battering_ram,
+            .battering_ram => .pitchfork,
+            .pitchfork => .cluster_bomb,
+            .cluster_bomb => .sniper,
+        };
+    }
+
+    pub fn prev(self: AttackType) AttackType {
+        return switch (self) {
+            .sniper => .cluster_bomb,
+            .battering_ram => .sniper,
+            .pitchfork => .battering_ram,
+            .cluster_bomb => .pitchfork,
         };
     }
 };
@@ -107,6 +138,9 @@ pub const FuzzerWorkspaceError = error{
     InvalidState,
     DocumentTooLarge,
     OutOfBounds,
+    /// Spec 401: the cluster-bomb total requires confirmation; the
+    /// confirmation is already staged on the model.
+    NeedsConfirmation,
 } || TemplateError || PayloadError || AttackError || ResultError ||
     std.mem.Allocator.Error;
 
@@ -159,6 +193,9 @@ pub const ConfirmationKind = enum {
     cancel_and_replace,
     replace_draft,
     clear_previous_results,
+    /// Spec 401 §3.3: cluster bomb between the confirm threshold and the
+    /// hard cap must display the exact total and be accepted explicitly.
+    cluster_bomb_confirm,
 };
 
 pub const Confirmation = struct {
@@ -177,6 +214,13 @@ pub const FuzzerModel = struct {
     attack_type: AttackType,
     payload_kind: PayloadKind,
     payload_config: PayloadConfig,
+    /// Spec 401 §3.1: per-position sources for pitchfork/cluster_bomb.
+    /// Slots are filled in position order by repeated `/payloads` commands;
+    /// slot i applies to compiled position i.
+    payload_slots: [position.MAX_POSITIONS]?PayloadConfig = [_]?PayloadConfig{null} ** position.MAX_POSITIONS,
+    /// Set by the confirmation flow so the retried `/start` passes the
+    /// cluster-bomb gate; cleared once the attack is created.
+    cluster_bomb_confirmed: bool = false,
     concurrency: u8,
     delay_ms: u32,
     request_timeout_ms: u32,
@@ -221,6 +265,12 @@ pub const FuzzerModel = struct {
         self.editor.deinit();
         if (self.compiled) |*c| c.deinit();
         self.payload_config.deinit(self.allocator);
+        for (&self.payload_slots) |*slot| {
+            if (slot.*) |*cfg| {
+                cfg.deinit(self.allocator);
+                slot.* = null;
+            }
+        }
         if (self.diagnostic) |d| self.allocator.free(d);
         self.results.deinit();
         if (self.confirmation) |conf| {
