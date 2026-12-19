@@ -1,5 +1,6 @@
 const std = @import("std");
 const Editor = @import("../tui/editor/mod.zig").Editor;
+const diff = @import("diff.zig");
 
 pub const RepeaterTabId = u32;
 pub const max_tabs: usize = 32;
@@ -37,6 +38,7 @@ pub const ResponseRecord = struct {
     received_at_ns: i128,
     duration_ns: u64,
     truncated: bool,
+    status: ?u16 = null,
 
     pub fn clone(self: *const ResponseRecord, allocator: std.mem.Allocator) !ResponseRecord {
         const copy = try allocator.dupe(u8, self.raw);
@@ -45,6 +47,7 @@ pub const ResponseRecord = struct {
             .received_at_ns = self.received_at_ns,
             .duration_ns = self.duration_ns,
             .truncated = self.truncated,
+            .status = self.status,
         };
     }
 
@@ -111,12 +114,47 @@ pub const RepeaterTab = struct {
     history: std.ArrayListUnmanaged(SendRecord),
     history_open: bool,
     history_selection: usize,
+    /// Spec 403: active response diff. Owned copies of the two compared
+    /// responses (display indices are newest-first, matching /history);
+    /// null when the diff view is closed.
+    diff_pair: ?DiffPair = null,
+
+    pub const DiffPair = struct {
+        raw_a: []u8,
+        raw_b: []u8,
+        status_a: u16,
+        status_b: u16,
+        size_a: usize,
+        size_b: usize,
+        dur_a_ns: u64,
+        dur_b_ns: u64,
+        stale: bool,
+        /// Side-by-side rows built once when the diff opens; the render
+        /// loop never allocates or diffs.
+        view: diff.DiffView,
+        /// Display row at the top of the diff viewport.
+        scroll: usize = 0,
+        /// Index of the edit block navigation is parked on.
+        block: usize = 0,
+
+        pub fn deinit(self: *DiffPair, allocator: std.mem.Allocator) void {
+            self.view.deinit(allocator);
+            allocator.free(self.raw_a);
+            allocator.free(self.raw_b);
+            self.raw_a = &.{};
+            self.raw_b = &.{};
+        }
+    };
 
     pub fn deinit(self: *RepeaterTab) void {
         self.editor.deinit();
         if (self.response) |*resp| {
             resp.deinit(self.allocator);
             self.response = null;
+        }
+        if (self.diff_pair) |*dp| {
+            dp.deinit(self.allocator);
+            self.diff_pair = null;
         }
         for (self.history.items) |*rec| {
             rec.deinit(self.allocator);

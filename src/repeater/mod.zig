@@ -5,6 +5,11 @@ pub const manager = @import("manager.zig");
 pub const resolver = @import("resolver.zig");
 pub const client = @import("client.zig");
 pub const response_parser = @import("response_parser.zig");
+pub const diff_mod = @import("diff.zig");
+pub const diffLines = diff_mod.diffLines;
+pub const splitLines = diff_mod.splitLines;
+pub const EditOp = diff_mod.EditOp;
+pub const DiffError = diff_mod.DiffError;
 
 pub const RepeaterTabId = model.RepeaterTabId;
 pub const max_tabs = model.max_tabs;
@@ -39,5 +44,6 @@ test {
     _ = resolver;
     _ = client;
     _ = response_parser;
+    _ = diff_mod;
     _ = @import("tests.zig");
 }

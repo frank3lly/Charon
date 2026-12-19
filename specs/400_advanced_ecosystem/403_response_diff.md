@@ -3,7 +3,7 @@
 **Spec ID:** `403_response_diff`  
 **Parent:** [Stage 400](400_advanced_ecosystem.md)  
 **Deliverable:** 400-05  
-**Status:** Required for Stage 400  
+**Status:** Implemented (2026-12-19) — Myers line diff (`src/repeater/diff.zig`) with 100k-line and edit-distance bounds, semantic cleanup pass, ±3 context collapse, aligned change/delete/insert rows; `/diff [i j]` (`/diff` compares the two most recent successful sends, older left / newer right), toggles closed, Esc restores the response pane, `j/k/gg/G` navigate edit blocks, `y` yanks the newer response, new sends mark the open diff `[STALE]` without replacing it; full 120×40 and compact 80×24 frames verified exact-width with textual `+`/`-` gutters; grammar/help/man/check-docs synced. Doc block `y` yanks the newer whole response (no per-side hunk copy yet).  
 **Depends on:** Stage 500 exit ([503](../500_correction/503_design_fidelity.md) makes response panes render real bytes)  
 **Target files:** `src/repeater/diff.zig` (new), `src/repeater/model.zig`, `src/repeater/manager.zig`, `src/tui/views/repeater_diff.zig` (new), `src/tui/view.zig`, `src/tui/app.zig`, `src/tui/command_registry.zig`, `src/help/topics.zig`, `docs/charon.1`, `src/repeater/tests.zig`
 

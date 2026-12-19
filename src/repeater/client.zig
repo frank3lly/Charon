@@ -431,6 +431,7 @@ pub const RepeaterClient = struct {
             .received_at_ns = now,
             .duration_ns = duration,
             .truncated = op.truncated,
+            .status = op.parser.status_code,
         };
 
         // Update active history record with deep copy

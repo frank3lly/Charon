@@ -94,6 +94,14 @@ Switch to the Proxy workspace.
 .B "/repeater"
 Switch to the Repeater workspace.
 .TP
+.BI "/diff [" "i j" "]"
+Compare two successful Repeater responses line by line in a side-by-side view with
+textual +/- gutters. Without arguments it compares the two most recent sends; with
+arguments it compares history entries by 1-based display index (newest first).
+Use j and k to move between edit blocks, gg and G to jump to the ends, y to yank the
+newer response, and Esc or /diff again to close the view. A new send marks an open
+diff as stale.
+.TP
 .B "/fuzzer"
 Switch to the Fuzzer workspace.
 .TP

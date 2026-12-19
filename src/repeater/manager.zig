@@ -18,6 +18,7 @@ const Scheme = @import("../http/owned_request.zig").Scheme;
 const SessionStore = @import("../session/store.zig").SessionStore;
 const AsyncResolver = @import("resolver.zig").AsyncResolver;
 const RepeaterClient = @import("client.zig").RepeaterClient;
+const diff_mod = @import("diff.zig");
 
 pub const RepeaterManagerError = error{
     TabLimitReached,
@@ -163,6 +164,126 @@ pub const RepeaterManager = struct {
         return &self.tabs.items[self.selected_index];
     }
 
+    /// Spec 403 §3.2: open a diff between two send-history entries by
+    /// 1-based display index (newest-first, matching /history). Ownership:
+    /// the tab owns the two response copies; a previously open diff is
+    /// replaced.
+    pub fn openDiff(self: *RepeaterManager, tab: *RepeaterTab, display_a: usize, display_b: usize) !void {
+        if (tab.history.items.len == 0) return error.DiffNeedsResponses;
+
+        const resolve = struct {
+            fn idx(hist_len: usize, display: usize) ?usize {
+                if (display == 0 or display > hist_len) return null;
+                // Display index 1 is newest (last in history).
+                return hist_len - display;
+            }
+        }.idx;
+
+        const actual_i = resolve(tab.history.items.len, display_a) orelse return error.DiffIndexOutOfRange;
+        const actual_j = resolve(tab.history.items.len, display_b) orelse return error.DiffIndexOutOfRange;
+
+        // Older response is always the left (baseline) column, newer is the
+        // right (changed) column, regardless of argument order.
+        const actual_a = @min(actual_i, actual_j);
+        const actual_b = @max(actual_i, actual_j);
+
+        const rec_a = &tab.history.items[actual_a];
+        const rec_b = &tab.history.items[actual_b];
+
+        const resp_a = rec_a.response orelse return error.DiffNeedsResponses;
+        const resp_b = rec_b.response orelse return error.DiffNeedsResponses;
+
+        const raw_a = try self.allocator.dupe(u8, resp_a.raw);
+        errdefer self.allocator.free(raw_a);
+        const raw_b = try self.allocator.dupe(u8, resp_b.raw);
+        errdefer self.allocator.free(raw_b);
+
+        const empty_lines = [_][]const u8{};
+        const a_lines = if (raw_a.len == 0) &empty_lines else try diff_mod.splitLines(self.allocator, raw_a);
+        defer self.allocator.free(a_lines);
+        const b_lines = if (raw_b.len == 0) &empty_lines else try diff_mod.splitLines(self.allocator, raw_b);
+        defer self.allocator.free(b_lines);
+
+        const script = diff_mod.diffLines(self.allocator, a_lines, b_lines) catch |err| switch (err) {
+            error.EmptyInput => return error.DiffNeedsResponses,
+            else => return err,
+        };
+        defer diff_mod.deinitDiff(self.allocator, script);
+
+        var view = try diff_mod.buildView(self.allocator, script.ops);
+        errdefer view.deinit(self.allocator);
+
+        if (tab.diff_pair) |*old| old.deinit(self.allocator);
+        tab.diff_pair = .{
+            .raw_a = raw_a,
+            .raw_b = raw_b,
+            .status_a = resp_a.status orelse 0,
+            .status_b = resp_b.status orelse 0,
+            .size_a = resp_a.raw.len,
+            .size_b = resp_b.raw.len,
+            .dur_a_ns = resp_a.duration_ns,
+            .dur_b_ns = resp_b.duration_ns,
+            .stale = false,
+            .view = view,
+        };
+    }
+
+    /// Spec 403 §3.3: `j`/`k` park navigation on the next/previous edit
+    /// block and scroll its first row to the top of the diff viewport.
+    pub fn diffMoveBlock(self: *RepeaterManager, tab: *RepeaterTab, forward: bool) void {
+        _ = self;
+        const dp = if (tab.diff_pair) |*dp| dp else return;
+        if (dp.view.blockCount() == 0) return;
+        if (forward) {
+            if (dp.block + 1 < dp.view.blockCount()) dp.block += 1 else return;
+        } else {
+            if (dp.block > 0) dp.block -= 1 else return;
+        }
+        dp.scroll = dp.view.block_starts[dp.block];
+    }
+
+    /// Spec 403 §3.3: `gg`/`G` jump to the first/last edit block.
+    pub fn diffJumpBlock(self: *RepeaterManager, tab: *RepeaterTab, to_end: bool) void {
+        _ = self;
+        const dp = if (tab.diff_pair) |*dp| dp else return;
+        if (dp.view.blockCount() == 0) {
+            dp.scroll = 0;
+            return;
+        }
+        dp.block = if (to_end) dp.view.blockCount() - 1 else 0;
+        dp.scroll = dp.view.block_starts[dp.block];
+    }
+
+    /// Spec 403 §3.2: `/diff` with no arguments compares the two most
+    /// recent successful sends (failed sends without a response are skipped).
+    pub fn openDiffLatest(self: *RepeaterManager, tab: *RepeaterTab) !void {
+        var newest: ?usize = null; // display index of newest success
+        var older: ?usize = null; // display index of next success
+        for (tab.history.items, 0..) |rec, i| {
+            if (rec.response == null) continue;
+            // History is stored oldest-first; display indices are newest-first.
+            const display = i + 1;
+            if (newest == null) newest = display else {
+                older = display;
+                break;
+            }
+        }
+        if (newest == null or older == null) return error.DiffNeedsResponses;
+        try self.openDiff(tab, older.?, newest.?);
+    }
+
+    pub fn closeDiff(self: *RepeaterManager, tab: *RepeaterTab) void {
+        if (tab.diff_pair) |*dp| dp.deinit(self.allocator);
+        tab.diff_pair = null;
+    }
+
+    /// Spec 403 §3.2: a new send never replaces an open diff silently —
+    /// it only flags the view as stale.
+    pub fn markDiffStale(self: *RepeaterManager, tab: *RepeaterTab) void {
+        _ = self;
+        if (tab.diff_pair) |*dp| dp.stale = true;
+    }
+
     pub fn closeTab(self: *RepeaterManager, index: usize, force: bool) !void {
         if (index >= self.tabs.items.len) return;
 
@@ -253,6 +374,10 @@ pub const RepeaterManager = struct {
                     .error_message = null,
                 };
                 try tab.addHistory(send_rec);
+
+                // Spec 403 §3.2: a new send flags an open diff as stale
+                // instead of silently replacing it.
+                self.markDiffStale(tab);
 
                 tab.state = .resolving;
                 try self.client.startOperation(

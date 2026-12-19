@@ -571,6 +571,35 @@ pub const App = struct {
         return .{ .ok = msg };
     }
 
+    /// Spec 403 §3.3: `y` in the diff view yanks the newer side's whole
+    /// response (or the older side when the newer body is empty).
+    fn yankDiffResponse(self: *App, pair: *const @import("../repeater/model.zig").RepeaterTab.DiffPair) @import("command.zig").CommandResult {
+        const source = @import("views/repeater_diff.zig").yankSource(pair);
+        if (source.len == 0) {
+            self.status_message = "Diff response is empty";
+            return .{ .err = .{ .message = "Diff response is empty" } };
+        }
+        const res = clipboard.yank(
+            self.allocator,
+            source,
+            &self.config.clipboard,
+            null,
+            &self.clipboard_output_queue,
+            posix.STDOUT_FILENO,
+        ) catch |err| switch (err) {
+            error.SelectionTooLarge => return .{ .err = .{ .message = "Selection exceeds clipboard limit (102400 bytes)" } },
+            error.ClipboardDisabled => return .{ .err = .{ .message = "Clipboard is disabled" } },
+            error.ClipboardUnsupported => return .{ .err = .{ .message = "Clipboard unsupported in this terminal" } },
+            else => return .{ .err = .{ .message = @errorName(err) } },
+        };
+        const msg = switch (res) {
+            .immediate => std.fmt.bufPrint(&self.diag_msg_buf, "Yanked diff response ({d} bytes)", .{source.len}) catch "Yanked diff response",
+            .queued => std.fmt.bufPrint(&self.diag_msg_buf, "Yank queued: {d} bytes", .{source.len}) catch "Yank queued",
+        };
+        self.status_message = msg;
+        return .{ .ok = msg };
+    }
+
     fn yankFuzzerResult(self: *App) @import("command.zig").CommandResult {
         const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
         const cp = ctrl.model.results.current_page orelse return .{ .err = .{ .message = "No result selected" } };
@@ -1472,7 +1501,11 @@ pub const App = struct {
         } else false;
         const sends = if (self.repeater_manager) |mgr| blk: {
             if (mgr.getSelectedTab()) |tab| {
-                break :blk tab.history.items.len;
+                var count: usize = 0;
+                for (tab.history.items) |rec| {
+                    if (rec.response != null) count += 1;
+                }
+                break :blk count;
             }
             break :blk @as(usize, 0);
         } else 0;
@@ -1526,6 +1559,13 @@ pub const App = struct {
                 return .{ .ok = "" };
             },
             .yank => {
+                if (self.active_tab == .repeater) {
+                    if (self.repeater_manager) |mgr| {
+                        if (mgr.getSelectedTab()) |tab| {
+                            if (tab.diff_pair) |*pair| return self.yankDiffResponse(pair);
+                        }
+                    }
+                }
                 if (self.getActiveTextPane()) |pane| {
                     if (pane.isVisualActive()) {
                         return self.yankVisualSelection(pane);
@@ -1866,7 +1906,49 @@ pub const App = struct {
                 return .{ .err = .{ .message = "Not available in this build" } };
             },
             .repeater_diff => {
-                return .{ .err = .{ .message = "Not available in this build" } };
+                const ctrl_mgr = self.repeater_manager orelse return .{ .err = .{ .message = "Repeater not initialized" } };
+                const tab = ctrl_mgr.getSelectedTab() orelse return .{ .err = .{ .message = "No Repeater tab selected" } };
+
+                // Spec 403 §3.2: `/diff` toggles; `/diff i j` compares two
+                // history entries by 1-based display index (newest-first).
+                if (tab.diff_pair != null and request.args.len == 0) {
+                    ctrl_mgr.closeDiff(tab);
+                    return .{ .ok = "Diff closed" };
+                }
+
+                if (request.args.len == 0) {
+                    ctrl_mgr.openDiffLatest(tab) catch |err| {
+                        return .{ .err = .{ .message = switch (err) {
+                            error.DiffNeedsResponses => "Diff needs two successful sends",
+                            error.DiffIndexOutOfRange => "Diff index out of range",
+                            else => @errorName(err),
+                        } } };
+                    };
+                    tab.history_open = false;
+                    self.focus_ring.set(.response);
+                    return .{ .ok = "Diffing latest two responses" };
+                }
+
+                if (request.args.len == 2) {
+                    const i = std.fmt.parseInt(usize, request.args[0], 10) catch {
+                        return .{ .err = .{ .message = "Usage: /diff [i j]" } };
+                    };
+                    const j = std.fmt.parseInt(usize, request.args[1], 10) catch {
+                        return .{ .err = .{ .message = "Usage: /diff [i j]" } };
+                    };
+                    ctrl_mgr.openDiff(tab, i, j) catch |err| {
+                        return .{ .err = .{ .message = switch (err) {
+                            error.DiffNeedsResponses => "Diff needs two successful sends",
+                            error.DiffIndexOutOfRange => "Diff index out of range",
+                            else => @errorName(err),
+                        } } };
+                    };
+                    tab.history_open = false;
+                    self.focus_ring.set(.response);
+                    return .{ .ok = "Diff opened" };
+                }
+
+                return .{ .err = .{ .message = "Usage: /diff [i j]" } };
             },
             .repeater_redirects => {
                 self.repeater_follow_redirects = !self.repeater_follow_redirects;
@@ -3104,6 +3186,18 @@ pub const App = struct {
                 self.status_message = null;
                 return;
             }
+            // Spec 403: Esc closes the diff view, restoring the response pane.
+            if (self.active_tab == .repeater) {
+                if (self.repeater_manager) |mgr| {
+                    if (mgr.getSelectedTab()) |tab| {
+                        if (tab.diff_pair != null) {
+                            mgr.closeDiff(tab);
+                            self.status_message = "Diff closed";
+                            return;
+                        }
+                    }
+                }
+            }
             self.mode = .normal;
             self.dock.clear();
             self.key_accum.clear();
@@ -3466,6 +3560,10 @@ pub const App = struct {
         if (self.active_tab == .repeater) {
             if (self.repeater_manager) |mgr| {
                 if (mgr.getSelectedTab()) |tab| {
+                    if (tab.diff_pair != null and (self.focus_ring.active() == .response or self.focus_ring.active() == .history)) {
+                        for (0..count) |_| mgr.diffMoveBlock(tab, true);
+                        return;
+                    }
                     if (tab.history_open and (self.focus_ring.active() == .response or self.focus_ring.active() == .history)) {
                         if (tab.history.items.len > 0 and tab.history_selection + count < tab.history.items.len) {
                             tab.history_selection += count;
@@ -3536,6 +3634,10 @@ pub const App = struct {
         if (self.active_tab == .repeater) {
             if (self.repeater_manager) |mgr| {
                 if (mgr.getSelectedTab()) |tab| {
+                    if (tab.diff_pair != null and (self.focus_ring.active() == .response or self.focus_ring.active() == .history)) {
+                        for (0..count) |_| mgr.diffMoveBlock(tab, false);
+                        return;
+                    }
                     if (tab.history_open and (self.focus_ring.active() == .response or self.focus_ring.active() == .history)) {
                         if (tab.history_selection >= count) {
                             tab.history_selection -= count;
@@ -3597,6 +3699,16 @@ pub const App = struct {
             self.docs_scroll_offset = 0;
             return;
         }
+        if (self.active_tab == .repeater) {
+            if (self.repeater_manager) |mgr| {
+                if (mgr.getSelectedTab()) |tab| {
+                    if (tab.diff_pair != null) {
+                        mgr.diffJumpBlock(tab, false);
+                        return;
+                    }
+                }
+            }
+        }
         if (self.active_tab == .fuzzer) {
             if (self.fuzzer_controller) |ctrl| {
                 switch (ctrl.model.active_pane) {
@@ -3633,6 +3745,16 @@ pub const App = struct {
             const topic = self.docs_topic orelse @import("../help/mod.zig").findTopic("index") orelse return;
             self.docs_scroll_offset = @import("views/help.zig").computeMaxScroll(topic, vp_h);
             return;
+        }
+        if (self.active_tab == .repeater) {
+            if (self.repeater_manager) |mgr| {
+                if (mgr.getSelectedTab()) |tab| {
+                    if (tab.diff_pair != null) {
+                        mgr.diffJumpBlock(tab, true);
+                        return;
+                    }
+                }
+            }
         }
         if (self.active_tab == .fuzzer) {
             if (self.fuzzer_controller) |ctrl| {

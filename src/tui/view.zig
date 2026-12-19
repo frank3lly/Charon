@@ -25,6 +25,8 @@ const theme = @import("theme.zig");
 const Theme = theme.Theme;
 const vim = @import("vim.zig");
 const cells = @import("cells.zig");
+const repeater_diff = @import("views/repeater_diff.zig");
+const DiffPair = @import("../repeater/model.zig").RepeaterTab.DiffPair;
 
 pub const ANSI = struct {
     pub const RESET = Theme.RESET;
@@ -1095,6 +1097,49 @@ fn renderPlaceholderWorkspace(writer: anytype, rect: Rect, tab: Tab) !void {
     }
 }
 
+fn renderDiffTitle(
+    writer: anytype,
+    pair: *const DiffPair,
+    width: usize,
+    focus_badge: []const u8,
+    focus_len: usize,
+) !void {
+    var header_buf: [160]u8 = undefined;
+    const header = repeater_diff.headerText(&header_buf, pair);
+    try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 2 DIFF " ++ Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_MUTED);
+    try writer.writeAll(header);
+    var printed: usize = 8 + cells.width(header);
+    if (pair.stale) {
+        try writer.writeAll(Theme.FG_WARNING ++ " [STALE]" ++ Theme.RESET ++ Theme.SURFACE_RAISED);
+        printed += 8;
+    }
+    if (width > printed + focus_len) {
+        for (0..(width - printed - focus_len)) |_| try writer.writeByte(' ');
+    }
+    try writer.writeAll(focus_badge);
+}
+
+fn renderDiffBodyRow(
+    writer: anytype,
+    pair: *const DiffPair,
+    body_row: usize,
+    width: usize,
+    visible_rows: usize,
+) !void {
+    const view = &pair.view;
+    const scroll = if (view.display.len > visible_rows)
+        @min(pair.scroll, view.display.len - visible_rows)
+    else
+        0;
+    const idx = scroll + body_row;
+    if (idx < view.display.len) {
+        _ = try repeater_diff.renderRow(writer, pair, idx, width);
+    } else {
+        try writer.writeAll(Theme.SURFACE);
+        for (0..width) |_| try writer.writeByte(' ');
+    }
+}
+
 fn renderFullRepeaterWorkspace(
     writer: anytype,
     workspace_rect: Rect,
@@ -1145,8 +1190,17 @@ fn renderFullRepeaterWorkspace(
         // --- Middle Divider ---
         try writer.writeAll(Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_BORDER ++ "│" ++ Theme.RESET);
 
-        // --- Right Pane: Response or History ---
-        if (tab.history_open) {
+        // --- Right Pane: Diff, History, or Response ---
+        if (tab.diff_pair) |*pair| {
+            if (y == 0) {
+                const focus_badge = if (resp_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
+                const focus_len: usize = if (resp_focused) 2 else 0;
+                try renderDiffTitle(writer, pair, w_right, focus_badge, focus_len);
+            } else {
+                const visible_rows: usize = if (workspace_rect.height > 1) workspace_rect.height - 1 else 0;
+                try renderDiffBodyRow(writer, pair, y - 1, w_right, visible_rows);
+            }
+        } else if (tab.history_open) {
             if (y == 0) {
                 try writer.writeAll(Theme.SURFACE_RAISED);
                 const focus_badge = if (resp_focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
@@ -1235,12 +1289,14 @@ fn renderFullRepeaterWorkspace(
 
                 var title_buf: [96]u8 = undefined;
                 var title_str: []const u8 = " 2 RESPONSE  Raw";
+                var title_visible: usize = 16;
                 if (response_header_badge) |badge| {
                     title_str = std.fmt.bufPrint(&title_buf, " 2 RESPONSE  {s}{s}{s}", .{
                         Theme.FG_ACCENT,
                         badge,
                         Theme.RESET ++ Theme.SURFACE_RAISED,
                     }) catch " 2 RESPONSE";
+                    title_visible = 13 + cells.width(badge);
                 } else if (tab.response) |*resp| {
                     const dur_ms = resp.duration_ns / 1_000_000;
                     var b_buf: [16]u8 = undefined;
@@ -1251,21 +1307,24 @@ fn renderFullRepeaterWorkspace(
                         b_str,
                         Theme.RESET ++ Theme.SURFACE_RAISED,
                     }) catch " 2 RESPONSE";
+                    title_visible = 13 + std.fmt.count("{d}", .{dur_ms}) + 2 + 2 + b_str.len;
                 } else if (tab.state == .failed) {
                     title_str = " 2 RESPONSE  " ++ Theme.FG_DANGER ++ "FAILED" ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+                    title_visible = 13 + 6;
                 } else if (tab.state != .idle and tab.state != .complete) {
+                    const st = tab.state.toUppercase();
                     title_str = std.fmt.bufPrint(&title_buf, " 2 RESPONSE  {s}{s}{s}", .{
                         Theme.FG_INFO,
-                        tab.state.toUppercase(),
+                        st,
                         Theme.RESET ++ Theme.SURFACE_RAISED,
                     }) catch " 2 RESPONSE";
+                    title_visible = 13 + st.len;
                 }
 
                 try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD);
                 try writer.writeAll(title_str);
-                const printed_len = cells.width(title_str);
-                if (w_right > printed_len + focus_len) {
-                    for (0..(w_right - printed_len - focus_len)) |_| try writer.writeByte(' ');
+                if (w_right > title_visible + focus_len) {
+                    for (0..(w_right - title_visible - focus_len)) |_| try writer.writeByte(' ');
                 }
                 try writer.writeAll(focus_badge);
             } else {
@@ -1306,7 +1365,7 @@ fn renderFullRepeaterWorkspace(
                     if (resp.truncated and res_line == cur_line) {
                         const trunc_notice = Theme.FG_WARNING ++ " [TRUNCATED: 10MB CAP REACHED]" ++ Theme.RESET ++ Theme.SURFACE;
                         try writer.writeAll(trunc_notice);
-                        printed += 31;
+                        printed += 30;
                     }
                 } else if (tab.state == .failed and tab.history.items.len > 0) {
                     if (res_line == 0) {
@@ -1317,12 +1376,12 @@ fn renderFullRepeaterWorkspace(
                 } else if (tab.state != .idle and tab.state != .complete and tab.state != .failed) {
                     if (res_line == 0) {
                         try writer.print(" {s}Sending request... ({s}){s}", .{ Theme.FG_INFO, tab.state.toUppercase(), Theme.RESET ++ Theme.SURFACE });
-                        printed = 25 + tab.state.toUppercase().len;
+                        printed = 22 + tab.state.toUppercase().len;
                     }
                 } else {
                     if (res_line == 0) {
                         try writer.writeAll(Theme.FG_MUTED ++ " (No response received yet)" ++ Theme.RESET ++ Theme.SURFACE);
-                        printed = 28;
+                        printed = 27;
                     }
                 }
 
@@ -1375,8 +1434,16 @@ fn renderCompactRepeaterWorkspace(
                 if (w > printed) for (0..(w - printed)) |_| try writer.writeByte(' ');
             }
         } else {
-            // Render Response or History full width
-            if (tab.history_open) {
+            // Render Diff, Response, or History full width
+            if (tab.diff_pair) |*pair| {
+                if (y == 0) {
+                    const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
+                    try renderDiffTitle(writer, pair, w, focus_badge, 2);
+                } else {
+                    const visible_rows: usize = if (workspace_rect.height > 1) workspace_rect.height - 1 else 0;
+                    try renderDiffBodyRow(writer, pair, y - 1, w, visible_rows);
+                }
+            } else if (tab.history_open) {
                 if (y == 0) {
                     try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 2 HISTORY " ++ Theme.RESET ++ Theme.SURFACE_RAISED);
                     const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
@@ -1458,7 +1525,7 @@ fn renderCompactRepeaterWorkspace(
                     } else {
                         if (res_line == 0) {
                             try writer.writeAll(Theme.FG_MUTED ++ " (No response received yet)" ++ Theme.RESET ++ Theme.SURFACE);
-                            printed = 28;
+                            printed = 27;
                         }
                     }
                     if (w > printed) for (0..(w - printed)) |_| try writer.writeByte(' ');

@@ -150,6 +150,11 @@ pub const TOPICS = [_]HelpTopic{
         \\- /new to create a clean empty tab
         \\- /history to toggle instance execution history
         \\- /raw to toggle wire bytes versus decoded body
+        \\- /diff [i j] compares two responses side by side (newest-first
+        \\  history indices; no args compares the latest two)
+        \\- j/k moves between edit blocks, gg/G jumps to the ends, y yanks
+        \\  the newer response, and /diff or Esc closes the view
+        \\- A new send marks an open diff as stale
         \\
         \\# Related Actions
         \\

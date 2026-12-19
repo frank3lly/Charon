@@ -722,3 +722,223 @@ test "Docs workspace: open, jump to topic, close restores previous tab" {
     app.handleKey(.{ .key = .char, .ch = '6' });
     try std.testing.expectEqual(@import("tab_bar.zig").Tab.docs, app.active_tab);
 }
+
+// ---------------------------------------------------------------------------
+// Spec 403: Response Diffing in Repeater
+// ---------------------------------------------------------------------------
+
+fn stripAnsiAlloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).init(allocator);
+    errdefer out.deinit();
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == 0x1b and i + 1 < text.len and text[i + 1] == '[') {
+            i += 2;
+            while (i < text.len) : (i += 1) {
+                if (text[i] >= 0x40 and text[i] <= 0x7e) {
+                    i += 1;
+                    break;
+                }
+            }
+        } else {
+            try out.append(text[i]);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice();
+}
+
+fn appendSpec403Send(
+    allocator: std.mem.Allocator,
+    tab: *@import("../repeater/model.zig").RepeaterTab,
+    req: []const u8,
+    resp: []const u8,
+    dur_ms: u64,
+) !void {
+    const rec = @import("../repeater/model.zig").SendRecord{
+        .request_raw = try allocator.dupe(u8, req),
+        .response = @import("../repeater/model.zig").ResponseRecord{
+            .raw = try allocator.dupe(u8, resp),
+            .received_at_ns = 1,
+            .duration_ns = dur_ms * std.time.ns_per_ms,
+            .truncated = false,
+            .status = blk: {
+                if (resp.len >= 12 and std.mem.startsWith(u8, resp, "HTTP/")) {
+                    if (std.mem.indexOfScalar(u8, resp, ' ')) |sp| {
+                        break :blk std.fmt.parseInt(u16, resp[sp + 1 ..][0..3], 10) catch 0;
+                    }
+                }
+                break :blk 0;
+            },
+        },
+        .started_at_ns = 1,
+        .error_message = null,
+    };
+    try tab.addHistory(rec);
+}
+
+fn renderAppFrameAlloc(app: *App, allocator: std.mem.Allocator) ![]u8 {
+    var out = std.ArrayList(u8).init(allocator);
+    errdefer out.deinit();
+    try app.renderFrame(out.writer());
+    return out.toOwnedSlice();
+}
+
+test "Spec 403: /diff opens, toggles, navigates, renders stale, and Esc restores response" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.terminal.cols = 120;
+    app.terminal.rows = 40;
+    app.setActiveTab(.repeater);
+
+    const mgr = app.repeater_manager.?;
+    const tab = mgr.getSelectedTab().?;
+
+    // Availability requires two successful sends.
+    const resp1 = "HTTP/1.1 401 Unauthorized\r\nX-A: one\r\n\r\noldbody";
+    const resp2 = "HTTP/1.1 401 Unauthorized\r\nX-A: two\r\n\r\noldbody";
+    const resp3 = "HTTP/1.1 200 OK\r\nX-A: three\r\n\r\nnewbody";
+    try appendSpec403Send(allocator, tab, "GET /1 HTTP/1.1\r\nHost: a\r\n\r\n", resp1, 83);
+    try std.testing.expectEqual(@as(usize, 1), app.getActionContext().repeater_successful_sends);
+
+    // Second response differs on one header line.
+    try appendSpec403Send(allocator, tab, "GET /2 HTTP/1.1\r\nHost: a\r\n\r\n", resp2, 61);
+    try std.testing.expectEqual(@as(usize, 2), app.getActionContext().repeater_successful_sends);
+
+    // Third response for explicit /diff 1 3.
+    try appendSpec403Send(allocator, tab, "GET /3 HTTP/1.1\r\nHost: a\r\n\r\n", resp3, 40);
+
+    // /diff with no args compares the two most recent sends.
+    const open_res = app.executeAction(.{ .id = .repeater_diff });
+    try std.testing.expect(open_res == .ok);
+    try std.testing.expect(tab.diff_pair != null);
+    try std.testing.expect(!tab.history_open);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.response, app.focus_ring.active());
+
+    // Full frame shows diff pane with textual gutters, status/size/duration header.
+    const frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(frame);
+    try expectExactFrameSize(frame, 120, 40);
+    const plain = try stripAnsiAlloc(allocator, frame);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "2 DIFF") != null);
+    var hdr_buf: [128]u8 = undefined;
+    var sz_a: [16]u8 = undefined;
+    var sz_b: [16]u8 = undefined;
+    const expected_hdr = try std.fmt.bufPrint(&hdr_buf, "401 {s} 61ms ↔ 200 {s} 40ms", .{
+        formatSize(&sz_a, resp2.len),
+        formatSize(&sz_b, resp3.len),
+    });
+    try std.testing.expect(std.mem.indexOf(u8, plain, expected_hdr) != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "1 REQUEST") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "- HTTP/1.1 401 Unauthorized") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "+ HTTP/1.1 200 OK") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "- X-A: two") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "+ X-A: three") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "2 RESPONSE") == null);
+
+    // A new send flags the open diff stale without replacing its pair.
+    const before_raw = tab.diff_pair.?.raw_b.ptr;
+    mgr.markDiffStale(tab);
+    const stale_frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(stale_frame);
+    try expectExactFrameSize(stale_frame, 120, 40);
+    const stale_plain = try stripAnsiAlloc(allocator, stale_frame);
+    defer allocator.free(stale_plain);
+    try std.testing.expect(std.mem.indexOf(u8, stale_plain, "[STALE]") != null);
+    try std.testing.expectEqual(before_raw, tab.diff_pair.?.raw_b.ptr);
+
+    // j/k and gg/G drive the edit-block navigation.
+    app.handleKey(.{ .key = .char, .ch = 'G' });
+    try std.testing.expect(tab.diff_pair.?.block == tab.diff_pair.?.view.blockCount() - 1);
+    app.handleKey(.{ .key = .char, .ch = 'g' });
+    app.handleKey(.{ .key = .char, .ch = 'g' });
+    try std.testing.expectEqual(@as(usize, 0), tab.diff_pair.?.block);
+
+    // /diff again toggles closed and restores the response pane.
+    const close_res = app.executeAction(.{ .id = .repeater_diff });
+    try std.testing.expect(close_res == .ok);
+    try std.testing.expect(tab.diff_pair == null);
+    const restored = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(restored);
+    try expectExactFrameSize(restored, 120, 40);
+    const restored_plain = try stripAnsiAlloc(allocator, restored);
+    defer allocator.free(restored_plain);
+    try std.testing.expect(std.mem.indexOf(u8, restored_plain, "2 RESPONSE") != null);
+
+    // Reopen, then Esc closes the diff and restores the response pane too.
+    _ = app.executeAction(.{ .id = .repeater_diff });
+    try std.testing.expect(tab.diff_pair != null);
+    app.handleKey(.{ .key = .escape });
+    try std.testing.expect(tab.diff_pair == null);
+    const esc_restored = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(esc_restored);
+    try expectExactFrameSize(esc_restored, 120, 40);
+    const esc_plain = try stripAnsiAlloc(allocator, esc_restored);
+    defer allocator.free(esc_plain);
+    try std.testing.expect(std.mem.indexOf(u8, esc_plain, "2 RESPONSE") != null);
+
+    // /diff 1 3 compares the chosen pair (oldest first left, newest right).
+    const explicit = app.executeAction(.{ .id = .repeater_diff, .args = &.{ "1", "3" } });
+    try std.testing.expect(explicit == .ok);
+    try std.testing.expect(tab.diff_pair != null);
+    try std.testing.expect(std.mem.indexOf(u8, tab.diff_pair.?.raw_a, "oldbody") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tab.diff_pair.?.raw_b, "newbody") != null);
+
+    // /diff 1 99 is a usage/index error and keeps the open diff.
+    const bad = app.executeAction(.{ .id = .repeater_diff, .args = &.{ "1", "99" } });
+    switch (bad) {
+        .err => |diag| try std.testing.expectEqualStrings("Diff index out of range", diag.message),
+        else => return error.ExpectedUsageError,
+    }
+    try std.testing.expect(tab.diff_pair != null);
+}
+
+test "Spec 403: compact 80x24 diff frame keeps textual gutters and header" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.terminal.cols = 80;
+    app.terminal.rows = 24;
+    app.setActiveTab(.repeater);
+
+    const mgr = app.repeater_manager.?;
+    const tab = mgr.getSelectedTab().?;
+    const resp1 = "HTTP/1.1 401 Bad\r\nX-A: one\r\nX-B: same\r\n\r\nold";
+    const resp2 = "HTTP/1.1 200 OK\r\nX-A: two\r\nX-B: same\r\n\r\nnew";
+    try appendSpec403Send(allocator, tab, "GET /1 HTTP/1.1\r\nHost: a\r\n\r\n", resp1, 83);
+    try appendSpec403Send(allocator, tab, "GET /2 HTTP/1.1\r\nHost: a\r\n\r\n", resp2, 61);
+    const res = app.executeAction(.{ .id = .repeater_diff });
+    try std.testing.expect(res == .ok);
+
+    const frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(frame);
+    try expectExactFrameSize(frame, 80, 24);
+    const plain = try stripAnsiAlloc(allocator, frame);
+    defer allocator.free(plain);
+
+    // Compact mode renders the diff as a full-width pane (no split request).
+    try std.testing.expect(std.mem.indexOf(u8, plain, "2 DIFF") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "1 REQUEST") == null);
+    var hdr_buf: [128]u8 = undefined;
+    var sz_a: [16]u8 = undefined;
+    var sz_b: [16]u8 = undefined;
+    const expected_hdr = try std.fmt.bufPrint(&hdr_buf, "401 {s} 83ms ↔ 200 {s} 61ms", .{
+        formatSize(&sz_a, resp1.len),
+        formatSize(&sz_b, resp2.len),
+    });
+    try std.testing.expect(std.mem.indexOf(u8, plain, expected_hdr) != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "- X-A: one") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "+ X-A: two") != null);
+
+    // Esc closes and compact restores the response pane.
+    app.handleKey(.{ .key = .escape });
+    try std.testing.expect(tab.diff_pair == null);
+    const restored = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(restored);
+    try expectExactFrameSize(restored, 80, 24);
+    const restored_plain = try stripAnsiAlloc(allocator, restored);
+    defer allocator.free(restored_plain);
+    try std.testing.expect(std.mem.indexOf(u8, restored_plain, "2 RESPONSE") != null);
+}

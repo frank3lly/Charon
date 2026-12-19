@@ -287,3 +287,188 @@ test "Repeater: async resolver thread worker lifecycle" {
     }
     try std.testing.expect(waited < 100);
 }
+
+// ---------------------------------------------------------------------------
+// Spec 403: Response Diffing
+// ---------------------------------------------------------------------------
+
+const diff_mod = @import("diff.zig");
+
+fn makeDiffTab(allocator: std.mem.Allocator) !model.RepeaterTab {
+    return model.RepeaterTab{
+        .allocator = allocator,
+        .id = 1,
+        .editor = try @import("../tui/editor/mod.zig").Editor.init(allocator, "GET / HTTP/1.1\r\nHost: a.com\r\n\r\n", 1024),
+        .source_exchange_id = null,
+        .state = .idle,
+        .generation = 1,
+        .dirty = false,
+        .response = null,
+        .history = .{},
+        .history_open = false,
+        .history_selection = 0,
+    };
+}
+
+fn appendFixtureResponse(
+    allocator: std.mem.Allocator,
+    tab: *model.RepeaterTab,
+    req: []const u8,
+    resp: []const u8,
+    dur_ns: u64,
+) !void {
+    const rec = model.SendRecord{
+        .request_raw = try allocator.dupe(u8, req),
+        .response = if (resp.len > 0) model.ResponseRecord{
+            .raw = try allocator.dupe(u8, resp),
+            .received_at_ns = 1,
+            .duration_ns = dur_ns,
+            .truncated = false,
+            .status = 200,
+        } else null,
+        .started_at_ns = 1,
+        .error_message = if (resp.len == 0) try allocator.dupe(u8, "timeout") else null,
+    };
+    try tab.addHistory(rec);
+}
+
+test "Repeater diff: latest pair skips failed sends and keeps older left/newer right" {
+    const allocator = std.testing.allocator;
+    var mgr = try RepeaterManager.init(allocator);
+    defer mgr.deinit();
+    var tab = try makeDiffTab(allocator);
+    defer tab.deinit();
+
+    try appendFixtureResponse(allocator, &tab, "GET /1", "HTTP/1.1 401 No\r\nX-A: 1\r\n\r\nold", 83 * std.time.ns_per_ms);
+    try appendFixtureResponse(allocator, &tab, "GET /2", "", 0); // failed send, no response
+    try appendFixtureResponse(allocator, &tab, "GET /3", "HTTP/1.1 200 OK\r\nX-A: 1\r\n\r\nnew", 61 * std.time.ns_per_ms);
+
+    try mgr.openDiffLatest(&tab);
+    const pair = &tab.diff_pair.?;
+    try std.testing.expectEqual(@as(u16, 200), pair.status_a);
+    try std.testing.expectEqual(@as(u16, 200), pair.status_b);
+    try std.testing.expect(std.mem.indexOf(u8, pair.raw_b, "new") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pair.raw_a, "old") != null);
+    try std.testing.expectEqual(@as(u64, 83 * std.time.ns_per_ms), pair.dur_a_ns);
+    try std.testing.expectEqual(@as(u64, 61 * std.time.ns_per_ms), pair.dur_b_ns);
+    try std.testing.expect(pair.view.blockCount() > 0);
+
+    // Newer raw response is the right column, so it is what y yanks.
+    try std.testing.expect(std.mem.eql(u8, pair.raw_b, @import("../tui/views/repeater_diff.zig").yankSource(pair)));
+
+    // A new send marks the open diff stale rather than replacing it.
+    const before = pair.raw_b.ptr;
+    mgr.markDiffStale(&tab);
+    try std.testing.expect(tab.diff_pair.?.stale);
+    try std.testing.expectEqual(before, tab.diff_pair.?.raw_b.ptr);
+
+    mgr.closeDiff(&tab);
+    try std.testing.expect(tab.diff_pair == null);
+}
+
+test "Repeater diff: explicit pair indices, bounds, and insufficient history" {
+    const allocator = std.testing.allocator;
+    var mgr = try RepeaterManager.init(allocator);
+    defer mgr.deinit();
+    var tab = try makeDiffTab(allocator);
+    defer tab.deinit();
+
+    try std.testing.expectError(error.DiffNeedsResponses, mgr.openDiffLatest(&tab));
+    try std.testing.expectError(error.DiffNeedsResponses, mgr.openDiff(&tab, 1, 2));
+
+    try appendFixtureResponse(allocator, &tab, "GET /1", "HTTP/1.1 200 OK\r\nA: one\r\n\r\nfirst", 10);
+    try appendFixtureResponse(allocator, &tab, "GET /2", "HTTP/1.1 200 OK\r\nA: two\r\n\r\nsecond", 20);
+    try appendFixtureResponse(allocator, &tab, "GET /3", "HTTP/1.1 500 Err\r\nA: three\r\n\r\nthird", 30);
+
+    try std.testing.expectError(error.DiffIndexOutOfRange, mgr.openDiff(&tab, 1, 99));
+    try std.testing.expectError(error.DiffIndexOutOfRange, mgr.openDiff(&tab, 0, 1));
+
+    // Display index 1 is newest (third), 3 is oldest (first); older stays left.
+    try mgr.openDiff(&tab, 1, 3);
+    const pair = &tab.diff_pair.?;
+    try std.testing.expect(std.mem.indexOf(u8, pair.raw_a, "first") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pair.raw_b, "third") != null);
+    try std.testing.expectEqual(@as(u64, 10), pair.dur_a_ns);
+    try std.testing.expectEqual(@as(u64, 30), pair.dur_b_ns);
+}
+
+test "Repeater diff: j/k/gg/G move between edit blocks and scroll to them" {
+    const allocator = std.testing.allocator;
+    var mgr = try RepeaterManager.init(allocator);
+    defer mgr.deinit();
+    var tab = try makeDiffTab(allocator);
+    defer tab.deinit();
+
+    var a = std.ArrayList(u8).init(allocator);
+    defer a.deinit();
+    var b = std.ArrayList(u8).init(allocator);
+    defer b.deinit();
+    for (0..40) |i| {
+        try a.writer().print("line {d}\r\n", .{i});
+        if (i == 5) {
+            try b.writer().print("line {d} CHANGED\r\n", .{i});
+        } else if (i == 25) {
+            try b.writer().print("line {d} OTHER\r\n", .{i});
+        } else {
+            try b.writer().print("line {d}\r\n", .{i});
+        }
+    }
+    try appendFixtureResponse(allocator, &tab, "GET /1", a.items, 1);
+    try appendFixtureResponse(allocator, &tab, "GET /2", b.items, 2);
+
+    try mgr.openDiffLatest(&tab);
+    const view = &tab.diff_pair.?.view;
+    try std.testing.expect(view.blockCount() >= 2);
+
+    mgr.diffJumpBlock(&tab, false);
+    try std.testing.expectEqual(@as(usize, 0), tab.diff_pair.?.block);
+    try std.testing.expectEqual(view.block_starts[0], tab.diff_pair.?.scroll);
+
+    mgr.diffMoveBlock(&tab, true);
+    try std.testing.expectEqual(@as(usize, 1), tab.diff_pair.?.block);
+    try std.testing.expectEqual(view.block_starts[1], tab.diff_pair.?.scroll);
+
+    mgr.diffJumpBlock(&tab, true);
+    try std.testing.expectEqual(view.blockCount() - 1, tab.diff_pair.?.block);
+    try std.testing.expectEqual(view.block_starts[view.blockCount() - 1], tab.diff_pair.?.scroll);
+
+    mgr.diffMoveBlock(&tab, true);
+    try std.testing.expectEqual(view.blockCount() - 1, tab.diff_pair.?.block);
+    mgr.diffMoveBlock(&tab, false);
+    try std.testing.expectEqual(view.blockCount() - 2, tab.diff_pair.?.block);
+}
+
+test "Repeater diff: context collapses to three lines around edits" {
+    const allocator = std.testing.allocator;
+    const a = try allocator.alloc([]const u8, 40);
+    defer allocator.free(a);
+    const b = try allocator.alloc([]const u8, 40);
+    defer allocator.free(b);
+    for (a, 0..) |*l, i| l.* = try std.fmt.allocPrint(allocator, "line {d}", .{i});
+    defer for (a) |l| allocator.free(l);
+    for (b, 0..) |*l, i| l.* = try std.fmt.allocPrint(allocator, "line {d}", .{i});
+    defer for (b) |l| allocator.free(l);
+    allocator.free(b[20]);
+    b[20] = try allocator.dupe(u8, "changed");
+
+    const script = try diff_mod.diffLines(allocator, a, b);
+    defer diff_mod.deinitDiff(allocator, script);
+    var view = try diff_mod.buildView(allocator, script.ops);
+    defer view.deinit(allocator);
+
+    // 39 untouched lines split 20 before / 19 after the single changed line.
+    // Each side shows 3 context lines adjacent to the edit; the rest collapse:
+    // 17 hidden before + 16 hidden after = 33 hidden, 6 visible equal rows.
+    var separators: usize = 0;
+    var hidden_total: usize = 0;
+    var equal_rows: usize = 0;
+    for (view.display) |entry| {
+        if (entry.separator) {
+            separators += 1;
+            hidden_total += entry.hidden_count;
+        } else if (entry.row.kind == .equal) equal_rows += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), separators);
+    try std.testing.expectEqual(@as(usize, 33), hidden_total);
+    try std.testing.expectEqual(@as(usize, 6), equal_rows);
+}
