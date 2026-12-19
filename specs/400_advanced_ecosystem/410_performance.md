@@ -3,7 +3,7 @@
 **Spec ID:** `410_performance`  
 **Parent:** [Stage 400](400_advanced_ecosystem.md)  
 **Deliverable:** 400-13  
-**Status:** Required for Stage 400  
+**Status:** Implemented (2026-12-18) — bench suite, committed dev-machine baseline, 20% regression report tool, nightly CI gate (machine-consistent cache baseline; see `.github/workflows/bench.yml`). The PRD's aspirational targets are published as *measured gaps*, not claims: startup ~24 ms meets <100 ms; proxy p50 ~5.6 ms against <1 ms; throughput ~177 req/s against 10k; Debug binary ~10.9 MB. The dedicated profiling pass (§3.3) remains: it runs after the rest of Stage 400 lands, so wins are attributed to finished features.  
 **Depends on:** Stage 500 exit; run before [406](406_plugin_api.md) (plugins are the main new risk to the hot path)  
 **Target files:** `bench/stage400.zig` (new), `bench/stage300.zig`, `build.zig`, `tools/bench_report.zig` (new), `README.md`, `specs/STATUS.md` (baseline table), `.github/workflows/ci.yml` (nightly job), `docs/charon.1`
 

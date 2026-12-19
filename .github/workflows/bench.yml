@@ -1,0 +1,64 @@
+name: Bench
+
+# Spec 410 §3.2: nightly performance gates. The committed
+# bench/baseline-linux-x86_64.json is the dev-machine reference; CI keeps a
+# machine-consistent baseline in the actions cache so the 20% gate compares
+# like against like. The first nightly seeds the cache and passes trivially;
+# every later nightly compares against the previous one, then refreshes it.
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.14.0
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.14.0
+
+      - name: Install OpenSSL development files
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
+
+      - name: Restore previous nightly baseline
+        id: baseline
+        uses: actions/cache/restore@v4
+        with:
+          path: bench-baseline.json
+          key: bench-baseline-ubuntu-latest-${{ github.run_id }}
+          restore-keys: |
+            bench-baseline-ubuntu-latest-
+
+      - name: Run the Stage 400 bench suite
+        run: |
+          timeout 900 zig build bench-400 > bench-fresh.json
+          echo "--- metrics ---"
+          tail -1 bench-fresh.json
+
+      - name: Compare against the previous nightly (20% gate)
+        if: steps.baseline.outputs.cache-hit == 'true'
+        run: zig build bench-report -- bench-fresh.json bench-baseline.json
+
+      - name: Seed baseline on first nightly
+        if: steps.baseline.outputs.cache-hit != 'true'
+        run: cp bench-fresh.json bench-baseline.json
+
+      - name: Refresh the cached baseline for the next nightly
+        uses: actions/cache/save@v4
+        with:
+          path: bench-baseline.json
+          key: bench-baseline-ubuntu-latest-${{ github.run_id }}
+
+      - name: Upload metrics
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-metrics
+          path: bench-fresh.json
+          retention-days: 30

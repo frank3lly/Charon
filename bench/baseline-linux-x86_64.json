@@ -1,0 +1,6 @@
+# Charon performance baseline (Spec 410)
+# Tier: linux-x86_64 (dev workstation, Zig 0.14.0, ReleaseSafe)
+# Method: `zig build bench-400 > run.txt`; this is the JSON object line of one such run.
+# CI keeps its own machine-consistent baseline via the nightly cache (see .github/workflows/bench.yml);
+# this committed file is the human reference for the dev machine.
+{"first_run_ca_gen_ms":14.245,"startup_to_accept_ms":23.899,"first_frame_ms":2.156,"bench_rss_idle_kb":9116.0,"bench_rss_10k_kb":13720.0,"proxy_p50_ms":5.591,"proxy_p95_ms":6.098,"proxy_p99_ms":6.558,"proxy_req_per_s":176.5,"render_frames_per_s":8989.2,"fuzzer_jobs_per_s":8340627.9}

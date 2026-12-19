@@ -203,7 +203,7 @@ pub fn build(b: *std.Build) void {
     test_integration_step.dependOn(&run_shutdown_tests.step);
     test_integration_step.dependOn(&run_stage300_tests.step);
 
-    // Benchmark Step (Spec 311 Section 10)
+    // Benchmark Steps (Spec 311 Section 10, Spec 410)
     const bench_exe = b.addExecutable(.{
         .name = "stage300_bench",
         .root_module = b.createModule(.{
@@ -223,6 +223,44 @@ pub fn build(b: *std.Build) void {
     const run_bench = b.addRunArtifact(bench_exe);
     const bench_step = b.step("bench", "Run Stage-300 benchmarks");
     bench_step.dependOn(&run_bench.step);
+
+    // Stage 400 benchmark suite (Spec 410): one command, JSON + table output.
+    const bench400_exe = b.addExecutable(.{
+        .name = "stage400_bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/stage400.zig"),
+            .target = target,
+            .optimize = .Debug,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "Charon", .module = mod },
+            },
+        }),
+    });
+    bench400_exe.linkLibC();
+    bench400_exe.linkLibrary(brotli_lib);
+    bench400_exe.linkSystemLibrary("ssl");
+    bench400_exe.linkSystemLibrary("crypto");
+    const run_bench400 = b.addRunArtifact(bench400_exe);
+    const bench400_step = b.step("bench-400", "Run Stage-400 performance baseline suite (Spec 410)");
+    bench400_step.dependOn(&run_bench400.step);
+
+    // Baseline regression report (Spec 410 §3.2):
+    //   zig build bench-report -- fresh.json baseline.json
+    const report_exe = b.addExecutable(.{
+        .name = "bench_report",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/bench_report.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_report = b.addRunArtifact(report_exe);
+    if (b.args) |args| {
+        run_report.addArgs(args);
+    }
+    const report_step = b.step("bench-report", "Compare a fresh bench-400 run against the committed baseline; fails on >20% regression");
+    report_step.dependOn(&run_report.step);
 
     // Scale Test Step (Spec 305 Section 12: 2,000,000 synthetic records)
     const scale_test_mod = b.createModule(.{

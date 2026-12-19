@@ -3774,8 +3774,22 @@ pub const App = struct {
 
         var buffer: [131072]u8 = undefined;
         var fbs = std.io.fixedBufferStream(&buffer);
-        const writer = fbs.writer();
+        try self.renderFrame(fbs.writer());
 
+        _ = self.clipboard_output_queue.flush(posix.STDOUT_FILENO);
+        // Spec 502 (BUG-04): only write the frame to a real terminal. When
+        // stdout is a pipe (tests, `zig build test`), composing the frame is
+        // harmless but writing it would corrupt the consumer's stream.
+        if (posix.isatty(posix.STDOUT_FILENO)) {
+            _ = try posix.write(posix.STDOUT_FILENO, fbs.getWritten());
+        }
+    }
+
+    /// Spec 410: composes the current frame into any writer. `draw` uses this
+    /// for stdout; benchmarks and (future) golden-frame tests use it to
+    /// measure rendering without touching the terminal. The caller must NOT
+    /// call `tick` more often than intended — this is pure composition.
+    pub fn renderFrame(self: *App, writer: anytype) !void {
         // Autocomplete suggestions if dock is active
         var suggestions_buf: [16]ActionItem = undefined;
         var sug_count: usize = 0;
@@ -3936,13 +3950,5 @@ pub const App = struct {
             self.docs_open,
             self.dockCursorColumn(),
         );
-
-        _ = self.clipboard_output_queue.flush(posix.STDOUT_FILENO);
-        // Spec 502 (BUG-04): only write the frame to a real terminal. When
-        // stdout is a pipe (tests, `zig build test`), composing the frame is
-        // harmless but writing it would corrupt the consumer's stream.
-        if (posix.isatty(posix.STDOUT_FILENO)) {
-            _ = try posix.write(posix.STDOUT_FILENO, fbs.getWritten());
-        }
     }
 };
