@@ -20,6 +20,7 @@ pub const template_mod = @import("template.zig");
 pub const position_mod = @import("position.zig");
 pub const substitute_mod = @import("substitute.zig");
 pub const payload_mod = @import("payload/mod.zig");
+const extract_mod = @import("extract.zig");
 
 pub const WordlistIndexer = struct {
     allocator: std.mem.Allocator,
@@ -194,6 +195,10 @@ pub const FuzzerController = struct {
             self.model.allocator.free(d);
             self.model.diagnostic = null;
         }
+        if (self.model.chain_source) |*chain| {
+            chain.deinit(self.model.allocator);
+            self.model.chain_source = null;
+        }
         self.model.results.deinit();
         self.model.results = ResultViewState.init(self.model.allocator);
         self.model.state = .draft;
@@ -247,6 +252,10 @@ pub const FuzzerController = struct {
                 // satisfied; decline leaves the draft untouched.
                 self.model.cluster_bomb_confirmed = true;
                 try self.startAttackWithStore(store);
+            },
+            .chain_start => {
+                // Spec 402 §3.3: accept proceeds with the chained draft.
+                try self.startChain(true);
             },
         }
     }
@@ -384,6 +393,7 @@ pub const FuzzerController = struct {
         const duped = try self.model.allocator.dupe(u8, path);
         errdefer self.model.allocator.free(duped);
 
+        self.clearChainIfSingleList();
         self.model.payload_config.deinit(self.model.allocator);
         self.model.payload_kind = .wordlist;
         self.model.payload_config = .{
@@ -404,6 +414,7 @@ pub const FuzzerController = struct {
             if (!try self.beforeConfigOrTemplateEdit()) return;
         }
         const source = try payload_mod.NumericSource.init(start, end, step);
+        self.clearChainIfSingleList();
         self.model.payload_config.deinit(self.model.allocator);
         self.model.payload_kind = .numeric_range;
         self.model.payload_config = .{ .numeric_range = source };
@@ -417,6 +428,7 @@ pub const FuzzerController = struct {
             if (!try self.beforeConfigOrTemplateEdit()) return;
         }
         const source = try payload_mod.CharsetSource.init(self.model.allocator, symbols, min_length, max_length);
+        self.clearChainIfSingleList();
         self.model.payload_config.deinit(self.model.allocator);
         self.model.payload_kind = .charset;
         self.model.payload_config = .{ .charset = source };
@@ -559,6 +571,7 @@ pub const FuzzerController = struct {
 
         for (&self.model.payload_slots, 0..) |*slot, i| {
             if (i >= pos_count) break;
+            if (self.chainAt(i)) continue;
             if (slot.* == null) {
                 slot.* = try clonePayloadConfig(self.model.allocator, &self.model.payload_config);
                 return;
@@ -588,6 +601,11 @@ pub const FuzzerController = struct {
 
     /// Frozen source for slot `i` (Spec 401 §3.1); the caller owns the clone.
     fn getPayloadSourceAt(self: *const FuzzerController, allocator: std.mem.Allocator, slot_index: usize) !payload_mod.PayloadSource {
+        if (self.model.chain_source) |*chain| {
+            if (chain.target_position == slot_index) {
+                return .{ .memory = try chain.values.cloneFrozen(allocator) };
+            }
+        }
         const cfg = self.model.payload_slots[slot_index] orelse return error.EmptyPayloadSource;
         return switch (cfg) {
             .wordlist => |wl| blk: {
@@ -600,11 +618,29 @@ pub const FuzzerController = struct {
     }
 
     /// Number of configured slots within [0, pos_count).
+    fn chainAt(self: *const FuzzerController, slot_index: usize) bool {
+        if (self.model.chain_source) |*chain| {
+            return chain.target_position == slot_index;
+        }
+        return false;
+    }
+
+    fn clearChainIfSingleList(self: *FuzzerController) void {
+        if (self.model.attack_type.isMultiList()) return;
+        if (self.model.chain_source) |*chain| {
+            chain.deinit(self.model.allocator);
+            self.model.chain_source = null;
+        }
+    }
+
     fn configuredSlotCount(self: *const FuzzerController, pos_count: usize) usize {
         var n: usize = 0;
-        for (self.model.payload_slots, 0..) |slot, i| {
-            if (i >= pos_count) break;
-            if (slot != null) n += 1;
+        for (0..pos_count) |i| {
+            if (self.chainAt(i)) {
+                n += 1;
+            } else if (self.model.payload_slots[i] != null) {
+                n += 1;
+            }
         }
         return n;
     }
@@ -778,6 +814,12 @@ pub const FuzzerController = struct {
                 // refusal costs no allocations (Spec 401 §3.3).
                 var counts_buf: [position_mod.MAX_POSITIONS]u64 = undefined;
                 for (0..pos_count) |i| {
+                    if (self.model.chain_source) |*chain| {
+                        if (chain.target_position == i) {
+                            counts_buf[i] = chain.count();
+                            continue;
+                        }
+                    }
                     counts_buf[i] = slotCount(&self.model.payload_slots[i].?);
                 }
                 const counts = counts_buf[0..pos_count];
@@ -836,7 +878,11 @@ pub const FuzzerController = struct {
                     slice[0].deinit(self.model.allocator);
                     self.model.allocator.free(slice);
                 }
-                slice[0] = try self.getPayloadSource(self.model.allocator);
+                if (self.model.chain_source) |*chain| {
+                    slice[0] = .{ .memory = try chain.values.cloneFrozen(self.model.allocator) };
+                } else {
+                    slice[0] = try self.getPayloadSource(self.model.allocator);
+                }
                 payloads_slice = slice;
             }
         }
@@ -900,6 +946,7 @@ pub const FuzzerController = struct {
         target_owned = false;
         var plan_owned = true;
         errdefer if (plan_owned) plan.deinit();
+        plan.extract_pattern = self.model.extract_pattern;
 
         // The confirmed flag gates exactly one start; a later cluster bomb
         // must ask again.
@@ -920,6 +967,142 @@ pub const FuzzerController = struct {
         self.model.state = .preparing_baseline;
         self.model.template_dirty = false;
         self.model.config_dirty = false;
+    }
+
+    /// Spec 402 §3.2: validate and install an extract pattern at
+    /// configuration time; the stored pattern is unchanged on error.
+    pub fn setExtractPattern(self: *FuzzerController, pattern: []const u8) FuzzerWorkspaceError!void {
+        if (self.model.state.isActive()) {
+            self.setDiagnostic("Cannot configure extraction during active attack");
+            return error.AttackActive;
+        }
+        const compiled = extract_mod.ExtractPattern.init(self.model.allocator, pattern) catch |err| {
+            self.setDiagnostic(extract_mod.describeError(err));
+            return err;
+        };
+        self.model.extract_pattern = compiled;
+        if (self.model.diagnostic) |d| {
+            self.model.allocator.free(d);
+            self.model.diagnostic = null;
+        }
+    }
+
+    pub fn clearExtractPattern(self: *FuzzerController) FuzzerWorkspaceError!void {
+        if (self.model.state.isActive()) {
+            self.setDiagnostic("Cannot configure extraction during active attack");
+            return error.AttackActive;
+        }
+        self.model.extract_pattern = null;
+    }
+
+    pub fn extractMatchCount(self: *const FuzzerController) u64 {
+        if (self.model.runtime) |rt| {
+            return rt.counters.extract_matches.load(.acquire);
+        }
+        return 0;
+    }
+
+    pub fn formatChainStatus(self: *const FuzzerController, buf: []u8) []const u8 {
+        if (self.model.chain_source) |*chain| {
+            return std.fmt.bufPrint(buf, "Chain source: attack #{d}, {d} extracts, position {d}", .{
+                chain.source_attack_id,
+                chain.count(),
+                chain.target_position + 1,
+            }) catch "Chain source: active";
+        }
+        return "Chain source: none";
+    }
+
+    /// Spec 402 §3.3: promote the extracted values of the completed run
+    /// into an in-memory payload source on a fresh draft from the same
+    /// template. Dirty drafts require confirmation.
+    pub fn startChain(self: *FuzzerController, force: bool) FuzzerWorkspaceError!void {
+        if (self.model.state != .completed) {
+            self.setDiagnostic("Chain start requires a completed attack");
+            return error.InvalidState;
+        }
+        const rt = self.model.runtime orelse {
+            self.setDiagnostic("Chain start requires a completed attack");
+            return error.InvalidState;
+        };
+
+        if (!force and (self.model.template_dirty or self.model.config_dirty)) {
+            if (self.model.confirmation) |old| {
+                if (old.target_raw) |r| self.model.allocator.free(r);
+                if (old.kind == .cluster_bomb_confirm) self.model.allocator.free(old.prompt);
+            }
+            self.model.confirmation = .{
+                .prompt = "Overwrite the dirty draft with the chained attack? [y/N]",
+                .kind = .chain_start,
+            };
+            return error.NeedsConfirmation;
+        }
+
+        const allocator = self.model.allocator;
+        var temp = std.ArrayList([]u8).init(allocator);
+        defer {
+            for (temp.items) |item| allocator.free(item);
+            temp.deinit();
+        }
+
+        const spool = rt.spool;
+        const total_records = spool.records_committed;
+        var record_idx: u64 = 0;
+        while (record_idx < total_records and temp.items.len < model_mod.max_chain_values) : (record_idx += 1) {
+            const rec = spool.readRecord(record_idx) catch |err| {
+                self.setDiagnostic("Failed to read the extraction ledger");
+                return err;
+            };
+            if (!rec.extract_present) continue;
+            const value = rec.extract[0..rec.extract_length];
+            const owned = try allocator.dupe(u8, value);
+            temp.append(owned) catch |err| {
+                allocator.free(owned);
+                return err;
+            };
+        }
+
+        if (temp.items.len == 0) {
+            self.setDiagnostic("Chain start requires at least one extracted value");
+            return error.EmptyPayloadSource;
+        }
+
+        var memory = try payload_mod.MemorySource.init(allocator, temp.items);
+        errdefer memory.deinit(allocator);
+
+        if (self.model.chain_source) |*old| {
+            old.deinit(allocator);
+            self.model.chain_source = null;
+        }
+        self.model.chain_source = .{
+            .source_attack_id = rt.plan.attack_id,
+            .target_position = 0,
+            .values = memory,
+        };
+
+        const old_runtime = self.model.runtime;
+        self.model.runtime = null;
+        if (old_runtime) |r| r.destroy();
+
+        self.model.results.deinit();
+        self.model.results = ResultViewState.init(allocator);
+        if (self.model.confirmation) |old| {
+            if (old.target_raw) |r| allocator.free(r);
+            if (old.kind == .cluster_bomb_confirm) allocator.free(old.prompt);
+            self.model.confirmation = null;
+        }
+        self.model.active_attack_id = null;
+        self.model.state = .draft;
+        self.model.template_dirty = false;
+        self.model.config_dirty = false;
+        self.model.cluster_bomb_confirmed = false;
+        if (self.model.diagnostic) |d| {
+            allocator.free(d);
+            self.model.diagnostic = null;
+        }
+        if (record_idx < total_records) {
+            self.setDiagnostic("Chain source capped at 100,000 extracted values");
+        }
     }
 
     pub fn pauseAttack(self: *FuzzerController) FuzzerWorkspaceError!void {

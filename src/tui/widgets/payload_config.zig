@@ -30,34 +30,74 @@ pub fn render(
 ) !void {
     if (width == 0 or height == 0) return;
 
-    // Fixed fields occupy rows 0..6; multi-list types use the remaining
-    // rows for per-position slot summaries (Spec 401 §3.9), one row per
-    // slot, fields rendered exactly once.
-    const fixed_rows: u16 = 7;
+    // Fixed fields occupy rows 0..6; rows 7..8 show extraction/chain
+    // status (Spec 402 §3.2); multi-list types use the remaining rows for
+    // per-position slot summaries (Spec 401 §3.9), one row per slot.
+    const slot_start_row: u16 = 9;
 
     var row: u16 = first_row;
     const end_row: u16 = first_row + height;
     while (row < end_row) : (row += 1) {
-        if (row >= fixed_rows) {
+        if (row == 7 or row == 8) {
+            try writer.writeAll(Theme.SURFACE ++ Theme.FG_MUTED ++ "  ");
+            var status_buf: [256]u8 = undefined;
+            const status_line: []const u8 = if (row == 7) blk: {
+                if (model.extract_pattern) |*pat| {
+                    const matches: u64 = if (model.runtime) |rt| rt.counters.extract_matches.load(.acquire) else 0;
+                    break :blk std.fmt.bufPrint(&status_buf, "Extract: {s} · {d} matches", .{ pat.patternSlice(), matches }) catch "Extract: pattern";
+                }
+                break :blk "Extract: (none)";
+            } else blk: {
+                if (model.chain_source) |*chain| {
+                    break :blk std.fmt.bufPrint(&status_buf, "Chain: attack #{d} · {d} extracts · pos {d}", .{
+                        chain.source_attack_id,
+                        chain.count(),
+                        chain.target_position + 1,
+                    }) catch "Chain: active";
+                }
+                break :blk "Chain: (none)";
+            };
+            const written = try cells.writeClipped(writer, status_line, width -| 2);
+            if (width > 2 + written) try cells.spaces(writer, width - 2 - written);
+            try writer.writeAll(Theme.RESET);
+            continue;
+        }
+        if (row >= slot_start_row) {
             // Slot summary region.
-            if (model.attack_type.isMultiList()) {
+            if (model.attack_type.isMultiList() or model.chain_source != null) {
                 const pos_count = model.positionCount() orelse 0;
-                const slot_idx: usize = @intCast(row - fixed_rows);
+                const slot_idx: usize = @intCast(row - slot_start_row);
                 if (slot_idx < pos_count) {
                     try writer.writeAll(Theme.SURFACE);
                     try writer.writeAll(Theme.FG_MUTED ++ "  ");
                     var printed: usize = 2;
-                    if (model.payload_slots[slot_idx]) |*cfg| {
-                        var summary_buf: [128]u8 = undefined;
-                        const summary = slotSummary(&summary_buf, slot_idx, cfg);
-                        try writer.writeAll(Theme.FG_TEXT);
-                        const written = try cells.writeClipped(writer, summary, width -| printed);
-                        printed += written;
-                    } else {
-                        const empty = "(empty — run /payloads to arm this position)";
-                        try writer.writeAll(Theme.FG_MUTED);
-                        const written = try cells.writeClipped(writer, empty, width -| printed);
-                        printed += written;
+                    var chain_here = false;
+                    if (model.chain_source) |*chain| {
+                        if (chain.target_position == slot_idx) {
+                            chain_here = true;
+                            var summary_buf: [128]u8 = undefined;
+                            const summary = std.fmt.bufPrint(&summary_buf, "Pos {d}: Chain attack #{d} ({d} extracts)", .{
+                                slot_idx + 1,
+                                chain.source_attack_id,
+                                chain.count(),
+                            }) catch "Pos: chain";
+                            try writer.writeAll(Theme.FG_TEXT);
+                            printed += try cells.writeClipped(writer, summary, width -| printed);
+                        }
+                    }
+                    if (!chain_here) {
+                        if (model.payload_slots[slot_idx]) |*cfg| {
+                            var summary_buf: [128]u8 = undefined;
+                            const summary = slotSummary(&summary_buf, slot_idx, cfg);
+                            try writer.writeAll(Theme.FG_TEXT);
+                            const written = try cells.writeClipped(writer, summary, width -| printed);
+                            printed += written;
+                        } else {
+                            const empty = "(empty — run /payloads to arm this position)";
+                            try writer.writeAll(Theme.FG_MUTED);
+                            const written = try cells.writeClipped(writer, empty, width -| printed);
+                            printed += written;
+                        }
                     }
                     if (width > printed) {
                         try cells.spaces(writer, width - printed);
@@ -126,4 +166,36 @@ pub fn render(
         }
         try writer.writeAll(Theme.RESET);
     }
+}
+
+test "Spec 402: payload configuration shows extract pattern and chain source status" {
+    const allocator = std.testing.allocator;
+    var model = try model_mod.FuzzerModel.init(allocator);
+    defer model.deinit();
+
+    model.extract_pattern = try @import("../../fuzzer/extract.zig").ExtractPattern.init(allocator, "value=\"([^\"]+)\"");
+
+    // One marked position so the chain slot summary has a slot to render.
+    model.compiled = try @import("../../fuzzer/template.zig").compile(
+        allocator,
+        "GET /?q=\xC2\xA7q\xC2\xA7 HTTP/1.1\r\nHost: a\r\n\r\n",
+        model.editor.document.revision,
+        true,
+        null,
+    );
+
+    var chain_values = [_][]const u8{ "E1", "E2" };
+    model.chain_source = .{
+        .source_attack_id = 7,
+        .target_position = 0,
+        .values = try model_mod.payload_mod.MemorySource.init(allocator, &chain_values),
+    };
+
+    var buf: [4096]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try render(fbs.writer(), &model, 0, 80, 10, false, 0);
+    const text = fbs.getWritten();
+    try std.testing.expect(std.mem.indexOf(u8, text, "Extract: value=\"([^\"]+)\" · 0 matches") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Chain: attack #7 · 2 extracts · pos 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Pos 1: Chain attack #7 (2 extracts)") != null);
 }

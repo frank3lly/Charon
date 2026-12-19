@@ -5,6 +5,7 @@ pub const controller = @import("controller.zig");
 pub const position = @import("position.zig");
 pub const template = @import("template.zig");
 pub const substitute = @import("substitute.zig");
+pub const extract = @import("extract.zig");
 
 pub const AttackId = model.AttackId;
 pub const FuzzerPane = model.FuzzerPane;
@@ -83,6 +84,7 @@ test {
     _ = position;
     _ = template;
     _ = substitute;
+    _ = extract;
     _ = payload;
     _ = plan;
     _ = job_queue;

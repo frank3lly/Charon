@@ -62,6 +62,10 @@ pub const ActionId = enum {
     fuzzer_resume,
     fuzzer_cancel,
     fuzzer_sort,
+    /// Spec 402: response extraction pattern + chained attack.
+    fuzzer_extract,
+    fuzzer_chain_start,
+    fuzzer_chain_status,
 };
 
 pub const LocatedArg = @import("../filter/parser.zig").LocatedArg;

@@ -11,56 +11,79 @@ pub const ColumnVisibility = struct {
     pos: bool,
     time: bool,
     length: bool,
+    /// Spec 402: Extract column (after Time), min 12 cells.
+    extract: bool,
+    extract_width: u16,
     payload_width: u16,
 };
 
 pub fn computeColumnVisibility(available_width: u16) ColumnVisibility {
-    // Column minimum widths: 8 (#), 12 (Payload), 4 (Pos), 6 (Status), 8 (Length), 8 (Time), 1 (Δ)
-    // Separator between columns is " │ " (3 cells)
+    // Column minimum widths: 8 (#), 12 (Payload), 4 (Pos), 6 (Status),
+    // 8 (Length), 8 (Time), 12 (Extract), 1 (Δ); separator " │ " = 3 cells.
+    const extract_w: u16 = 12;
+    const min_payload: u16 = 12;
 
-    // All 7 columns: 6 separators * 3 = 18 cells. Min width = 47 + 18 = 65
-    if (available_width >= 65) {
-        const fixed_w: u16 = 8 + 4 + 6 + 8 + 8 + 1 + 18; // 53
-        const payload_w = if (available_width > fixed_w) available_width - fixed_w else 12;
+    // All 8 columns: 7 separators * 3 = 21. Fixed without payload = 68.
+    if (available_width >= 68 + min_payload) {
+        const fixed_w: u16 = 8 + 4 + 6 + 8 + 8 + extract_w + 1 + 21; // 68
         return .{
             .pos = true,
             .time = true,
             .length = true,
-            .payload_width = payload_w,
+            .extract = true,
+            .extract_width = extract_w,
+            .payload_width = available_width - fixed_w,
         };
     }
 
-    // Hide Pos: 5 separators * 3 = 15 cells. Min width = 43 + 15 = 58
-    if (available_width >= 58) {
-        const fixed_w: u16 = 8 + 6 + 8 + 8 + 1 + 15; // 46
-        const payload_w = if (available_width > fixed_w) available_width - fixed_w else 12;
+    // Hide Pos: 6 separators * 3 = 18. Fixed without payload = 61.
+    if (available_width >= 61 + min_payload) {
+        const fixed_w: u16 = 8 + 6 + 8 + 8 + extract_w + 1 + 18; // 61
         return .{
             .pos = false,
             .time = true,
             .length = true,
-            .payload_width = payload_w,
+            .extract = true,
+            .extract_width = extract_w,
+            .payload_width = available_width - fixed_w,
         };
     }
 
-    // Hide Time: 4 separators * 3 = 12 cells. Min width = 35 + 12 = 47
-    if (available_width >= 47) {
+    // Hide Pos + Extract: 5 separators * 3 = 15. Fixed without payload = 46.
+    if (available_width >= 46 + min_payload) {
+        const fixed_w: u16 = 8 + 6 + 8 + 8 + 1 + 15; // 46
+        return .{
+            .pos = false,
+            .time = true,
+            .length = true,
+            .extract = false,
+            .extract_width = 0,
+            .payload_width = available_width - fixed_w,
+        };
+    }
+
+    // Hide Time too: 4 separators * 3 = 12. Fixed without payload = 35.
+    if (available_width >= 35 + min_payload) {
         const fixed_w: u16 = 8 + 6 + 8 + 1 + 12; // 35
-        const payload_w = if (available_width > fixed_w) available_width - fixed_w else 12;
         return .{
             .pos = false,
             .time = false,
             .length = true,
-            .payload_width = payload_w,
+            .extract = false,
+            .extract_width = 0,
+            .payload_width = available_width - fixed_w,
         };
     }
 
-    // Hide Length: 3 separators * 3 = 9 cells. Never hide #, Payload, Status, Δ.
+    // Hide Length too. Never hide #, Payload, Status, Δ.
     const fixed_w: u16 = 8 + 6 + 1 + 9; // 24
     const payload_w = if (available_width > fixed_w) available_width - fixed_w else 12;
     return .{
         .pos = false,
         .time = false,
         .length = false,
+        .extract = false,
+        .extract_width = 0,
         .payload_width = payload_w,
     };
 }
@@ -165,6 +188,14 @@ pub fn renderHeader(
             try writer.writeAll("  Time  ");
         }
         printed += 8;
+    }
+
+    // Extract (extract_width, if visible)
+    if (col_vis.extract) {
+        try writer.writeAll(" │ ");
+        printed += 3;
+        try cells.writePadded(writer, "Extract", col_vis.extract_width);
+        printed += col_vis.extract_width;
     }
 
     // Δ (1)
@@ -308,6 +339,14 @@ pub fn renderRow(
         printed += 8;
     }
 
+    // 6b. Extract (extract_width, if visible) — Spec 402
+    if (col_vis.extract) {
+        try writer.writeAll(row_bg ++ Theme.FG_BORDER ++ " │ " ++ row_bg ++ text_fg);
+        printed += 3;
+        try writeExtractCell(writer, result, col_vis.extract_width);
+        printed += col_vis.extract_width;
+    }
+
     // 7. Δ (1 cell)
     try writer.writeAll(row_bg ++ Theme.FG_BORDER ++ " │ " ++ row_bg);
     printed += 3;
@@ -332,29 +371,111 @@ pub fn renderRow(
     }
 }
 
+fn writeExtractCell(writer: anytype, result: DisplayResult, width: u16) !void {
+    if (width == 0) return;
+    if (!result.extract_present) {
+        try writer.writeAll("—");
+        if (width > 1) try cells.spaces(writer, width - 1);
+        return;
+    }
+    var clean: [128]u8 = undefined;
+    const value = result.extractValue();
+    for (value, 0..) |b, i| {
+        clean[i] = if (b < 0x20 or b == 0x7F) '?' else b;
+    }
+    const text = clean[0..value.len];
+    const text_w = cells.width(text);
+    if (text_w <= width) {
+        try writer.writeAll(text);
+        if (width > text_w) try cells.spaces(writer, width - text_w);
+        return;
+    }
+    // Clip to width-1 cells and terminate with a visible ellipsis.
+    const used = try cells.writeClipped(writer, text, width - 1);
+    try writer.writeAll("…");
+    const total = used + 1;
+    if (width > total) try cells.spaces(writer, width - total);
+}
+
 test "Column collapse priority" {
     // Wide terminal: all visible
     const vis_wide = computeColumnVisibility(80);
     try std.testing.expect(vis_wide.pos);
     try std.testing.expect(vis_wide.time);
     try std.testing.expect(vis_wide.length);
+    try std.testing.expect(vis_wide.extract);
+    try std.testing.expect(vis_wide.payload_width >= 12);
 
-    // Medium terminal (60 cols): pos hidden, time and length visible
+    // Medium terminal (60 cols): pos and extract hidden, time/length visible
     const vis_med = computeColumnVisibility(60);
     try std.testing.expect(!vis_med.pos);
     try std.testing.expect(vis_med.time);
     try std.testing.expect(vis_med.length);
+    try std.testing.expect(!vis_med.extract);
 
-    // Narrow terminal (50 cols): pos and time hidden, length visible
+    // Narrow terminal (50 cols): pos, extract, time hidden; length visible
     const vis_narrow = computeColumnVisibility(50);
     try std.testing.expect(!vis_narrow.pos);
     try std.testing.expect(!vis_narrow.time);
     try std.testing.expect(vis_narrow.length);
+    try std.testing.expect(!vis_narrow.extract);
 
-    // Very narrow terminal (40 cols): pos, time, length all hidden. Mandatory columns remain.
+    // 73 cols keeps Extract + Time + Length but drops Pos
+    const vis_73 = computeColumnVisibility(73);
+    try std.testing.expect(!vis_73.pos);
+    try std.testing.expect(vis_73.extract);
+    try std.testing.expect(vis_73.payload_width >= 12);
+
+    // Very narrow terminal (40 cols): pos, time, extract, length hidden.
     const vis_tiny = computeColumnVisibility(40);
     try std.testing.expect(!vis_tiny.pos);
     try std.testing.expect(!vis_tiny.time);
+    try std.testing.expect(!vis_tiny.extract);
     try std.testing.expect(!vis_tiny.length);
     try std.testing.expect(vis_tiny.payload_width >= 12);
+}
+
+test "Spec 402: Extract column shows captured value, clips with ellipsis, and shows a dash on misses" {
+    const allocator = std.testing.allocator;
+    const vis = computeColumnVisibility(80);
+    try std.testing.expect(vis.extract);
+
+    var out = std.ArrayList(u8).init(allocator);
+    defer out.deinit();
+
+    try renderHeader(out.writer(), vis, 80, null, .ascending);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "Extract") != null);
+
+    out.clearRetainingCapacity();
+    var matched = DisplayResult{
+        .ordinal = 0,
+        .position_index = 0,
+        .status = 200,
+        .response_body_length = 10,
+        .duration_ns = 1_000_000,
+        .diff_kind = .identical,
+        .outcome = .http,
+        .payload_length = 1,
+        .extract_present = true,
+        .extract_length = 6,
+    };
+    @memcpy(matched.extract[0..6], "ABC123");
+    try renderRow(out.writer(), matched, false, false, vis, 80);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "ABC123") != null);
+
+    out.clearRetainingCapacity();
+    var miss = matched;
+    miss.extract_present = false;
+    miss.extract_length = 0;
+    try renderRow(out.writer(), miss, false, false, vis, 80);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "—") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "ABC123") == null);
+
+    out.clearRetainingCapacity();
+    var long_value = matched;
+    long_value.extract_length = 20;
+    @memcpy(long_value.extract[0..20], "abcdefghijklmnopqrst");
+    try renderRow(out.writer(), long_value, false, false, vis, 80);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "abcdefghijk…") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "lmnop") == null);
 }

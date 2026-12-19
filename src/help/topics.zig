@@ -198,6 +198,15 @@ pub const TOPICS = [_]HelpTopic{
         \\    /pause
         \\    /resume
         \\    /cancel
+        \\
+        \\# Extraction and Chaining
+        \\
+        \\- /extract <pattern> compiles a bounded one-group regex (max 128 bytes)
+        \\- /extract clear removes it; /extract shows the pattern and match count
+        \\- Matching runs on workers; the Results table adds an Extract column
+        \\- /chain start promotes a completed run's extracts into a new draft
+        \\- /chain status shows the source attack, extract count, and position
+        \\- Chained sources mix with normal payloads in Pitchfork and Cluster Bomb
         ,
     },
     .{
@@ -585,7 +594,7 @@ pub const TOPIC_ACTIONS = [_]TopicActions{
     },
     .{
         .topic_name = "fuzzer",
-        .actions = &.{ .fuzzer_start, .fuzzer_pause, .fuzzer_resume, .fuzzer_cancel },
+        .actions = &.{ .fuzzer_start, .fuzzer_pause, .fuzzer_resume, .fuzzer_cancel, .fuzzer_extract, .fuzzer_chain_start, .fuzzer_chain_status },
     },
     .{
         .topic_name = "payloads",

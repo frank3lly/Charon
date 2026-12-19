@@ -3,6 +3,7 @@ const model = @import("model.zig");
 const template_mod = @import("template.zig");
 const payload_mod = @import("payload/mod.zig");
 const position_mod = @import("position.zig");
+const extract_mod = @import("extract.zig");
 const Scheme = @import("../http/owned_request.zig").Scheme;
 
 pub const default_workers: u8 = 10;
@@ -172,6 +173,9 @@ pub const AttackPlan = struct {
     timeout_ns: u64,
     target: PreparedTarget,
     addresses: []std.net.Address,
+    /// Spec 402: optional worker-side extraction pattern, copied from the
+    /// model at plan creation (workers only read it).
+    extract_pattern: ?extract_mod.ExtractPattern = null,
 
     pub fn multiList(self: *const AttackPlan) bool {
         return self.attack_type.isMultiList();

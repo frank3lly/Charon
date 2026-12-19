@@ -75,6 +75,42 @@ pub fn tokenize(input: []const u8, scratch: []u8) !ParsedTokens {
         idx += seq_len;
     }
 
+    // Spec 402: /extract takes the rest of the line verbatim so regex
+    // quotes and backslashes are not interpreted as command syntax.
+    if (sigil == '/') {
+        const cmd_start = idx;
+        const prefix_len: usize = 7;
+        if (cmd_start + prefix_len < input.len and
+            std.ascii.eqlIgnoreCase(input[cmd_start .. cmd_start + prefix_len], "extract"))
+        {
+            const after = input[cmd_start + prefix_len];
+            if (after == ' ' or after == '\t') {
+                var rest_start = cmd_start + prefix_len;
+                while (rest_start < input.len and (input[rest_start] == ' ' or input[rest_start] == '\t')) rest_start += 1;
+                var rest_end = input.len;
+                while (rest_end > rest_start and (input[rest_end - 1] == ' ' or input[rest_end - 1] == '\t')) rest_end -= 1;
+                if (rest_start < rest_end) {
+                    const pattern = input[rest_start..rest_end];
+                    if (scratch.len < 7 + pattern.len) return error.ScratchOverflow;
+                    @memcpy(scratch[0..7], "extract");
+                    @memcpy(scratch[7 .. 7 + pattern.len], pattern);
+                    var tokens: [max_tokens][]const u8 = undefined;
+                    var located_tokens: [max_tokens]LocatedArg = undefined;
+                    tokens[0] = scratch[0..7];
+                    located_tokens[0] = .{ .bytes = scratch[0..7], .start_byte = @intCast(@min(cmd_start, std.math.maxInt(u16))) };
+                    tokens[1] = scratch[7 .. 7 + pattern.len];
+                    located_tokens[1] = .{ .bytes = tokens[1], .start_byte = @intCast(@min(rest_start, std.math.maxInt(u16))) };
+                    return ParsedTokens{
+                        .sigil = sigil,
+                        .tokens = tokens,
+                        .located_tokens = located_tokens,
+                        .token_count = 2,
+                    };
+                }
+            }
+        }
+    }
+
     var tokens: [max_tokens][]const u8 = undefined;
     var located_tokens: [max_tokens]LocatedArg = undefined;
     var token_count: usize = 0;

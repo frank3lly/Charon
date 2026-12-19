@@ -1,5 +1,6 @@
 const std = @import("std");
 const plan_mod = @import("plan.zig");
+const extract_mod = @import("extract.zig");
 pub const AttackId = plan_mod.AttackId;
 pub const WorkerErrorCode = plan_mod.WorkerErrorCode;
 pub const result_ring_capacity: usize = 1024;
@@ -85,6 +86,10 @@ pub const ResultEnvelope = struct {
     duration_ns: u64,
     response_truncated: bool,
     outcome: ResultOutcome,
+    /// Spec 402: captured extract from the worker's regex pass.
+    extract: [extract_mod.max_extract_bytes]u8 = [_]u8{0} ** extract_mod.max_extract_bytes,
+    extract_length: u8 = 0,
+    extract_present: bool = false,
 };
 
 pub const WorkerMessage = union(enum) {

@@ -4,6 +4,7 @@ const result_ring_mod = @import("result_ring.zig");
 const payload_mod = @import("payload/mod.zig");
 const template_mod = @import("template.zig");
 const substitute_mod = @import("substitute.zig");
+const extract_mod = @import("extract.zig");
 const net = @import("../net/mod.zig");
 const upstream = @import("../net/upstream.zig");
 const EventLoop = net.EventLoop;
@@ -32,6 +33,12 @@ pub const TransportResult = struct {
     duration_ns: u64 = 0,
     truncated: bool = false,
     error_code: ?WorkerErrorCode = null,
+    /// Spec 402: bounded copy of the response bytes captured for worker-side
+    /// extraction. `captured_body_storage` owns the page-allocated buffer
+    /// returned by the real transport; test transports may point at static
+    /// bytes with no storage.
+    captured_body: []const u8 = &.{},
+    captured_body_storage: ?[]u8 = null,
 };
 
 pub const TransportFn = *const fn (
@@ -43,6 +50,47 @@ pub const TransportFn = *const fn (
     addresses: []const std.net.Address,
     deadline_ns: i128,
 ) TransportResult;
+
+/// Test seam: when set, workers created afterwards inherit this transport
+/// override (used by controller-level tests; production leaves it null).
+pub var test_transport_override: ?TransportFn = null;
+
+const BodyCapture = struct {
+    storage: ?[]u8 = null,
+    len: usize = 0,
+
+    fn init(enabled: bool) BodyCapture {
+        if (!enabled) return .{};
+        const buf = std.heap.page_allocator.alloc(u8, extract_mod.max_subject_bytes + 1) catch return .{};
+        return .{ .storage = buf, .len = 0 };
+    }
+
+    fn append(self: *BodyCapture, chunk: []const u8) void {
+        const buf = self.storage orelse return;
+        if (self.len >= buf.len) return;
+        const n = @min(buf.len - self.len, chunk.len);
+        @memcpy(buf[self.len .. self.len + n], chunk[0..n]);
+        self.len += n;
+    }
+
+    const Taken = struct {
+        bytes: []const u8 = &.{},
+        storage: ?[]u8 = null,
+    };
+
+    fn take(self: *BodyCapture) Taken {
+        const buf = self.storage orelse return .{};
+        self.storage = null;
+        return .{ .bytes = buf[0..self.len], .storage = buf };
+    }
+
+    fn deinit(self: *BodyCapture) void {
+        if (self.storage) |buf| {
+            std.heap.page_allocator.free(buf);
+            self.storage = null;
+        }
+    }
+};
 
 pub const Worker = struct {
     allocator: std.mem.Allocator,
@@ -70,7 +118,7 @@ pub const Worker = struct {
             .scratch = .{},
             .arena = std.heap.ArenaAllocator.init(allocator),
             .ring = .{},
-            .transport_override = null,
+            .transport_override = test_transport_override,
             .resolved_address = null,
         };
     }
@@ -112,6 +160,7 @@ pub const Worker = struct {
                         plan.addresses,
                         deadline,
                         &runtime.control.cancel,
+                        false,
                     );
 
                     if (tr.error_code) |ec| {
@@ -292,9 +341,11 @@ pub const Worker = struct {
             plan.addresses,
             deadline,
             &runtime.control.cancel,
+            plan.extract_pattern != null,
         );
+        defer if (tr.captured_body_storage) |storage| std.heap.page_allocator.free(storage);
 
-        const env = self.makeEnvelope(
+        var env = self.makeEnvelope(
             plan.attack_id,
             ordinal,
             task.position_index,
@@ -304,6 +355,16 @@ pub const Worker = struct {
             start_ns,
             tr,
         );
+        if (tr.error_code == null) {
+            if (plan.extract_pattern) |*pattern| {
+                if (pattern.matchFirst(tr.captured_body)) |value| {
+                    const copy_len = @min(value.len, extract_mod.max_extract_bytes);
+                    if (copy_len > 0) @memcpy(env.extract[0..copy_len], value[0..copy_len]);
+                    env.extract_length = @intCast(copy_len);
+                    env.extract_present = true;
+                }
+            }
+        }
 
         self.ring.push(.{ .fuzz = env }, &runtime.writer_wakeup);
         _ = self.arena.reset(.retain_capacity);
@@ -413,13 +474,14 @@ pub const Worker = struct {
         addresses: []const std.net.Address,
         deadline_ns: i128,
         cancel: *const std.atomic.Value(bool),
+        capture_body: bool,
     ) TransportResult {
         if (self.transport_override) |override_fn| {
             return override_fn(self, scheme, host, wire, is_head, addresses, deadline_ns);
         }
 
         if (addresses.len > 0) {
-            return executeRealTransport(scheme, host, wire, is_head, addresses, deadline_ns, &self.wake_pipe, cancel);
+            return executeRealTransport(scheme, host, wire, is_head, addresses, deadline_ns, &self.wake_pipe, cancel, capture_body);
         }
 
         if (cancel.load(.acquire)) return .{ .error_code = .cancelled };
@@ -427,7 +489,7 @@ pub const Worker = struct {
             self.resolved_address = upstream.resolveHost(self.allocator, host, port) catch return .{ .error_code = .connect };
         }
         const resolved = [_]std.net.Address{self.resolved_address.?};
-        return executeRealTransport(scheme, host, wire, is_head, &resolved, deadline_ns, &self.wake_pipe, cancel);
+        return executeRealTransport(scheme, host, wire, is_head, &resolved, deadline_ns, &self.wake_pipe, cancel, capture_body);
     }
 };
 
@@ -440,6 +502,7 @@ pub fn executeRealTransport(
     deadline_ns: i128,
     wake_pipe: *const WakePipe,
     cancel: *const std.atomic.Value(bool),
+    capture_body: bool,
 ) TransportResult {
     if (addresses.len == 0) return .{ .error_code = .connect };
 
@@ -600,6 +663,11 @@ pub fn executeRealTransport(
         var parser = IncrementalResponseParser.init(std.heap.page_allocator, is_head);
         defer parser.deinit();
 
+        // Spec 402: bounded prefix of the raw response for worker-side
+        // extraction (only allocated when a pattern is active).
+        var body_capture = BodyCapture.init(capture_body);
+        defer body_capture.deinit();
+
         var body_hasher = std.crypto.hash.Blake3.init(.{});
         var total_wire_read: usize = 0;
         var total_body_read: u64 = 0;
@@ -633,10 +701,13 @@ pub fn executeRealTransport(
                         if (status == .complete) {
                             var digest: [32]u8 = undefined;
                             body_hasher.final(&digest);
+                            const cap = body_capture.take();
                             return .{
                                 .status = parser.status_code,
                                 .body_length = total_body_read,
                                 .body_digest = digest,
+                                .captured_body = cap.bytes,
+                                .captured_body_storage = cap.storage,
                             };
                         }
                         return .{ .error_code = .response_parse };
@@ -676,6 +747,7 @@ pub fn executeRealTransport(
                     std.posix.close(sock_fd);
                     return .{ .error_code = .response_parse };
                 };
+                body_capture.append(chunk);
 
                 // Track body bytes incrementally
                 if (parser.state == .body_fixed or parser.state == .body_chunked or parser.state == .body_close_delimited or parser.state == .complete) {
@@ -687,10 +759,13 @@ pub fn executeRealTransport(
                     std.posix.close(sock_fd);
                     var digest: [32]u8 = undefined;
                     body_hasher.final(&digest);
+                    const cap = body_capture.take();
                     return .{
                         .status = parser.status_code,
                         .body_length = total_body_read,
                         .body_digest = digest,
+                        .captured_body = cap.bytes,
+                        .captured_body_storage = cap.storage,
                     };
                 }
             }

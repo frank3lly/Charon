@@ -1,6 +1,7 @@
 const std = @import("std");
 const plan_mod = @import("plan.zig");
 const result_ring_mod = @import("result_ring.zig");
+const extract_mod = @import("extract.zig");
 
 pub const AttackId = plan_mod.AttackId;
 pub const WorkerErrorCode = plan_mod.WorkerErrorCode;
@@ -112,6 +113,12 @@ pub const Record = struct {
     payload_digest: [32]u8,
     response_digest: ?[32]u8,
     payload_preview: [128]u8,
+    /// Spec 402: extract attached from the parallel fixed-slot extract
+    /// ledger by ResultSpool.readRecord (the 256-byte main record layout
+    /// and CRC are unchanged).
+    extract: [extract_mod.max_extract_bytes]u8 = [_]u8{0} ** extract_mod.max_extract_bytes,
+    extract_length: u8 = 0,
+    extract_present: bool = false,
 
     pub const SIZE: usize = 256;
 
@@ -419,9 +426,16 @@ pub const DisplayResult = struct {
     payload_length: u32,
     payload_display: [512]u8 = [_]u8{0} ** 512,
     payload_display_len: u16 = 0,
+    extract: [extract_mod.max_extract_bytes]u8 = [_]u8{0} ** extract_mod.max_extract_bytes,
+    extract_length: u8 = 0,
+    extract_present: bool = false,
 
     pub fn payloadPreview(self: *const DisplayResult) []const u8 {
         return self.payload_display[0..self.payload_display_len];
+    }
+
+    pub fn extractValue(self: *const DisplayResult) []const u8 {
+        return self.extract[0..self.extract_length];
     }
 };
 
@@ -442,6 +456,9 @@ pub fn toDisplayResult(record: Record) DisplayResult {
         &display.payload_display,
     );
     display.payload_display_len = @intCast(len);
+    display.extract = record.extract;
+    display.extract_length = record.extract_length;
+    display.extract_present = record.extract_present;
     return display;
 }
 

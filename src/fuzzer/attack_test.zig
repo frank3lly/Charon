@@ -1025,3 +1025,392 @@ test "controller: Cluster Bomb confirmation gate (10k band)" {
     try std.testing.expect(ctrl.model.confirmation == null);
     try std.testing.expect(ctrl.model.state == .draft);
 }
+
+// ---------------------------------------------------------------------------
+// Spec 402: Grep/Extract and Chained Fuzzing
+// ---------------------------------------------------------------------------
+
+const extract_mod = @import("extract.zig");
+const ExtractPattern = extract_mod.ExtractPattern;
+const fuzzer_controller_mod = @import("controller.zig");
+const result_service_mod = @import("result_service.zig");
+
+fn mockExtractFixtureTransport(
+    worker: *Worker,
+    scheme: Scheme,
+    host: []const u8,
+    wire: []const u8,
+    is_head: bool,
+    addresses: []const std.net.Address,
+    deadline_ns: i128,
+) TransportResult {
+    _ = worker;
+    _ = scheme;
+    _ = host;
+    _ = is_head;
+    _ = addresses;
+    _ = deadline_ns;
+
+    if (global_recorder) |rec| {
+        if (global_allocator) |alloc| rec.record(alloc, wire);
+    }
+
+    const fixture_1 = "HTTP/1.1 200 OK\r\nContent-Length: 52\r\n\r\n<input name=\"csrf\" value=\"E1\" type=\"hidden\">";
+    const fixture_2 = "HTTP/1.1 200 OK\r\nContent-Length: 52\r\n\r\n<input name=\"csrf\" value=\"E2\" type=\"hidden\">";
+    const fixture_3 = "HTTP/1.1 200 OK\r\nContent-Length: 52\r\n\r\n<input name=\"csrf\" value=\"E3\" type=\"hidden\">";
+    const fixture_none = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nno-extract";
+
+    const captured: []const u8 = if (std.mem.indexOf(u8, wire, "q=1 ") != null)
+        fixture_1
+    else if (std.mem.indexOf(u8, wire, "q=2 ") != null)
+        fixture_2
+    else if (std.mem.indexOf(u8, wire, "q=3 ") != null)
+        fixture_3
+    else
+        fixture_none;
+
+    return .{
+        .status = 200,
+        .body_length = captured.len,
+        .body_digest = [_]u8{9} ** 32,
+        .duration_ns = 250,
+        .truncated = false,
+        .error_code = null,
+        .captured_body = captured,
+        .captured_body_storage = null,
+    };
+}
+
+test "attack runtime: worker extraction fills extracts only on matching rows (spec 402)" {
+    const allocator = std.testing.allocator;
+
+    var recorder = RequestRecorder.init(allocator);
+    defer recorder.deinit(allocator);
+    global_recorder = &recorder;
+    global_allocator = allocator;
+    defer {
+        global_recorder = null;
+        global_allocator = null;
+    }
+
+    const raw = "GET /v?q=\xC2\xA7q\xC2\xA7 HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    const template = try template_mod.compile(allocator, raw, 0, true, null);
+    const target = PreparedTarget{
+        .scheme = .http,
+        .host = try allocator.dupe(u8, "example.com"),
+        .port = 80,
+        .is_head = false,
+    };
+    const dummy_addr = [_]std.net.Address{try std.net.Address.parseIp4("127.0.0.1", 80)};
+    const payload_one = PayloadSource{ .memory = try MemorySource.init(allocator, &[_][]const u8{ "1", "2", "x" }) };
+    const payloads = try singleSourceSlice(allocator, payload_one);
+
+    var plan = try createPlan(allocator, 402, .battering_ram, template, payloads, 1, 0, 5000, target, &dummy_addr);
+    plan.extract_pattern = try ExtractPattern.init(allocator, "value=\"([^\"]+)\"");
+    try std.testing.expectEqual(@as(u64, 3), plan.total_jobs);
+
+    const runtime = try AttackRuntime.create(allocator, plan, false);
+    defer runtime.destroy();
+    for (runtime.workers) |*w| w.transport_override = mockExtractFixtureTransport;
+
+    try runtime.start();
+    while (runtime.control.phase_atomic.load(.acquire) != @intFromEnum(Phase.completed)) {
+        std.time.sleep(1 * std.time.ns_per_ms);
+    }
+    runtime.joinAll();
+
+    try std.testing.expectEqual(@as(u64, 3), runtime.counters.committed.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 2), runtime.counters.extract_matches.load(.acquire));
+
+    // Single worker => committed order equals ordinal order.
+    const rec0 = try runtime.spool.readRecord(0);
+    try std.testing.expect(rec0.extract_present);
+    try std.testing.expectEqualStrings("E1", rec0.extract[0..rec0.extract_length]);
+
+    const rec1 = try runtime.spool.readRecord(1);
+    try std.testing.expect(rec1.extract_present);
+    try std.testing.expectEqualStrings("E2", rec1.extract[0..rec1.extract_length]);
+
+    const rec2 = try runtime.spool.readRecord(2);
+    try std.testing.expect(!rec2.extract_present);
+    try std.testing.expectEqual(@as(u8, 0), rec2.extract_length);
+
+    // Fixed-record ledger invariants: 256-byte main records + 130-byte
+    // parallel extract slots.
+    const main_stat = try std.posix.fstat(runtime.spool.file.handle);
+    try std.testing.expectEqual(@as(u64, 4096 + 3 * 256), @as(u64, @intCast(main_stat.size)));
+    const ex_stat = try std.posix.fstat(runtime.spool.extract_file.handle);
+    try std.testing.expectEqual(@as(u64, 3 * @import("result_spool.zig").EXTRACT_ENTRY_SIZE), @as(u64, @intCast(ex_stat.size)));
+}
+
+test "ResultService: extracts survive paging, sorting, and ledger reads (spec 402)" {
+    const allocator = std.testing.allocator;
+    const attack_id: plan_mod.AttackId = 777;
+    var spool = try ResultSpool.init(allocator, null, attack_id, 3, null);
+    defer spool.deinit();
+
+    var env = ResultEnvelope{
+        .attack_id = attack_id,
+        .ordinal = 0,
+        .position_index = 0,
+        .payload_index = 0,
+        .payload_length = 1,
+        .payload_preview = [_]u8{0} ** 128,
+        .payload_preview_length = 1,
+        .payload_digest = [_]u8{1} ** 32,
+        .status = 500,
+        .response_body_length = 10,
+        .response_digest = [_]u8{2} ** 32,
+        .duration_ns = 100,
+        .response_truncated = false,
+        .outcome = .http,
+        .extract_present = true,
+        .extract_length = 6,
+    };
+    @memcpy(env.extract[0..6], "alpha1");
+    try spool.recordEnvelope(env);
+
+    env.ordinal = 1;
+    env.status = 200;
+    env.extract_present = false;
+    env.extract_length = 0;
+    try spool.recordEnvelope(env);
+
+    env.ordinal = 2;
+    env.status = 404;
+    env.extract_present = true;
+    env.extract_length = 6;
+    @memcpy(env.extract[0..6], "gamma2");
+    try spool.recordEnvelope(env);
+
+    var svc = try result_service_mod.ResultService.init(allocator, attack_id, spool);
+    defer svc.deinit();
+
+    // Sort by status ascending: record 1 (200), record 2 (404), record 0 (500).
+    svc.handleSortRequest(.{
+        .attack_id = attack_id,
+        .view_generation = 1,
+        .sort_key = .status,
+        .sort_direction = .ascending,
+    });
+    var sort_reply = svc.reply_channel.pop().?;
+    defer sort_reply.deinit(allocator);
+    try std.testing.expect(sort_reply == .sort_ready);
+
+    svc.handlePageRequest(.{
+        .attack_id = attack_id,
+        .view_generation = 1,
+        .first_row = 0,
+        .row_count = 10,
+    });
+    var page_reply = svc.reply_channel.pop().?;
+    defer page_reply.deinit(allocator);
+    switch (page_reply) {
+        .page => |p| {
+            try std.testing.expectEqual(@as(usize, 3), p.rows.len);
+            try std.testing.expectEqual(@as(u64, 1), p.rows[0].ordinal);
+            try std.testing.expect(!p.rows[0].extract_present);
+            try std.testing.expectEqual(@as(u64, 2), p.rows[1].ordinal);
+            try std.testing.expect(p.rows[1].extract_present);
+            try std.testing.expectEqualStrings("gamma2", p.rows[1].extractValue());
+            try std.testing.expectEqual(@as(u64, 0), p.rows[2].ordinal);
+            try std.testing.expect(p.rows[2].extract_present);
+            try std.testing.expectEqualStrings("alpha1", p.rows[2].extractValue());
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "controller: /extract validation preserves state and /chain start replays extracts" {
+    const allocator = std.testing.allocator;
+
+    var recorder = RequestRecorder.init(allocator);
+    defer recorder.deinit(allocator);
+    global_recorder = &recorder;
+    global_allocator = allocator;
+    defer {
+        global_recorder = null;
+        global_allocator = null;
+    }
+
+    var ctrl = try fuzzer_controller_mod.FuzzerController.init(allocator);
+    defer ctrl.deinit();
+    worker_mod.test_transport_override = mockExtractFixtureTransport;
+    defer worker_mod.test_transport_override = null;
+    ctrl.model.concurrency = 1;
+
+    // One marked position in the template.
+    const raw = "GET /v?q=\xC2\xA7q\xC2\xA7 HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    _ = ctrl.model.editor.document.buffer.deleteBefore(ctrl.model.editor.document.buffer.len());
+    try ctrl.model.editor.document.buffer.insert(raw);
+    ctrl.model.editor.document.revision +%= 1;
+    try ctrl.recompileTemplate(true);
+
+    // Invalid patterns fail at configuration time with a stable message and
+    // leave the existing pattern untouched.
+    try ctrl.setExtractPattern("value=\"([^\"]+)\"");
+    const before = ctrl.model.extract_pattern.?.patternSlice();
+    try std.testing.expectError(error.TooManyCaptureGroups, ctrl.setExtractPattern("(a)(b)"));
+    try std.testing.expectEqualStrings(before, ctrl.model.extract_pattern.?.patternSlice());
+    try std.testing.expect(ctrl.model.diagnostic != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctrl.model.diagnostic.?, "at most one capture group") != null);
+
+    // Clear and restore.
+    try ctrl.clearExtractPattern();
+    try std.testing.expect(ctrl.model.extract_pattern == null);
+    try ctrl.setExtractPattern("value=\"([^\"]+)\"");
+    try std.testing.expect(ctrl.model.extract_pattern != null);
+
+    try ctrl.setNumericRange(1, 3, 1);
+    try ctrl.startAttackWithStore(null);
+    var waited: usize = 0;
+    while (ctrl.model.state != .completed and waited < 5000) : (waited += 1) {
+        ctrl.tick();
+        std.time.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@import("model.zig").AttackState.completed, ctrl.model.state);
+    try std.testing.expectEqual(@as(u64, 3), ctrl.extractMatchCount());
+
+    // Dirty-draft chain start needs confirmation; decline leaves run intact.
+    ctrl.model.template_dirty = true;
+    try std.testing.expectError(error.NeedsConfirmation, ctrl.startChain(false));
+    try std.testing.expectEqual(@import("model.zig").ConfirmationKind.chain_start, ctrl.model.confirmation.?.kind);
+    try ctrl.handleConfirmation(false, null);
+    try std.testing.expect(ctrl.model.confirmation == null);
+    try std.testing.expectEqual(@import("model.zig").AttackState.completed, ctrl.model.state);
+
+    // Clean chain start promotes the 3 extracts into a new draft.
+    ctrl.model.template_dirty = false;
+    try ctrl.startChain(false);
+    try std.testing.expectEqual(@import("model.zig").AttackState.draft, ctrl.model.state);
+    try std.testing.expect(ctrl.model.runtime == null);
+    try std.testing.expect(ctrl.model.chain_source != null);
+    try std.testing.expectEqual(@as(u64, 1), ctrl.model.chain_source.?.source_attack_id);
+    try std.testing.expectEqual(@as(u64, 3), ctrl.model.chain_source.?.count());
+    try std.testing.expectEqual(@as(u8, 0), ctrl.model.chain_source.?.target_position);
+
+    var status_buf: [128]u8 = undefined;
+    const status = ctrl.formatChainStatus(&status_buf);
+    try std.testing.expect(std.mem.indexOf(u8, status, "attack #1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, status, "3 extracts") != null);
+    try std.testing.expect(std.mem.indexOf(u8, status, "position 1") != null);
+
+    // The chained source becomes the payload source of the next run and the
+    // plan length is exactly the extract count.
+    const requests_before = recorder.requests.items.len;
+    try ctrl.startAttackWithStore(null);
+    const runtime = ctrl.model.runtime.?;
+    try std.testing.expectEqual(@as(u64, 3), runtime.plan.total_jobs);
+    waited = 0;
+    while (ctrl.model.state != .completed and waited < 5000) : (waited += 1) {
+        ctrl.tick();
+        std.time.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@import("model.zig").AttackState.completed, ctrl.model.state);
+
+    var saw_e1 = false;
+    var saw_e2 = false;
+    var saw_e3 = false;
+    for (recorder.requests.items[requests_before..]) |wire| {
+        if (std.mem.indexOf(u8, wire, "q=E1 ") != null) saw_e1 = true;
+        if (std.mem.indexOf(u8, wire, "q=E2 ") != null) saw_e2 = true;
+        if (std.mem.indexOf(u8, wire, "q=E3 ") != null) saw_e3 = true;
+    }
+    try std.testing.expect(saw_e1 and saw_e2 and saw_e3);
+
+    // The chained source survives the new run until the draft is cleared.
+    try std.testing.expect(ctrl.model.chain_source != null);
+    try ctrl.cloneFromRaw("GET /other HTTP/1.1\r\nHost: localhost\r\n\r\n", null, true);
+    try std.testing.expect(ctrl.model.chain_source == null);
+    try std.testing.expectEqualStrings("Chain source: none", ctrl.formatChainStatus(&status_buf));
+}
+
+test "extract fuzz-smoke: 100k adversarial pattern/subject pairs stay bounded (spec 402)" {
+    const seed: u64 = 0x402_5EED;
+    std.debug.print("extract fuzz-smoke seed=0x{x}\n", .{seed});
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+
+    const pat_alphabet = "abcABC012()[]|*+?{}^$.\\\\\"',=_-:; ";
+    const subj_alphabet = "abcABC012()[]|*+?{}^$.\\\\\"',=_-:;\r\n\t\x00\xff\xc3\xa9";
+
+    var pat_buf: [48]u8 = undefined;
+    var subj_buf: [128]u8 = undefined;
+
+    for (0..100_000) |iter| {
+        const plen = rand.intRangeAtMost(usize, 0, pat_buf.len);
+        for (pat_buf[0..plen]) |*b| b.* = pat_alphabet[rand.uintLessThan(usize, pat_alphabet.len)];
+        const slen = rand.intRangeAtMost(usize, 0, subj_buf.len);
+        for (subj_buf[0..slen]) |*b| b.* = subj_alphabet[rand.uintLessThan(usize, subj_alphabet.len)];
+
+        const pattern = ExtractPattern.init(std.testing.allocator, pat_buf[0..plen]) catch continue;
+        _ = pattern.matchFirst(subj_buf[0..slen]);
+
+        // Progress marker keeps the seed context visible if a later step fails.
+        if (iter == 50_000) {
+            std.debug.print("extract fuzz-smoke seed=0x{x} mid=50000\n", .{seed});
+        }
+    }
+}
+
+test "controller: chained source mixes with payload slots in Pitchfork (spec 402)" {
+    const allocator = std.testing.allocator;
+
+    var recorder = RequestRecorder.init(allocator);
+    defer recorder.deinit(allocator);
+    global_recorder = &recorder;
+    global_allocator = allocator;
+    defer {
+        global_recorder = null;
+        global_allocator = null;
+    }
+
+    var ctrl = try fuzzer_controller_mod.FuzzerController.init(allocator);
+    defer ctrl.deinit();
+    worker_mod.test_transport_override = mockExtractFixtureTransport;
+    defer worker_mod.test_transport_override = null;
+    ctrl.model.concurrency = 1;
+
+    const raw = "GET /x?a=\xC2\xA7a\xC2\xA7&b=\xC2\xA7b\xC2\xA7 HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    _ = ctrl.model.editor.document.buffer.deleteBefore(ctrl.model.editor.document.buffer.len());
+    try ctrl.model.editor.document.buffer.insert(raw);
+    ctrl.model.editor.document.revision +%= 1;
+    try ctrl.recompileTemplate(true);
+    ctrl.model.attack_type = .pitchfork;
+
+    const chain_items = [_][]const u8{ "E1", "E2" };
+    ctrl.model.chain_source = .{
+        .source_attack_id = 9,
+        .target_position = 0,
+        .values = try MemorySource.init(allocator, &chain_items),
+    };
+
+    // /payloads arms the next empty position (slot 1), skipping the chained
+    // source already occupying position 0.
+    try ctrl.setNumericRange(1, 2, 1);
+    try std.testing.expect(ctrl.model.payload_slots[0] == null);
+    try std.testing.expect(ctrl.model.payload_slots[1] != null);
+
+    const before = recorder.requests.items.len;
+    try ctrl.startAttackWithStore(null);
+    const runtime = ctrl.model.runtime.?;
+    try std.testing.expectEqual(@as(u64, 2), runtime.plan.total_jobs);
+    try std.testing.expectEqual(@as(u64, 2), runtime.plan.counts[0]);
+    try std.testing.expectEqual(@as(u64, 2), runtime.plan.counts[1]);
+
+    var waited: usize = 0;
+    while (ctrl.model.state != .completed and waited < 5000) : (waited += 1) {
+        ctrl.tick();
+        std.time.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@import("model.zig").AttackState.completed, ctrl.model.state);
+
+    var saw_first = false;
+    var saw_second = false;
+    for (recorder.requests.items[before..]) |wire| {
+        if (std.mem.indexOf(u8, wire, "a=E1&b=1") != null) saw_first = true;
+        if (std.mem.indexOf(u8, wire, "a=E2&b=2") != null) saw_second = true;
+    }
+    try std.testing.expect(saw_first and saw_second);
+    try std.testing.expect(ctrl.model.chain_source != null);
+}

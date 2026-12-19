@@ -69,6 +69,10 @@ fn availFuzzer(ctx: ActionContext) bool {
     return ctx.workspace == .fuzzer;
 }
 
+fn availFuzzerChainStart(ctx: ActionContext) bool {
+    return ctx.workspace == .fuzzer and ctx.fuzzer_state == .completed;
+}
+
 fn availFuzzerIdle(ctx: ActionContext) bool {
     return ctx.workspace == .fuzzer and (ctx.fuzzer_state == .draft or ctx.fuzzer_state == .completed or ctx.fuzzer_state == .cancelled or ctx.fuzzer_state == .failed);
 }
@@ -372,6 +376,36 @@ pub const REGISTRY = [_]RegistryEntry{
         .usage = "/sort <column> [asc|desc]",
         .summary = "sort results table",
         .arity = .{ .range = .{ .min = 1, .max = 2 } },
+        .is_available = availFuzzer,
+        .shortcut = null,
+    },
+    .{
+        .id = .fuzzer_extract,
+        .sigil = '/',
+        .name = "extract",
+        .usage = "/extract [<pattern> | clear]",
+        .summary = "configure response extraction regex",
+        .arity = .{ .range = .{ .min = 0, .max = 16 } },
+        .is_available = availFuzzer,
+        .shortcut = null,
+    },
+    .{
+        .id = .fuzzer_chain_start,
+        .sigil = '/',
+        .name = "chain start",
+        .usage = "/chain start",
+        .summary = "chain extracted values into a new draft",
+        .arity = .{ .exact = 0 },
+        .is_available = availFuzzerChainStart,
+        .shortcut = null,
+    },
+    .{
+        .id = .fuzzer_chain_status,
+        .sigil = '/',
+        .name = "chain status",
+        .usage = "/chain status",
+        .summary = "show chained extract source",
+        .arity = .{ .exact = 0 },
         .is_available = availFuzzer,
         .shortcut = null,
     },

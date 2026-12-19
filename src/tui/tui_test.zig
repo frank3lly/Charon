@@ -942,3 +942,74 @@ test "Spec 403: compact 80x24 diff frame keeps textual gutters and header" {
     defer allocator.free(restored_plain);
     try std.testing.expect(std.mem.indexOf(u8, restored_plain, "2 RESPONSE") != null);
 }
+
+test "Spec 402: /extract validation, status, clear and /chain commands via App" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.setActiveTab(.fuzzer);
+    const ctrl = app.fuzzer_controller.?;
+
+    const none_res = app.executeAction(.{ .id = .fuzzer_extract });
+    try std.testing.expect(none_res == .ok);
+    try std.testing.expectEqualStrings("Extract: none", none_res.ok);
+
+    const set_res = app.executeAction(.{ .id = .fuzzer_extract, .args = &.{"value=\"([^\"]+)\""} });
+    try std.testing.expect(set_res == .ok);
+    try std.testing.expect(ctrl.model.extract_pattern != null);
+    try std.testing.expectEqualStrings("value=\"([^\"]+)\"", ctrl.model.extract_pattern.?.patternSlice());
+
+    const show_res = app.executeAction(.{ .id = .fuzzer_extract });
+    try std.testing.expect(show_res == .ok);
+    try std.testing.expect(std.mem.indexOf(u8, show_res.ok, "value=\"([^\"]+)\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, show_res.ok, "0 matches") != null);
+
+    // Invalid/unsupported pattern fails with a stable message and leaves the
+    // existing pattern untouched.
+    const bad_res = app.executeAction(.{ .id = .fuzzer_extract, .args = &.{"(a)(b)"} });
+    switch (bad_res) {
+        .err => |diag| try std.testing.expect(std.mem.indexOf(u8, diag.message, "at most one capture group") != null),
+        else => return error.ExpectedUsageError,
+    }
+    try std.testing.expectEqualStrings("value=\"([^\"]+)\"", ctrl.model.extract_pattern.?.patternSlice());
+
+    const unsupported = app.executeAction(.{ .id = .fuzzer_extract, .args = &.{"(?=abc)"} });
+    switch (unsupported) {
+        .err => |diag| try std.testing.expect(std.mem.indexOf(u8, diag.message, "unsupported construct") != null),
+        else => return error.ExpectedUsageError,
+    }
+    try std.testing.expectEqualStrings("value=\"([^\"]+)\"", ctrl.model.extract_pattern.?.patternSlice());
+
+    const clear_res = app.executeAction(.{ .id = .fuzzer_extract, .args = &.{"clear"} });
+    try std.testing.expect(clear_res == .ok);
+    try std.testing.expect(ctrl.model.extract_pattern == null);
+
+    const chain_status = app.executeAction(.{ .id = .fuzzer_chain_status });
+    try std.testing.expect(chain_status == .ok);
+    try std.testing.expectEqualStrings("Chain source: none", chain_status.ok);
+
+    // Chain start without a completed attack is refused with a message.
+    const chain_start = app.executeAction(.{ .id = .fuzzer_chain_start });
+    switch (chain_start) {
+        .err => |diag| try std.testing.expect(std.mem.indexOf(u8, diag.message, "completed attack") != null),
+        else => return error.ExpectedUsageError,
+    }
+
+    // The dock parser takes the /extract pattern verbatim (regex quotes and
+    // backslashes are not command syntax).
+    var scratch: [512]u8 = undefined;
+    const parsed = @import("command.zig").parseCommand("/extract value=\"([^\"]+)\"", app.getActionContext(), &scratch);
+    switch (parsed) {
+        .ok => |req| {
+            try std.testing.expectEqual(@import("command.zig").ActionId.fuzzer_extract, req.id);
+            try std.testing.expectEqual(@as(usize, 1), req.args.len);
+            try std.testing.expectEqualStrings("value=\"([^\"]+)\"", req.args[0]);
+        },
+        else => return error.ExpectedUsageError,
+    }
+    const parsed_esc = @import("command.zig").parseCommand("/extract token=([\\w-]+)", app.getActionContext(), &scratch);
+    switch (parsed_esc) {
+        .ok => |req| try std.testing.expectEqualStrings("token=([\\w-]+)", req.args[0]),
+        else => return error.ExpectedUsageError,
+    }
+}

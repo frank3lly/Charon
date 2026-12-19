@@ -2597,6 +2597,69 @@ pub const App = struct {
                 ctrl.cycleSort();
                 return .{ .ok = "Results sorted" };
             },
+            .fuzzer_extract => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                if (request.args.len == 0) {
+                    if (ctrl.model.extract_pattern) |*pat| {
+                        const msg = std.fmt.bufPrint(&self.diag_msg_buf, "Extract: {s} ({d} matches)", .{
+                            pat.patternSlice(),
+                            ctrl.extractMatchCount(),
+                        }) catch "Extract: active";
+                        return .{ .ok = msg };
+                    }
+                    return .{ .ok = "Extract: none" };
+                }
+                if (request.args.len == 1 and std.mem.eql(u8, request.args[0], "clear")) {
+                    ctrl.clearExtractPattern() catch |err| {
+                        const msg = if (ctrl.model.diagnostic) |d| d else @errorName(err);
+                        return .{ .err = .{ .message = msg } };
+                    };
+                    return .{ .ok = "Extract cleared" };
+                }
+                var pat_buf: [256]u8 = undefined;
+                var pat_len: usize = 0;
+                for (request.args, 0..) |arg, i| {
+                    if (i > 0) {
+                        if (pat_len >= pat_buf.len) return .{ .err = .{ .message = "extract pattern exceeds 128 bytes" } };
+                        pat_buf[pat_len] = ' ';
+                        pat_len += 1;
+                    }
+                    if (pat_len + arg.len > pat_buf.len) {
+                        return .{ .err = .{ .message = "extract pattern exceeds 128 bytes" } };
+                    }
+                    @memcpy(pat_buf[pat_len .. pat_len + arg.len], arg);
+                    pat_len += arg.len;
+                }
+                ctrl.setExtractPattern(pat_buf[0..pat_len]) catch |err| {
+                    const msg = if (ctrl.model.diagnostic) |d| d else @errorName(err);
+                    return .{ .err = .{ .message = msg } };
+                };
+                const msg = std.fmt.bufPrint(&self.diag_msg_buf, "Extract: {s}", .{ctrl.model.extract_pattern.?.patternSlice()}) catch "Extract pattern set";
+                return .{ .ok = msg };
+            },
+            .fuzzer_chain_start => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                ctrl.startChain(false) catch |err| {
+                    if (err == error.NeedsConfirmation) {
+                        if (ctrl.model.confirmation) |conf| {
+                            self.confirmation_modal = .{
+                                .prompt = conf.prompt,
+                                .action = .fuzzer_chain_start,
+                            };
+                            return .{ .needs_confirmation = self.confirmation_modal.? };
+                        }
+                    }
+                    const msg = if (ctrl.model.diagnostic) |d| d else @errorName(err);
+                    return .{ .err = .{ .message = msg } };
+                };
+                const count: u64 = if (ctrl.model.chain_source) |*ch| ch.count() else 0;
+                const msg = std.fmt.bufPrint(&self.diag_msg_buf, "Chained draft: {d} extracts", .{count}) catch "Chained draft created";
+                return .{ .ok = msg };
+            },
+            .fuzzer_chain_status => {
+                const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                return .{ .ok = ctrl.formatChainStatus(&self.diag_msg_buf) };
+            },
         }
     }
 
@@ -2948,7 +3011,7 @@ pub const App = struct {
                             self.status_message = "Cloned to Fuzzer";
                         }
                     },
-                    .fuzzer_mark_position, .fuzzer_clear_positions, .fuzzer_start => {
+                    .fuzzer_mark_position, .fuzzer_clear_positions, .fuzzer_start, .fuzzer_chain_start => {
                         if (self.fuzzer_controller) |ctrl| {
                             ctrl.handleConfirmation(true, self.session_store) catch |err| {
                                 self.status_message = if (ctrl.model.diagnostic) |d| d else @errorName(err);
@@ -2958,7 +3021,7 @@ pub const App = struct {
                     else => {},
                 }
             } else {
-                if (conf.action == .fuzzer_open_from_proxy or conf.action == .fuzzer_mark_position or conf.action == .fuzzer_clear_positions or conf.action == .fuzzer_start) {
+                if (conf.action == .fuzzer_open_from_proxy or conf.action == .fuzzer_mark_position or conf.action == .fuzzer_clear_positions or conf.action == .fuzzer_start or conf.action == .fuzzer_chain_start) {
                     if (self.fuzzer_controller) |ctrl| {
                         ctrl.handleConfirmation(false, self.session_store) catch {};
                     }

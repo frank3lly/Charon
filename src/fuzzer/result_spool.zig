@@ -1,6 +1,7 @@
 const std = @import("std");
 const result_mod = @import("result.zig");
 const result_ring_mod = @import("result_ring.zig");
+const extract_mod = @import("extract.zig");
 
 pub const AttackId = result_mod.AttackId;
 pub const ResultError = result_mod.ResultError;
@@ -9,6 +10,8 @@ pub const Record = result_mod.Record;
 pub const DiffKind = result_mod.DiffKind;
 pub const classifyDiff = result_mod.classifyDiff;
 pub const BaselineHttp = result_ring_mod.BaselineHttp;
+
+pub const EXTRACT_ENTRY_SIZE: usize = 2 + extract_mod.max_extract_bytes;
 
 pub const SpoolHeader = struct {
     pub const MAGIC = "CHARONR1";
@@ -96,6 +99,10 @@ pub const ResultSpool = struct {
     baseline_http: ?BaselineHttp,
     file_path: []u8,
     file: std.fs.File,
+    /// Spec 402: parallel fixed-slot extract ledger, keyed by committed
+    /// record index (same ordering as the 256-byte main record file).
+    extract_path: []u8,
+    extract_file: std.fs.File,
     bitmap: []u8,
     capture_envelopes: bool = false,
     envelopes: std.ArrayList(ResultEnvelope),
@@ -176,6 +183,28 @@ pub const ResultSpool = struct {
             written += n;
         }
 
+        // Spec 402: parallel fixed-slot extract ledger. Created with the
+        // same 0600/exclusive/no-follow rules and unlinked on deinit.
+        const extract_path = std.fmt.allocPrint(
+            allocator,
+            "{s}/charon-fuzzer-{d}-{d}.extracts.tmp",
+            .{ base_dir, pid, attack_id },
+        ) catch return error.OutOfMemory;
+        errdefer allocator.free(extract_path);
+        const extract_fd = std.posix.open(extract_path, flags, 0o600) catch |err| switch (err) {
+            error.PathAlreadyExists => return error.PathAlreadyExists,
+            error.SymLinkLoop => return error.ResultSpoolCorrupt,
+            error.AccessDenied => return error.AccessDenied,
+            error.ProcessFdQuotaExceeded => return error.ProcessFdQuotaExceeded,
+            error.SystemFdQuotaExceeded => return error.SystemFdQuotaExceeded,
+            else => return error.Unexpected,
+        };
+        errdefer {
+            std.posix.close(extract_fd);
+            std.fs.deleteFileAbsolute(extract_path) catch {};
+        }
+        const extract_file = std.fs.File{ .handle = extract_fd };
+
         const spool = allocator.create(ResultSpool) catch return error.OutOfMemory;
         spool.* = .{
             .allocator = allocator,
@@ -184,6 +213,8 @@ pub const ResultSpool = struct {
             .baseline_http = baseline_http,
             .file_path = path,
             .file = file,
+            .extract_path = extract_path,
+            .extract_file = extract_file,
             .bitmap = bitmap,
             .capture_envelopes = capture_envelopes,
             .envelopes = std.ArrayList(ResultEnvelope).init(allocator),
@@ -274,6 +305,28 @@ pub const ResultSpool = struct {
             written += n;
         }
 
+        // Spec 402: append the fixed-slot extract entry at the same
+        // committed index; main record layout stays exactly 256 bytes.
+        var ex_buf: [EXTRACT_ENTRY_SIZE]u8 = [_]u8{0} ** EXTRACT_ENTRY_SIZE;
+        if (env.extract_present) {
+            ex_buf[0] = 1;
+            const ex_len: usize = @min(@as(usize, env.extract_length), extract_mod.max_extract_bytes);
+            ex_buf[1] = @intCast(ex_len);
+            if (ex_len > 0) @memcpy(ex_buf[2 .. 2 + ex_len], env.extract[0..ex_len]);
+        }
+        const ex_offset = self.records_committed * EXTRACT_ENTRY_SIZE;
+        var ex_written: usize = 0;
+        while (ex_written < EXTRACT_ENTRY_SIZE) {
+            const n = std.posix.pwrite(self.extract_file.handle, ex_buf[ex_written..], ex_offset + ex_written) catch |err| switch (err) {
+                error.DiskQuota => return error.DiskQuota,
+                error.NoSpaceLeft => return error.NoSpaceLeft,
+                error.InputOutput => return error.InputOutput,
+                else => return error.Unexpected,
+            };
+            if (n == 0) return error.NoSpaceLeft;
+            ex_written += n;
+        }
+
         self.bitmap[byte_idx] |= bit_mask;
         self.records_committed += 1;
 
@@ -300,6 +353,12 @@ pub const ResultSpool = struct {
             error.InputOutput => return error.InputOutput,
             else => return error.Unexpected,
         };
+        std.posix.fsync(self.extract_file.handle) catch |err| switch (err) {
+            error.DiskQuota => return error.DiskQuota,
+            error.NoSpaceLeft => return error.NoSpaceLeft,
+            error.InputOutput => return error.InputOutput,
+            else => return error.Unexpected,
+        };
     }
 
     pub fn readRecord(self: *const ResultSpool, record_index: u64) ResultError!Record {
@@ -319,12 +378,41 @@ pub const ResultSpool = struct {
             bytes_read += n;
         }
 
-        return try Record.decode(&buf);
+        var rec = try Record.decode(&buf);
+
+        // Spec 402: attach the extract slot. A missing/short extract ledger
+        // (e.g. direct record writers such as the scale test) reads as no
+        // extract; a partial or invalid entry is corruption.
+        const ex_offset = record_index * EXTRACT_ENTRY_SIZE;
+        var ex_buf: [EXTRACT_ENTRY_SIZE]u8 = undefined;
+        var ex_read: usize = 0;
+        while (ex_read < EXTRACT_ENTRY_SIZE) {
+            const n = std.posix.pread(self.extract_file.handle, ex_buf[ex_read..], ex_offset + ex_read) catch |err| switch (err) {
+                error.InputOutput => return error.InputOutput,
+                else => return error.Unexpected,
+            };
+            if (n == 0) {
+                if (ex_read == 0) return rec;
+                return error.ResultSpoolCorrupt;
+            }
+            ex_read += n;
+        }
+        if (ex_buf[0] > 1) return error.ResultSpoolCorrupt;
+        const ex_len: usize = ex_buf[1];
+        if (ex_len > extract_mod.max_extract_bytes) return error.ResultSpoolCorrupt;
+        if (ex_buf[0] == 0 and ex_len != 0) return error.ResultSpoolCorrupt;
+        rec.extract_present = ex_buf[0] == 1;
+        rec.extract_length = @intCast(ex_len);
+        if (ex_len > 0) @memcpy(rec.extract[0..ex_len], ex_buf[2 .. 2 + ex_len]);
+        return rec;
     }
 
     pub fn deinit(self: *ResultSpool) void {
         self.file.close();
         std.fs.deleteFileAbsolute(self.file_path) catch {};
+        self.extract_file.close();
+        std.fs.deleteFileAbsolute(self.extract_path) catch {};
+        self.allocator.free(self.extract_path);
         self.allocator.free(self.file_path);
         self.allocator.free(self.bitmap);
         self.envelopes.deinit();

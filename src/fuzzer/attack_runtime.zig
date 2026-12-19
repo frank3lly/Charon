@@ -36,6 +36,8 @@ pub const Counters = struct {
     committed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     workers_exited: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     producer_done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Spec 402: per-run count of results carrying an extract.
+    extract_matches: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 };
 
 pub const AttackRuntime = struct {

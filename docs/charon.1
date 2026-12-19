@@ -143,6 +143,29 @@ once per marker position to arm each slot in order; the Payload Configuration pa
 .PP
 Automatic redirects, import, and plugins are not available in this build.
 .PP
+Response extraction and chained attacks:
+.TP
+.BI "/extract " "<pattern>"
+Compile a bounded one-capture-group regular expression (maximum 128 bytes) for
+worker-side matching over each fuzz response. The Results table gains an Extract
+column; each captured value is stored in a parallel fixed-slot ledger.
+.TP
+.B "/extract clear"
+Remove the active extraction pattern.
+.TP
+.B "/extract"
+Show the active pattern and the current run's match count.
+.TP
+.B "/chain start"
+Available after a completed attack with at least one extracted value. Promotes
+the run's extracts into an in-memory payload source on a new draft from the same
+template (bounded at 100,000 values) and records the source attack. Overwriting a
+dirty draft requires confirmation. Chained sources mix with normal payloads in
+Pitchfork and Cluster Bomb runs.
+.TP
+.B "/chain status"
+Show the chained source attack, extract count, and target position.
+.PP
 Results are spooled out-of-core to temporary disk storage and support multi-criteria external merge sorting,
 instant pagination, payload filtering, and JSONL/CSV export.
 .SH CONFIGURATION

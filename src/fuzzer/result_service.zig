@@ -362,6 +362,9 @@ pub const ResultService = struct {
                             } else {
                                 _ = runtime.counters.failed.fetchAdd(1, .release);
                             }
+                            if (env.extract_present) {
+                                _ = runtime.counters.extract_matches.fetchAdd(1, .release);
+                            }
 
                             var stored = true;
                             self.spool.recordEnvelope(env) catch |err| {
@@ -439,6 +442,9 @@ pub const ResultService = struct {
                         switch (msg) {
                             .fuzz => |env| {
                                 _ = runtime.counters.finished.fetchAdd(1, .release);
+                                if (env.extract_present) {
+                                    _ = runtime.counters.extract_matches.fetchAdd(1, .release);
+                                }
                                 self.spool.recordEnvelope(env) catch |err| {
                                     self.publishError(env.attack_id, err);
                                     runtime.failAttack();

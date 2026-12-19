@@ -1,6 +1,7 @@
 const std = @import("std");
 const Editor = @import("../tui/editor/mod.zig").Editor;
 const checkEligibility = @import("../tui/editor/mod.zig").checkEligibility;
+const extract_mod = @import("extract.zig");
 
 pub const AttackId = u64;
 
@@ -142,7 +143,7 @@ pub const FuzzerWorkspaceError = error{
     /// confirmation is already staged on the model.
     NeedsConfirmation,
 } || TemplateError || PayloadError || AttackError || ResultError ||
-    std.mem.Allocator.Error;
+    extract_mod.ExtractError || std.mem.Allocator.Error;
 
 pub const AttackRuntime = @import("attack_runtime.zig").AttackRuntime;
 
@@ -196,6 +197,26 @@ pub const ConfirmationKind = enum {
     /// Spec 401 §3.3: cluster bomb between the confirm threshold and the
     /// hard cap must display the exact total and be accepted explicitly.
     cluster_bomb_confirm,
+    /// Spec 402 §3.3: chain start overwrites a dirty draft only on confirm.
+    chain_start,
+};
+
+/// Spec 402: upper bound on chained payload values promoted from a run.
+pub const max_chain_values: usize = 100_000;
+
+pub const ChainSource = struct {
+    source_attack_id: AttackId,
+    /// Position slot the chained values fill (0 = first position).
+    target_position: u8 = 0,
+    values: payload_mod.MemorySource,
+
+    pub fn count(self: *const ChainSource) u64 {
+        return self.values.count();
+    }
+
+    pub fn deinit(self: *ChainSource, allocator: std.mem.Allocator) void {
+        self.values.deinit(allocator);
+    }
 };
 
 pub const Confirmation = struct {
@@ -221,6 +242,12 @@ pub const FuzzerModel = struct {
     /// Set by the confirmation flow so the retried `/start` passes the
     /// cluster-bomb gate; cleared once the attack is created.
     cluster_bomb_confirmed: bool = false,
+    /// Spec 402 §3.1: optional single-group extract pattern compiled at
+    /// configuration time and copied into each attack plan.
+    extract_pattern: ?extract_mod.ExtractPattern = null,
+    /// Spec 402 §3.3: extracted values promoted from a completed run and
+    /// installed as an in-memory payload source until the draft is cleared.
+    chain_source: ?ChainSource = null,
     concurrency: u8,
     delay_ms: u32,
     request_timeout_ms: u32,
@@ -270,6 +297,10 @@ pub const FuzzerModel = struct {
                 cfg.deinit(self.allocator);
                 slot.* = null;
             }
+        }
+        if (self.chain_source) |*chain| {
+            chain.deinit(self.allocator);
+            self.chain_source = null;
         }
         if (self.diagnostic) |d| self.allocator.free(d);
         self.results.deinit();
