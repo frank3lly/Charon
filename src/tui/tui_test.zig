@@ -1437,3 +1437,44 @@ test "Spec 406: plugin command appears in dock with PLUGIN label, runs, help wor
     try std.testing.expect(std.mem.indexOf(u8, plain, "Plugins 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "logger: dropped request") != null);
 }
+
+test "Spec 407: telemetry and history show negotiated TLS/ALPN truth and H2 badge" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.terminal.cols = 140;
+    app.terminal.rows = 40;
+
+    var ev = Event.init();
+    ev.id = 5;
+    ev.timestamp_ns = 1;
+    ev.setMethod("GET");
+    ev.setHost("example.com");
+    ev.setPath("/h2");
+    ev.status = 200;
+    ev.alpn = .h2;
+    ev.tls_version = .tls12;
+    ev.h2_badge = .h2;
+    try app.upsertEvent(ev);
+
+    const frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(frame);
+    const plain = try stripAnsiAlloc(allocator, frame);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "TLS 1.2 h2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "TLS 1.3") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "H2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "H2 example.com") != null);
+
+    // H2-only error badge is textual as well.
+    app.events.clearRetainingCapacity();
+    ev.id = 6;
+    ev.status = 502;
+    ev.h2_badge = .h2_only;
+    try app.upsertEvent(ev);
+    const frame2 = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(frame2);
+    const plain2 = try stripAnsiAlloc(allocator, frame2);
+    defer allocator.free(plain2);
+    try std.testing.expect(std.mem.indexOf(u8, plain2, "H2-only") != null);
+}

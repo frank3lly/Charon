@@ -67,6 +67,7 @@ pub fn serializeUpstreamRequest(
 }
 
 pub const ConnectHandler = @import("connect.zig").ConnectHandler;
+const connect_mod = @import("connect.zig");
 
 pub fn sendBadGateway(target: anytype, message: []const u8) void {
     var buf: [512]u8 = undefined;
@@ -215,6 +216,84 @@ fn failConnection(listener: anytype, conn: anytype, message: []const u8) void {
     listener.closeConnection(conn);
 }
 
+fn tagH2PriorKnowledge(conn: anytype, event_ring: anytype) void {
+    if (conn.h2_prior_tagged) return;
+    conn.h2_prior_tagged = true;
+    if (conn.has_current_event) {
+        conn.current_event.alpn = .none;
+        conn.current_event.h2_badge = .h2_prior_knowledge;
+        event_ring.publish(conn.current_event);
+    }
+}
+
+fn scanTunnelPreface(conn: anytype, chunk: []const u8, event_ring: anytype) void {
+    if (conn.h2_tunnel_scanned or chunk.len == 0) return;
+    const preface = connect_mod.H2_PREFACE;
+    var i: usize = 0;
+    while (i < chunk.len) : (i += 1) {
+        if (conn.h2_tunnel_scan_len >= preface.len) break;
+        if (chunk[i] != preface[conn.h2_tunnel_scan_len]) {
+            conn.h2_tunnel_scanned = true;
+            return;
+        }
+        conn.h2_tunnel_scan_len += 1;
+        if (conn.h2_tunnel_scan_len == preface.len) {
+            conn.h2_tunnel_scanned = true;
+            tagH2PriorKnowledge(conn, event_ring);
+            return;
+        }
+    }
+}
+
+fn failH2Only(
+    listener: anytype,
+    conn: anytype,
+    session_store: ?*@import("../session/store.zig").SessionStore,
+    event_ring: anytype,
+) void {
+    if (conn.in_scope and conn.has_current_event) {
+        conn.current_event.h2_badge = .h2_only;
+        conn.current_event.status = 502;
+        conn.current_event.state = .failed;
+        conn.current_event.duration_ns = @intCast(@max(0, std.time.nanoTimestamp() - conn.current_event.timestamp_ns));
+        if (session_store) |store| {
+            store.setError(conn.current_event.id, "h2-only") catch {};
+            if (store.getMut(conn.current_event.id)) |rec| {
+                rec.status = 502;
+                rec.alpn = conn.current_event.alpn;
+                rec.tls_version = conn.current_event.tls_version;
+                rec.h2_badge = .h2_only;
+            }
+        }
+        event_ring.publish(conn.current_event);
+    }
+    sendBadGateway(conn, "Upstream is HTTP/2-only (h2-only); force browser HTTP/1.1 (chrome://flags)");
+    listener.closeConnection(conn);
+}
+
+fn handleUpstreamFailure(
+    listener: anytype,
+    conn: anytype,
+    session_store: ?*@import("../session/store.zig").SessionStore,
+    event_ring: anytype,
+    message: []const u8,
+) void {
+    if (conn.upstream_alpn == .h2 and !conn.h2_retry_attempted) {
+        ConnectHandler.startH2Fallback(conn, conn.arena.allocator()) catch |err| {
+            std.log.warn("H2 fallback failed on conn #{d}: {}", .{ conn.id, err });
+            failH2Only(listener, conn, session_store, event_ring);
+        };
+        if (conn.state == .tls_handshake_upstream) return;
+        failH2Only(listener, conn, session_store, event_ring);
+        return;
+    }
+    if (conn.h2_retry_attempted or conn.upstream_h1_only) {
+        failH2Only(listener, conn, session_store, event_ring);
+        return;
+    }
+    failConnection(listener, conn, message);
+}
+
 fn forwardUncaptured(listener: anytype, conn: anytype, request: Request, target: UpstreamTarget) void {
     conn.in_scope = false;
     conn.has_current_event = false;
@@ -293,6 +372,7 @@ pub fn processConnection(
                     return;
                 }
                 conn.tunnel_to_upstream_len = n;
+                scanTunnelPreface(conn, conn.tunnel_to_upstream[0..n], event_ring);
             }
         }
 
@@ -410,6 +490,48 @@ pub fn processConnection(
     }
 
     if (conn.state == .connect_received) {
+        // Spec 407: detect plaintext HTTP/2 prior-knowledge preface on an
+        // in-scope CONNECT before attempting TLS MITM; tunnel it raw.
+        if (conn.buf_len == 0) {
+            const peeked = std.posix.recv(conn.client_fd, &conn.buf, std.posix.MSG.PEEK) catch |err| switch (err) {
+                error.WouldBlock => return,
+                else => {
+                    listener.closeConnection(conn);
+                    return;
+                },
+            };
+            if (peeked == 0) {
+                listener.closeConnection(conn);
+                return;
+            }
+            conn.buf_len = peeked;
+        }
+        if (ConnectHandler.isH2PrefacePrefix(conn.buf[0..conn.buf_len])) {
+            if (conn.buf_len < connect_mod.H2_PREFACE.len) {
+                const peeked = std.posix.recv(conn.client_fd, &conn.buf, std.posix.MSG.PEEK) catch |err| switch (err) {
+                    error.WouldBlock => return,
+                    else => {
+                        listener.closeConnection(conn);
+                        return;
+                    },
+                };
+                if (peeked == 0) {
+                    listener.closeConnection(conn);
+                    return;
+                }
+                conn.buf_len = peeked;
+                if (conn.buf_len < connect_mod.H2_PREFACE.len) return;
+            }
+            if (ConnectHandler.isH2Preface(conn.buf[0..conn.buf_len])) {
+                ConnectHandler.startH2PriorKnowledgeTunnel(conn, conn.arena.allocator()) catch |err| {
+                    std.log.warn("Prior-knowledge H2 tunnel setup failed on conn #{d}: {}", .{ conn.id, err });
+                    failConnection(listener, conn, "Upstream connect failed");
+                    return;
+                };
+                tagH2PriorKnowledge(conn, event_ring);
+                return;
+            }
+        }
         _ = ConnectHandler.tryInitServerTls(conn, conn.arena.allocator()) catch |err| {
             std.log.warn("Failed to initialize downstream TLS on conn #{d}: {}", .{ conn.id, err });
             listener.closeConnection(conn);
@@ -430,7 +552,7 @@ pub fn processConnection(
     if (conn.state == .tls_handshake_upstream) {
         const done = ConnectHandler.advanceUpstreamHandshake(conn) catch |err| {
             std.log.warn("Upstream TLS handshake failed on conn #{d}: {}", .{ conn.id, err });
-            failConnection(listener, conn, "Upstream TLS handshake failed");
+            handleUpstreamFailure(listener, conn, session_store, event_ring, "Upstream TLS handshake failed");
             return;
         };
         if (!done) return;
@@ -439,7 +561,7 @@ pub fn processConnection(
     if (conn.state == .forwarding_to_upstream) {
         const complete = writeUpstream(conn) catch |err| {
             std.log.warn("Upstream write failed on conn #{d}: {}", .{ conn.id, err });
-            failConnection(listener, conn, "Upstream write failed");
+            handleUpstreamFailure(listener, conn, session_store, event_ring, "Upstream write failed");
             return;
         };
         if (complete) {
@@ -453,17 +575,39 @@ pub fn processConnection(
     if (conn.state == .reading_response) {
         const result = readUpstream(conn) catch |err| {
             std.log.warn("Upstream read failed on conn #{d}: {}", .{ conn.id, err });
-            failConnection(listener, conn, "Upstream response exceeded the Stage 100 capture limit");
+            const h2_ctx = conn.upstream_alpn == .h2 or conn.h2_retry_attempted or conn.upstream_h1_only;
+            if (h2_ctx) {
+                handleUpstreamFailure(listener, conn, session_store, event_ring, "Upstream read failed");
+            } else {
+                failConnection(listener, conn, "Upstream response exceeded the Stage 100 capture limit");
+            }
             return;
         };
         if (result.bytes == 0 and !result.eof) return;
 
         var parser = @import("../http/response_parser.zig").ResponseParser.init();
         parser.no_body = conn.request_is_head;
-        const maybe_response = if (result.eof)
-            parser.parseEof(conn.buf[0..conn.buf_len]) catch null
-        else
-            parser.parse(conn.buf[0..conn.buf_len]) catch null;
+        var parse_failed = false;
+        const maybe_response = blk: {
+            if (result.eof) {
+                break :blk parser.parseEof(conn.buf[0..conn.buf_len]) catch {
+                    parse_failed = true;
+                    break :blk null;
+                };
+            }
+            break :blk parser.parse(conn.buf[0..conn.buf_len]) catch {
+                parse_failed = true;
+                break :blk null;
+            };
+        };
+
+        if (maybe_response == null) {
+            const h2_ctx = conn.upstream_alpn == .h2 or conn.h2_retry_attempted or conn.upstream_h1_only;
+            if (result.eof or (parse_failed and h2_ctx)) {
+                handleUpstreamFailure(listener, conn, session_store, event_ring, "Incomplete upstream response");
+            }
+            return;
+        }
 
         if (maybe_response) |parsed_response| {
             var response = parsed_response;
@@ -557,8 +701,6 @@ pub fn processConnection(
                 // Out-of-scope Set-Cookie headers are ignored and counted.
                 if (cookies) |jar| jar.noteOutOfScopeResponse(response.raw);
             }
-        } else if (result.eof) {
-            failConnection(listener, conn, "Incomplete upstream response");
         }
         return;
     }
@@ -639,6 +781,7 @@ pub fn processConnection(
             };
             conn.upstream_fd = upstream_sock;
             conn.upstream_addr = address;
+            conn.setTargetHost(authority.host, authority.port);
 
             const resp = "HTTP/1.1 200 Connection Established\r\nProxy-Agent: Charon/0.1.0\r\n\r\n";
             _ = std.posix.write(conn.client_fd, resp) catch |err| switch (err) {
@@ -655,7 +798,19 @@ pub fn processConnection(
             conn.state = .tunneling;
             conn.in_scope = false;
             conn.is_tls = false;
-            conn.has_current_event = false;
+            // Retain the tunnel summary so prior-knowledge H2 preface can tag
+            // it when the first client bytes arrive.
+            var tunnel_event = @import("../event/event.zig").Event.init();
+            tunnel_event.id = conn.id;
+            tunnel_event.timestamp_ns = std.time.nanoTimestamp();
+            tunnel_event.setMethod(request.request_line.raw_method);
+            tunnel_event.setHost(authority.host);
+            tunnel_event.setPath(request.request_line.target);
+            tunnel_event.direction = .request;
+            tunnel_event.state = .intercepted;
+            tunnel_event.status = 200;
+            conn.current_event = tunnel_event;
+            conn.has_current_event = true;
             return;
         }
 
@@ -678,6 +833,8 @@ pub fn processConnection(
         };
         discardPeekedBytes(conn.client_fd, request_len);
         conn.in_scope = true;
+        conn.current_event = event;
+        conn.has_current_event = true;
         event_ring.publish(event);
         return;
     }
@@ -746,8 +903,17 @@ pub fn processConnection(
     event.direction = .request;
     event.state = .passthrough;
     event.req_body_len = request.body.len;
+    event.alpn = conn.upstream_alpn;
+    event.tls_version = if (conn.upstream_tls_version != .unknown)
+        conn.upstream_tls_version
+    else
+        conn.downstream_tls_version;
+    if (conn.upstream_alpn == .h2) event.h2_badge = .h2;
     if (request.getHeader("Content-Type")) |ct| {
         event.setContentType(ct);
+    }
+    if (session_store) |store| {
+        store.setProtocol(exchange_id, event.alpn, event.tls_version, event.h2_badge) catch {};
     }
     event_ring.publish(event);
 

@@ -74,6 +74,7 @@ pub fn main() !void {
     coord.tls_global_initialized = true;
 
     Charon.proxy.ConnectHandler.init(&cert_forge);
+    Charon.proxy.ConnectHandler.setUpstreamVerify(loaded.config.tls.upstream_verify);
 
     // 3. Initialize Session Store & Intercept Controller
     var session_store = try Charon.session.SessionStore.init(allocator, .{
@@ -264,6 +265,7 @@ pub fn main() !void {
                     plugin_registry.reload(tui_app.config.plugins, reload_config_dir);
                     tui_app.scope.deinit();
                     tui_app.scope = app_scope;
+                    Charon.proxy.ConnectHandler.setUpstreamVerify(tui_app.config.tls.upstream_verify);
                     tui_app.status_message = "Configuration reloaded";
                 },
                 .err => |msg| {

@@ -1,7 +1,11 @@
 const std = @import("std");
 const owned_request = @import("../http/owned_request.zig");
+const event_mod = @import("../event/event.zig");
 pub const Scheme = owned_request.Scheme;
 pub const OwnedRequest = owned_request.OwnedRequest;
+pub const Alpn = event_mod.Alpn;
+pub const TlsVersion = event_mod.TlsVersion;
+pub const H2Badge = event_mod.H2Badge;
 
 pub const ExchangeId = u64;
 
@@ -40,6 +44,10 @@ pub const CapturedExchange = struct {
     /// Spec 405: origin marker distinguishing imported HAR exchanges from
     /// proxy-captured traffic.
     origin: ExchangeOrigin = .proxy,
+    /// Spec 407: negotiated protocol truth and H2 badge state.
+    alpn: Alpn = .none,
+    tls_version: TlsVersion = .unknown,
+    h2_badge: H2Badge = .none,
 
     pub fn clone(self: *const CapturedExchange, allocator: std.mem.Allocator) !CapturedExchange {
         const host_copy = try allocator.dupe(u8, self.host);
@@ -73,6 +81,9 @@ pub const CapturedExchange = struct {
             .error_text = err_copy,
             .modified = self.modified,
             .origin = self.origin,
+            .alpn = self.alpn,
+            .tls_version = self.tls_version,
+            .h2_badge = self.h2_badge,
         };
     }
 

@@ -6,11 +6,80 @@ const tls = @import("../tls/mod.zig");
 const crypto = @import("../crypto/mod.zig");
 
 /// Handles HTTP CONNECT requests to bridge plaintext proxying into TLS MITM interception.
+pub const H2_PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
 pub const ConnectHandler = struct {
     pub var global_forge: ?*crypto.CertificateForge = null;
+    pub var global_upstream_verify: bool = true;
+
+    const H2CacheEntry = struct {
+        key: [160]u8 = undefined,
+        key_len: u16 = 0,
+        h1_only: bool = false,
+    };
+    const H2_CACHE_MAX: usize = 64;
+    var h2_cache: [H2_CACHE_MAX]H2CacheEntry = undefined;
+    var h2_cache_len: usize = 0;
+    var h2_cache_next: usize = 0;
 
     pub fn init(f: *crypto.CertificateForge) void {
         global_forge = f;
+    }
+
+    pub fn setUpstreamVerify(enabled: bool) void {
+        global_upstream_verify = enabled;
+    }
+
+    pub fn isH2PrefacePrefix(buf: []const u8) bool {
+        if (buf.len == 0) return false;
+        const n = @min(buf.len, H2_PREFACE.len);
+        return std.mem.eql(u8, buf[0..n], H2_PREFACE[0..n]);
+    }
+
+    pub fn isH2Preface(buf: []const u8) bool {
+        return buf.len >= H2_PREFACE.len and std.mem.eql(u8, buf[0..H2_PREFACE.len], H2_PREFACE);
+    }
+
+    fn cacheKey(host: []const u8, port: u16, buf: *[160]u8) []const u8 {
+        return std.fmt.bufPrint(buf, "{s}:{d}", .{ host, port }) catch host[0..@min(host.len, buf.len)];
+    }
+
+    pub fn markH1Only(host: []const u8, port: u16) void {
+        var key_buf: [160]u8 = undefined;
+        const key = cacheKey(host, port, &key_buf);
+        for (h2_cache[0..h2_cache_len], 0..) |entry, i| {
+            if (entry.key_len == key.len and std.mem.eql(u8, entry.key[0..entry.key_len], key)) {
+                h2_cache[i].h1_only = true;
+                return;
+            }
+        }
+        var idx: usize = undefined;
+        if (h2_cache_len < H2_CACHE_MAX) {
+            idx = h2_cache_len;
+            h2_cache_len += 1;
+        } else {
+            idx = h2_cache_next;
+            h2_cache_next = (h2_cache_next + 1) % H2_CACHE_MAX;
+        }
+        @memcpy(h2_cache[idx].key[0..key.len], key);
+        h2_cache[idx].key_len = @intCast(key.len);
+        h2_cache[idx].h1_only = true;
+    }
+
+    pub fn isH1OnlyCached(host: []const u8, port: u16) bool {
+        var key_buf: [160]u8 = undefined;
+        const key = cacheKey(host, port, &key_buf);
+        for (h2_cache[0..h2_cache_len]) |entry| {
+            if (entry.key_len == key.len and std.mem.eql(u8, entry.key[0..entry.key_len], key)) {
+                return entry.h1_only;
+            }
+        }
+        return false;
+    }
+
+    pub fn resetH2Cache() void {
+        h2_cache_len = 0;
+        h2_cache_next = 0;
     }
 
     /// Sends "HTTP/1.1 200 Connection Established" and prepares connection for TLS intercept.
@@ -102,6 +171,7 @@ pub const ConnectHandler = struct {
         const ctx = conn.tls_client_ctx orelse return error.NoClientContext;
         const done = try tls.TlsEngine.doHandshake(ctx, conn.client_fd);
         if (!done) return false;
+        conn.downstream_tls_version = tls.TlsEngine.getNegotiatedTlsVersion(ctx);
 
         // Client handshake complete! Now initiate upstream connection.
         const host = conn.getTargetHost();
@@ -120,8 +190,15 @@ pub const ConnectHandler = struct {
         conn.upstream_fd = upstream_sock;
         conn.upstream_addr = upstream_addr;
 
-        // Initialize upstream client TLS context with SNI
-        const upstream_ctx = try tls.TlsEngine.createClientContext(host);
+        // Spec 407: offer ALPN ["http/1.1", "h2"] unless the per-host
+        // downgrade cache says to go straight to an h1-only connection.
+        const h1_only = isH1OnlyCached(host, port);
+        conn.upstream_h1_only = h1_only;
+        const upstream_ctx = try tls.TlsEngine.createClientContextWithAlpn(
+            host,
+            global_upstream_verify,
+            if (h1_only) .http1_only else .both,
+        );
         conn.tls_upstream_ctx = upstream_ctx;
         conn.state = .tls_handshake_upstream;
 
@@ -135,11 +212,98 @@ pub const ConnectHandler = struct {
         const done = try tls.TlsEngine.doHandshake(ctx, conn.upstream_fd);
         if (!done) return false;
 
-        // Upstream handshake complete!
+        // Upstream handshake complete: record negotiated protocol truth.
+        conn.upstream_alpn = tls.TlsEngine.getSelectedAlpn(ctx);
+        conn.upstream_tls_version = tls.TlsEngine.getNegotiatedTlsVersion(ctx);
         conn.buf_len = 0;
         conn.buf_consumed = 0;
-        conn.state = .reading_request;
+        if (conn.h2_retry_pending) {
+            // Spec 407: fresh h1-only retry connection is ready; replay the
+            // already-serialized pending request once.
+            conn.h2_retry_pending = false;
+            conn.write_offset = 0;
+            conn.state = .forwarding_to_upstream;
+        } else {
+            conn.state = .reading_request;
+        }
 
         return true;
+    }
+
+    /// Spec 407: close the abandoned h2-negotiated upstream connection and
+    /// open a fresh h1-only TLS connection for a single retry. The old fd is
+    /// closed before the new connection is created and the request bytes are
+    /// replayed only on the new socket.
+    pub fn startH2Fallback(conn: *Connection, allocator: std.mem.Allocator) !void {
+        const host = conn.getTargetHost();
+        if (host.len == 0) return error.MissingHost;
+        const port = conn.target_port;
+
+        if (conn.upstream_fd >= 0) {
+            std.posix.close(conn.upstream_fd);
+            conn.upstream_fd = -1;
+        }
+        if (conn.tls_upstream_ctx) |ctx| {
+            tls.TlsEngine.freeContext(ctx);
+            conn.tls_upstream_ctx = null;
+        }
+
+        const addr = upstream.resolveHost(allocator, host, port) catch |err| {
+            std.log.warn("H2 fallback DNS resolution failed for {s}: {}", .{ host, err });
+            return err;
+        };
+        const sock = upstream.startConnectUpstream(addr) catch |err| {
+            std.log.warn("H2 fallback upstream connect failed to {s}:{d}: {}", .{ host, port, err });
+            return err;
+        };
+        errdefer std.posix.close(sock);
+
+        const ctx = tls.TlsEngine.createClientContextWithAlpn(host, global_upstream_verify, .http1_only) catch |err| {
+            std.log.warn("H2 fallback TLS context failed for {s}: {s}", .{ host, @errorName(err) });
+            return err;
+        };
+        errdefer tls.TlsEngine.freeContext(ctx);
+
+        conn.upstream_fd = sock;
+        conn.upstream_addr = addr;
+        conn.tls_upstream_ctx = ctx;
+        conn.h2_retry_attempted = true;
+        conn.h2_retry_pending = true;
+        conn.upstream_h1_only = true;
+        conn.upstream_alpn = .none;
+        conn.write_offset = 0;
+        conn.buf_len = 0;
+        conn.buf_consumed = 0;
+        conn.state = .tls_handshake_upstream;
+        markH1Only(host, port);
+    }
+
+    /// Spec 407: establish a plaintext raw TCP tunnel for an in-scope CONNECT
+    /// whose bytes start with the HTTP/2 prior-knowledge preface.
+    pub fn startH2PriorKnowledgeTunnel(conn: *Connection, allocator: std.mem.Allocator) !void {
+        const host = conn.getTargetHost();
+        if (host.len == 0) return error.MissingHost;
+        const port = conn.target_port;
+        const addr = upstream.resolveHost(allocator, host, port) catch |err| {
+            std.log.warn("Prior-knowledge tunnel DNS resolution failed for {s}: {}", .{ host, err });
+            return err;
+        };
+        const sock = upstream.startConnectUpstream(addr) catch |err| {
+            std.log.warn("Prior-knowledge tunnel connect failed to {s}:{d}: {}", .{ host, port, err });
+            return err;
+        };
+        conn.upstream_fd = sock;
+        conn.upstream_addr = addr;
+        conn.is_tls = false;
+        conn.in_scope = false;
+        conn.buf_len = 0;
+        conn.buf_consumed = 0;
+        conn.tunnel_to_upstream_len = 0;
+        conn.tunnel_to_upstream_offset = 0;
+        conn.tunnel_to_client_len = 0;
+        conn.tunnel_to_client_offset = 0;
+        conn.h2_tunnel_scanned = true;
+        conn.h2_tunnel_scan_len = @intCast(H2_PREFACE.len);
+        conn.state = .tunneling;
     }
 };

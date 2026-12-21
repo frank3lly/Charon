@@ -86,6 +86,18 @@ pub const Connection = struct {
     /// writeClient prefers this over conn.buf when set.
     response_override: ?[]const u8 = null,
 
+    /// Spec 407: upstream ALPN / TLS truth, h2 downgrade retry state, and
+    /// CONNECT tunnel prior-knowledge preface detection.
+    upstream_alpn: @import("../event/event.zig").Alpn = .none,
+    upstream_tls_version: @import("../event/event.zig").TlsVersion = .unknown,
+    downstream_tls_version: @import("../event/event.zig").TlsVersion = .unknown,
+    upstream_h1_only: bool = false,
+    h2_retry_attempted: bool = false,
+    h2_retry_pending: bool = false,
+    h2_tunnel_scanned: bool = false,
+    h2_tunnel_scan_len: u8 = 0,
+    h2_prior_tagged: bool = false,
+
     /// Pending owned request resolved from intercept gate waiting for upstream connect/write.
     pending_request: ?OwnedRequest = null,
 
@@ -177,6 +189,15 @@ pub const Connection = struct {
         self.plugin_request_host = &.{};
         self.plugin_request_port = 80;
         self.response_override = null;
+        self.upstream_alpn = .none;
+        self.upstream_tls_version = .unknown;
+        self.downstream_tls_version = .unknown;
+        self.upstream_h1_only = false;
+        self.h2_retry_attempted = false;
+        self.h2_retry_pending = false;
+        self.h2_tunnel_scanned = false;
+        self.h2_tunnel_scan_len = 0;
+        self.h2_prior_tagged = false;
         self.current_event = Event.init();
         self.has_current_event = false;
 

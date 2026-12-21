@@ -12,7 +12,9 @@ pub const TelemetryInfo = struct {
     status_code: ?u16 = null,
     size_bytes: u64 = 0,
     time_ms: ?u64 = null,
-    tls_version: []const u8 = "1.3",
+    tls_version: []const u8 = "-",
+    alpn_label: []const u8 = "",
+    h2_badge: []const u8 = "",
     active_pane: PaneType = .history,
     is_search_active: bool = false,
     match_current: usize = 0,
@@ -328,11 +330,21 @@ pub fn renderTelemetryBar(writer: anytype, width: u16, info: TelemetryInfo) !voi
         printed_cols += 1 + 5 + time_str.len + 1 + 1;
     }
 
-    // 7. TLS (if space permits)
-    if (width > printed_cols + 15) {
-        try writer.print(" {s}TLS {s}{s} ", .{ Theme.FG_MUTED, Theme.FG_TEXT_STRONG, info.tls_version });
+    // 7. TLS/ALPN truth (Spec 407: negotiated version + ALPN result)
+    var proto_buf: [32]u8 = undefined;
+    const proto_str = if (info.alpn_label.len > 0)
+        (std.fmt.bufPrint(&proto_buf, "{s} {s}", .{ info.tls_version, info.alpn_label }) catch info.tls_version)
+    else
+        info.tls_version;
+    if (width > printed_cols + proto_str.len + 9) {
+        try writer.print(" {s}TLS {s}{s} ", .{ Theme.FG_MUTED, Theme.FG_TEXT_STRONG, proto_str });
         try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
-        printed_cols += 1 + 4 + info.tls_version.len + 1 + 1;
+        printed_cols += 1 + 4 + proto_str.len + 1 + 1;
+    }
+    if (info.h2_badge.len > 0 and width > printed_cols + info.h2_badge.len + 5) {
+        try writer.print(" {s}{s}{s} ", .{ Theme.FG_ACCENT_STRONG ++ Theme.BOLD, info.h2_badge, Theme.RESET ++ Theme.SURFACE_ACTIVE });
+        try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+        printed_cols += 1 + info.h2_badge.len + 1 + 1;
     }
 
     // Right-side: Active Pane & navigation hint

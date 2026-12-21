@@ -66,6 +66,22 @@ High-performance resilience and security parameter fuzzing engine with configura
 .TP
 .B 5: Settings
 Runtime configuration viewer, target scope definition, TLS CA certificate administration, and visual theme selection.
+.SH HTTP/2
+Charon detects HTTP/2 through ALPN without breaking clients. Downstream TLS
+never advertises h2: the server ALPN selector picks only http/1.1 when the
+client offers it. Upstream TLS offers ["http/1.1", "h2"] and records the
+negotiated ALPN and TLS version (1.2 or 1.3) on each event/exchange and in the
+telemetry bar.
+.PP
+When upstream negotiates h2, Charon still sends the HTTP/1.1 request. If the
+server rejects it, the abandoned connection is closed and Charon retries once
+over a fresh h1-only TLS connection, caching the per-host decision for later
+connections. Strictly h2-only sites degrade to a clean 502 with an H2-only
+badge/error instead of hanging. CONNECT tunnels that begin with the plaintext
+HTTP/2 prior-knowledge preface (PRI * HTTP/2.0) are tagged
+h2-prior-knowledge and tunneled transparently without capture. History rows
+show a textual H2 badge for h2-negotiated or prior-knowledge exchanges.
+Browsers can be forced to HTTP/1.1 via chrome://flags if needed.
 .SH COMMANDS
 Charon features an integrated command dock opened using \fB:\fR for system commands and \fB/\fR for workspace actions.
 Supported commands include:

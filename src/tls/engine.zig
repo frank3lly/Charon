@@ -17,10 +17,85 @@ pub const TlsError = error{
     UnknownContext,
 };
 
+pub const ServerAlpnMode = enum {
+    /// Production Charon downstream: select only http/1.1 if offered.
+    http1_only,
+    /// Test fixture: prefer h2 then http/1.1.
+    h2_and_http1,
+    /// Test fixture: strictly h2 (fatal alert when h2 is not offered).
+    h2_only,
+};
+
+pub const ServerTlsOptions = struct {
+    alpn: ServerAlpnMode = .http1_only,
+    /// Restrict the fixture/server context to TLS 1.2 maximum.
+    max_tls12: bool = false,
+};
+
+pub const ClientAlpnMode = enum {
+    none,
+    http1_only,
+    h2_only,
+    both,
+};
+
+const AlpnState = struct {
+    mode: ServerAlpnMode,
+};
+
 pub const SslHandle = struct {
     ssl: *c.SSL,
     ssl_ctx: *c.SSL_CTX,
+    alpn_state: ?*AlpnState = null,
 };
+
+const ALPN_H1_WIRE = "\x08http/1.1";
+const ALPN_H2_WIRE = "\x02h2";
+const ALPN_BOTH_WIRE = "\x08http/1.1\x02h2";
+
+fn findAlpnProtocol(offered: []const u8, name: []const u8) bool {
+    var i: usize = 0;
+    while (i < offered.len) {
+        const len = offered[i];
+        i += 1;
+        if (i + len > offered.len) return false;
+        if (len == name.len and std.mem.eql(u8, offered[i .. i + len], name)) return true;
+        i += len;
+    }
+    return false;
+}
+
+fn alpnServerSelectCb(
+    ssl: ?*c.SSL,
+    out: [*c][*c]const u8,
+    outlen: [*c]u8,
+    in: [*c]const u8,
+    inlen: c_uint,
+    arg: ?*anyopaque,
+) callconv(.C) c_int {
+    _ = ssl;
+    const state: *AlpnState = @ptrCast(@alignCast(arg orelse return c.SSL_TLSEXT_ERR_NOACK));
+    const offered = in[0..@intCast(inlen)];
+    const selected: ?[]const u8 = switch (state.mode) {
+        .http1_only => if (findAlpnProtocol(offered, "http/1.1")) "http/1.1" else null,
+        .h2_and_http1 => if (findAlpnProtocol(offered, "h2"))
+            "h2"
+        else if (findAlpnProtocol(offered, "http/1.1"))
+            "http/1.1"
+        else
+            null,
+        .h2_only => if (findAlpnProtocol(offered, "h2"))
+            "h2"
+        else
+            return c.SSL_TLSEXT_ERR_ALERT_FATAL,
+    };
+    if (selected) |proto| {
+        out[0] = proto.ptr;
+        outlen[0] = @intCast(proto.len);
+        return c.SSL_TLSEXT_ERR_OK;
+    }
+    return c.SSL_TLSEXT_ERR_NOACK;
+}
 
 pub const TlsEngine = struct {
     /// Global initialization for OpenSSL.
@@ -31,8 +106,17 @@ pub const TlsEngine = struct {
     /// Global cleanup for OpenSSL (no-op; OpenSSL 1.1+ handles cleanup automatically via atexit).
     pub fn deinitGlobal() void {}
 
-    /// Creates a Server context with the forged cert and private key in PEM format.
+    /// Creates a Server context with the forged cert and private key in PEM
+    /// format. Production Charon downstream ALPN offers/selects http/1.1 only.
     pub fn createServerContext(cert_pem: []const u8, key_pem: []const u8) !*anyopaque {
+        return createServerContextWithOptions(cert_pem, key_pem, .{});
+    }
+
+    pub fn createServerContextWithOptions(
+        cert_pem: []const u8,
+        key_pem: []const u8,
+        options: ServerTlsOptions,
+    ) !*anyopaque {
         const method = c.TLS_server_method();
         const ssl_ctx = c.SSL_CTX_new(method) orelse return error.CertificateError;
         errdefer c.SSL_CTX_free(ssl_ctx);
@@ -59,6 +143,17 @@ pub const TlsEngine = struct {
             return error.CertificateError;
         }
 
+        const alpn_state = try std.heap.c_allocator.create(AlpnState);
+        errdefer std.heap.c_allocator.destroy(alpn_state);
+        alpn_state.* = .{ .mode = options.alpn };
+        c.SSL_CTX_set_alpn_select_cb(ssl_ctx, alpnServerSelectCb, @ptrCast(alpn_state));
+
+        if (options.max_tls12) {
+            if (c.SSL_CTX_ctrl(ssl_ctx, c.SSL_CTRL_SET_MAX_PROTO_VERSION, c.TLS1_2_VERSION, null) != 1) {
+                return error.CertificateError;
+            }
+        }
+
         const ssl = c.SSL_new(ssl_ctx) orelse return error.CertificateError;
         errdefer c.SSL_free(ssl);
 
@@ -69,6 +164,7 @@ pub const TlsEngine = struct {
         handle.* = .{
             .ssl = ssl,
             .ssl_ctx = ssl_ctx,
+            .alpn_state = alpn_state,
         };
         return @ptrCast(handle);
     }
@@ -79,6 +175,25 @@ pub const TlsEngine = struct {
     }
 
     pub fn createClientContextWithVerify(hostname: []const u8, verify_peer: bool) !*anyopaque {
+        return createClientContextWithVerifyAndAlpn(hostname, verify_peer, .none);
+    }
+
+    /// Spec 407: create an upstream client context with an explicit ALPN
+    /// offer list. The proxy offers ["http/1.1", "h2"] (or h1-only after a
+    /// cached downgrade decision); other components keep the default none.
+    pub fn createClientContextWithAlpn(
+        hostname: []const u8,
+        verify_peer: bool,
+        alpn: ClientAlpnMode,
+    ) !*anyopaque {
+        return createClientContextWithVerifyAndAlpn(hostname, verify_peer, alpn);
+    }
+
+    pub fn createClientContextWithVerifyAndAlpn(
+        hostname: []const u8,
+        verify_peer: bool,
+        alpn: ClientAlpnMode,
+    ) !*anyopaque {
         const method = c.TLS_client_method();
         const ssl_ctx = c.SSL_CTX_new(method) orelse return error.CertificateError;
         errdefer c.SSL_CTX_free(ssl_ctx);
@@ -88,6 +203,19 @@ pub const TlsEngine = struct {
 
         c.SSL_set_connect_state(ssl);
         _ = c.SSL_set_mode(ssl, c.SSL_MODE_ENABLE_PARTIAL_WRITE | c.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+
+        switch (alpn) {
+            .none => {},
+            .http1_only => {
+                if (c.SSL_set_alpn_protos(ssl, ALPN_H1_WIRE.ptr, ALPN_H1_WIRE.len) != 0) return error.CertificateError;
+            },
+            .h2_only => {
+                if (c.SSL_set_alpn_protos(ssl, ALPN_H2_WIRE.ptr, ALPN_H2_WIRE.len) != 0) return error.CertificateError;
+            },
+            .both => {
+                if (c.SSL_set_alpn_protos(ssl, ALPN_BOTH_WIRE.ptr, ALPN_BOTH_WIRE.len) != 0) return error.CertificateError;
+            },
+        }
 
         var hostname_z_buf: [256]u8 = undefined;
         if (hostname.len == 0 or hostname.len >= hostname_z_buf.len) return error.CertificateError;
@@ -116,9 +244,30 @@ pub const TlsEngine = struct {
         return @ptrCast(handle);
     }
 
+    /// Returns the ALPN protocol negotiated on this context.
+    pub fn getSelectedAlpn(ctx: *anyopaque) @import("../event/event.zig").Alpn {
+        const handle: *SslHandle = @ptrCast(@alignCast(ctx));
+        var data: [*c]const u8 = undefined;
+        var len: c_uint = 0;
+        c.SSL_get0_alpn_selected(handle.ssl, &data, &len);
+        if (len == 2 and std.mem.eql(u8, data[0..2], "h2")) return .h2;
+        if (len == 8 and std.mem.eql(u8, data[0..8], "http/1.1")) return .http1;
+        return .none;
+    }
+
+    /// Returns the negotiated TLS protocol version from OpenSSL truth.
+    pub fn getNegotiatedTlsVersion(ctx: *anyopaque) @import("../event/event.zig").TlsVersion {
+        const handle: *SslHandle = @ptrCast(@alignCast(ctx));
+        const version = c.SSL_version(handle.ssl);
+        if (version == 0x0304) return .tls13;
+        if (version == 0x0303) return .tls12;
+        return .unknown;
+    }
+
     /// Frees an allocated SSL context and associated connection instance.
     pub fn freeContext(ctx: *anyopaque) void {
         const handle: *SslHandle = @ptrCast(@alignCast(ctx));
+        if (handle.alpn_state) |state| std.heap.c_allocator.destroy(state);
         c.SSL_free(handle.ssl);
         c.SSL_CTX_free(handle.ssl_ctx);
         std.heap.c_allocator.destroy(handle);

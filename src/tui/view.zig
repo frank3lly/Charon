@@ -335,7 +335,9 @@ pub fn renderFullFrame(
         if (ev.duration_ns > 0) {
             tele_info.time_ms = @intCast(ev.duration_ns / 1_000_000);
         }
-        tele_info.tls_version = "1.3";
+        tele_info.tls_version = ev.tlsVersionLabel();
+        tele_info.alpn_label = ev.alpnLabel();
+        tele_info.h2_badge = ev.h2BadgeLabel();
     }
     if (telemetry_extra) |it| {
         tele_info.cookie_count = it.cookie_count;
@@ -652,7 +654,13 @@ fn renderFullProxyWorkspace(
                 try cells.writePadded(writer, ev.getMethod(), 7);
                 try writer.writeAll(Theme.RESET ++ row_bg ++ " │ " ++ Theme.FG_TEXT);
                 const host_width = w_left -| 27;
-                try cells.writePadded(writer, ev.getHost(), host_width);
+                var host_buf: [192]u8 = undefined;
+                const badge_str = ev.h2BadgeLabel();
+                const host_text = if (badge_str.len > 0)
+                    (std.fmt.bufPrint(&host_buf, "{s} {s}", .{ badge_str, ev.getHost() }) catch ev.getHost())
+                else
+                    ev.getHost();
+                try cells.writePadded(writer, host_text, host_width);
                 try writer.writeAll(Theme.RESET);
                 try writer.writeAll(row_bg);
                 try writer.writeAll(" │ ");
@@ -864,7 +872,13 @@ fn renderCompactProxyWorkspace(
                     try writer.print(" {d:<5} │ ", .{ev.id});
                     try cells.writePadded(writer, ev.getMethod(), 7);
                     try writer.writeAll(" │ ");
-                    try cells.writePadded(writer, ev.getHost(), 30);
+                    var host_buf: [192]u8 = undefined;
+                    const badge_str = ev.h2BadgeLabel();
+                    const host_text = if (badge_str.len > 0)
+                        (std.fmt.bufPrint(&host_buf, "{s} {s}", .{ badge_str, ev.getHost() }) catch ev.getHost())
+                    else
+                        ev.getHost();
+                    try cells.writePadded(writer, host_text, 30);
                     try writer.writeAll(" │ ");
                     try cells.writePadded(writer, stat_str, 6);
                     const printed = 1 + 5 + 3 + 7 + 3 + 30 + 3 + 6;

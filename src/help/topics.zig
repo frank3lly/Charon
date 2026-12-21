@@ -86,6 +86,21 @@ pub const TOPICS = [_]HelpTopic{
         \\- Send request to Fuzzer as a baseline attack template
         \\- Clear all captured sessions from memory
         \\
+        \\# HTTP/2 Awareness
+        \\
+        \\Charon speaks HTTP/1.1 to clients and always selects http/1.1 in the
+        \\downstream ALPN offer. Upstream TLS offers ["http/1.1", "h2"] and
+        \\records the negotiated ALPN/TLS version (for example TLS 1.3 h2).
+        \\History rows show a textual H2 badge when upstream negotiated h2 or a
+        \\CONNECT tunnel carried the HTTP/2 prior-knowledge preface; the latter
+        \\is tagged h2-prior-knowledge and tunneled transparently.
+        \\Exchanges that negotiate h2 are still sent as HTTP/1.1 upstream. If
+        \\the server rejects H1, Charon closes the abandoned connection and
+        \\retries once over a fresh h1-only TLS connection, caching that choice
+        \\per host. Strictly h2-only sites degrade to a clean 502 with an
+        \\H2-only badge and error; force a browser to HTTP/1.1 via
+        \\chrome://flags (HTTP/2 setting) or use an H1-capable endpoint.
+        \\
         \\# Related Commands
         \\
         \\    /repeater

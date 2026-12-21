@@ -15,6 +15,28 @@ pub const EventState = enum(u8) {
     failed,
 };
 
+/// Spec 407: upstream ALPN result.
+pub const Alpn = enum(u8) {
+    http1,
+    h2,
+    none,
+};
+
+/// Spec 407: negotiated TLS protocol version truth.
+pub const TlsVersion = enum(u8) {
+    tls12,
+    tls13,
+    unknown,
+};
+
+/// Spec 407: textual H2 badge state tracked with an exchange.
+pub const H2Badge = enum(u8) {
+    none,
+    h2,
+    h2_prior_knowledge,
+    h2_only,
+};
+
 pub const Event = struct {
     pub const MAX_METHOD_LEN = 16;
     pub const MAX_HOST_LEN = 128;
@@ -45,6 +67,12 @@ pub const Event = struct {
     req_body_len: u64,
     res_body_len: u64,
 
+    // Spec 407: protocol truth (upstream ALPN + negotiated TLS version) and
+    // textual H2 badge (badge label is rendered in history/telemetry).
+    alpn: Alpn = .none,
+    tls_version: TlsVersion = .unknown,
+    h2_badge: H2Badge = .none,
+
     pub fn init() Event {
         return .{
             .id = 0,
@@ -63,6 +91,57 @@ pub const Event = struct {
             .content_type_len = 0,
             .req_body_len = 0,
             .res_body_len = 0,
+            .alpn = .none,
+            .tls_version = .unknown,
+            .h2_badge = .none,
+        };
+    }
+
+    pub fn alpnLabel(self: *const Event) []const u8 {
+        return switch (self.alpn) {
+            .http1 => "h1",
+            .h2 => "h2",
+            .none => "",
+        };
+    }
+
+    pub fn alpnName(self: *const Event) []const u8 {
+        return switch (self.alpn) {
+            .http1 => "http/1.1",
+            .h2 => "h2",
+            .none => "none",
+        };
+    }
+
+    pub fn tlsVersionLabel(self: *const Event) []const u8 {
+        return switch (self.tls_version) {
+            .tls13 => "1.3",
+            .tls12 => "1.2",
+            .unknown => "-",
+        };
+    }
+
+    pub fn h2BadgeLabel(self: *const Event) []const u8 {
+        return switch (self.h2_badge) {
+            .none => "",
+            .h2 => "H2",
+            .h2_prior_knowledge => "H2",
+            .h2_only => "H2-only",
+        };
+    }
+
+    /// Stable protocol tag for tests/diagnostics: h2 / h2-prior-knowledge /
+    /// h2-only / http1 / none.
+    pub fn protocolTag(self: *const Event) []const u8 {
+        return switch (self.h2_badge) {
+            .h2_prior_knowledge => "h2-prior-knowledge",
+            .h2_only => "h2-only",
+            .h2 => "h2",
+            .none => switch (self.alpn) {
+                .http1 => "http1",
+                .h2 => "h2",
+                .none => "none",
+            },
         };
     }
 

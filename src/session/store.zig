@@ -4,6 +4,9 @@ pub const CapturedExchange = exchange_mod.CapturedExchange;
 pub const Outcome = exchange_mod.Outcome;
 pub const Scheme = exchange_mod.Scheme;
 pub const OwnedRequest = exchange_mod.OwnedRequest;
+pub const Alpn = exchange_mod.Alpn;
+pub const TlsVersion = exchange_mod.TlsVersion;
+pub const H2Badge = exchange_mod.H2Badge;
 
 pub const SessionStore = struct {
     allocator: std.mem.Allocator,
@@ -186,6 +189,21 @@ pub const SessionStore = struct {
         if (record.outcome == .pending) {
             record.outcome = .forwarded;
         }
+    }
+
+    /// Spec 407: persist negotiated protocol truth / H2 badge with an exchange.
+    pub fn setProtocol(
+        self: *SessionStore,
+        id: u64,
+        alpn: @import("exchange.zig").Alpn,
+        tls_version: @import("exchange.zig").TlsVersion,
+        h2_badge: @import("exchange.zig").H2Badge,
+    ) !void {
+        const slot_idx = self.id_to_slot.get(id) orelse return error.UnknownExchange;
+        const record = &self.slots[slot_idx].?;
+        record.alpn = alpn;
+        record.tls_version = tls_version;
+        record.h2_badge = h2_badge;
     }
 
     pub fn setError(self: *SessionStore, id: u64, error_text: []const u8) !void {
