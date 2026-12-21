@@ -335,6 +335,7 @@ pub fn renderFullFrame(
         tele_info.tls_version = "1.3";
     }
     if (telemetry_extra) |it| {
+        tele_info.cookie_count = it.cookie_count;
         tele_info.is_intercept_held = it.is_intercept_held;
         tele_info.intercept_current = it.intercept_current;
         tele_info.intercept_total = it.intercept_total;

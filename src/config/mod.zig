@@ -10,6 +10,7 @@ pub const UiConfig = model.UiConfig;
 pub const UiColorsConfig = model.UiColorsConfig;
 pub const ExportConfig = model.ExportConfig;
 pub const ScopeConfig = model.ScopeConfig;
+pub const CookiesConfig = model.CookiesConfig;
 
 pub const toml = @import("toml.zig");
 pub const parseToml = toml.parseToml;

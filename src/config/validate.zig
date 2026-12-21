@@ -317,5 +317,13 @@ pub fn validateConfig(config: *const Config, check_fs_files: bool) ?ValidationEr
         return .{ .key = "display.decompression.cache_bytes", .message = "cache_bytes must be in range 0..268435456" };
     }
 
+    // 21. Cookies config (Spec 404)
+    if (config.cookies.max_cookies < 1 or config.cookies.max_cookies > 1024) {
+        return .{ .key = "cookies.max_cookies", .message = "max_cookies must be in range 1..1024" };
+    }
+    if (config.cookies.max_value_bytes < 1 or config.cookies.max_value_bytes > 4096) {
+        return .{ .key = "cookies.max_value_bytes", .message = "max_value_bytes must be in range 1..4096" };
+    }
+
     return null;
 }

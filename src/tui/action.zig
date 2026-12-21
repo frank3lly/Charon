@@ -66,6 +66,9 @@ pub const ActionId = enum {
     fuzzer_extract,
     fuzzer_chain_start,
     fuzzer_chain_status,
+    /// Spec 404: cookie jar controls.
+    cookies,
+    cookies_clear,
 };
 
 pub const LocatedArg = @import("../filter/parser.zig").LocatedArg;

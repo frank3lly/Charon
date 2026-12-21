@@ -118,6 +118,9 @@ pub const RepeaterTab = struct {
     /// responses (display indices are newest-first, matching /history);
     /// null when the diff view is closed.
     diff_pair: ?DiffPair = null,
+    /// Spec 404: per-tab cookie auto-attach toggle (default on when the jar
+    /// is enabled). Manual Cookie headers always win during merge.
+    cookies_enabled: bool = true,
 
     pub const DiffPair = struct {
         raw_a: []u8,

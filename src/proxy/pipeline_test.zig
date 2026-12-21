@@ -66,7 +66,7 @@ test "pipeline resumes nonblocking writes and reads before closing" {
     var listener = TestListener{};
     var ring = TestRing{};
 
-    pipeline.processConnection(&listener, &conn, &ring, null, null, null);
+    pipeline.processConnection(&listener, &conn, &ring, null, null, null, null);
     try std.testing.expectEqual(@import("../net/connection.zig").ConnectionState.reading_response, conn.state);
 
     var request_buf: [128]u8 = undefined;
@@ -76,11 +76,11 @@ test "pipeline resumes nonblocking writes and reads before closing" {
     const response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
     _ = try std.posix.write(upstream_pair[1], response);
 
-    pipeline.processConnection(&listener, &conn, &ring, null, null, null);
+    pipeline.processConnection(&listener, &conn, &ring, null, null, null, null);
     try std.testing.expectEqual(@import("../net/connection.zig").ConnectionState.forwarding_to_client, conn.state);
     try std.testing.expect(!listener.closed);
 
-    pipeline.processConnection(&listener, &conn, &ring, null, null, null);
+    pipeline.processConnection(&listener, &conn, &ring, null, null, null, null);
     try std.testing.expect(listener.closed);
     try std.testing.expectEqual(@as(usize, 1), ring.count);
     try std.testing.expectEqual(@as(?u16, 200), ring.last.status);
@@ -141,12 +141,12 @@ test "pipeline: prepared request forwarding and session store recording" {
     var ring = TestRing{};
 
     // First step: transitions queued_for_upstream -> forwarding_to_upstream
-    pipeline.processConnection(&listener, &conn, &ring, &store, null, null);
+    pipeline.processConnection(&listener, &conn, &ring, &store, null, null, null);
     try std.testing.expectEqual(@import("../net/connection.zig").ConnectionState.forwarding_to_upstream, conn.state);
     try std.testing.expect(conn.write_offset == 0);
 
     // Second step: writes upstream -> reading_response
-    pipeline.processConnection(&listener, &conn, &ring, &store, null, null);
+    pipeline.processConnection(&listener, &conn, &ring, &store, null, null, null);
     try std.testing.expectEqual(@import("../net/connection.zig").ConnectionState.reading_response, conn.state);
 
     // Verify written wire bytes
@@ -198,7 +198,7 @@ test "pipeline: out-of-scope plain HTTP forwards without event or session store 
     var ring = TestRing{};
 
     // Process reading_request with scope
-    pipeline.processConnection(&listener, &conn, &ring, &store, null, &scope);
+    pipeline.processConnection(&listener, &conn, &ring, &store, null, &scope, null);
 
     // conn should be marked out-of-scope, and NOT have an event or session store record
     try std.testing.expect(!conn.in_scope);
@@ -236,7 +236,7 @@ test "pipeline: tunneling state forwards raw socket bytes without capture" {
 
     // Client sends raw data
     _ = try std.posix.write(client_pair[1], "opaque-client-bytes");
-    pipeline.processConnection(&listener, &conn, &ring, &store, null, null);
+    pipeline.processConnection(&listener, &conn, &ring, &store, null, null, null);
 
     // Upstream receives raw data
     var up_buf: [64]u8 = undefined;
@@ -245,7 +245,7 @@ test "pipeline: tunneling state forwards raw socket bytes without capture" {
 
     // Upstream sends raw data back
     _ = try std.posix.write(upstream_pair[1], "opaque-server-bytes");
-    pipeline.processConnection(&listener, &conn, &ring, &store, null, null);
+    pipeline.processConnection(&listener, &conn, &ring, &store, null, null, null);
 
     // Client receives raw data
     var cl_buf: [64]u8 = undefined;
@@ -255,4 +255,82 @@ test "pipeline: tunneling state forwards raw socket bytes without capture" {
     // No event published, no store records
     try std.testing.expectEqual(@as(usize, 0), ring.count);
     try std.testing.expectEqual(@as(usize, 0), store.len);
+}
+
+test "Spec 404: pipeline captures in-scope Set-Cookie and counts out-of-scope ignores" {
+    const allocator = std.testing.allocator;
+    const cookies_mod = @import("../cookies/mod.zig");
+    var jar = cookies_mod.CookieJar.init(allocator, .{});
+    defer jar.deinit();
+
+    var client_pair: [2]std.posix.fd_t = undefined;
+    var upstream_pair: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &client_pair) != 0)
+        return error.Unexpected;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &upstream_pair) != 0) {
+        std.posix.close(client_pair[0]);
+        std.posix.close(client_pair[1]);
+        return error.Unexpected;
+    }
+    defer std.posix.close(client_pair[1]);
+    defer std.posix.close(upstream_pair[1]);
+
+    var conn = Connection.init(allocator);
+    defer conn.deinit();
+    conn.client_fd = client_pair[0];
+    conn.upstream_fd = upstream_pair[0];
+    conn.is_tls = false;
+    conn.state = .reading_response;
+    conn.in_scope = true;
+    conn.current_event = Event.init();
+    conn.current_event.id = 7;
+    conn.current_event.timestamp_ns = std.time.nanoTimestamp();
+    conn.current_event.setMethod("GET");
+    conn.current_event.setHost("example.com");
+    conn.current_event.setPath("/login");
+    conn.has_current_event = true;
+
+    const response = "HTTP/1.1 200 OK\r\nSet-Cookie: session=abc123; Path=/; HttpOnly\r\nContent-Length: 2\r\n\r\nok";
+    _ = try std.posix.write(upstream_pair[1], response);
+
+    var listener = TestListener{};
+    var ring = TestRing{};
+    pipeline.processConnection(&listener, &conn, &ring, null, null, null, &jar);
+    try std.testing.expectEqual(@import("../net/connection.zig").ConnectionState.forwarding_to_client, conn.state);
+
+    var count: usize = 0;
+    const hdr = (try jar.snapshotHeader(allocator, "example.com", "/login", false, std.time.timestamp(), &count)).?;
+    defer allocator.free(hdr);
+    try std.testing.expectEqual(@as(usize, 1), count);
+    try std.testing.expectEqualStrings("session=abc123", hdr);
+
+    // Second connection: out-of-scope response is parsed and ignored with a counter.
+    var client_pair2: [2]std.posix.fd_t = undefined;
+    var upstream_pair2: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &client_pair2) != 0)
+        return error.Unexpected;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &upstream_pair2) != 0) {
+        std.posix.close(client_pair2[0]);
+        std.posix.close(client_pair2[1]);
+        return error.Unexpected;
+    }
+    defer std.posix.close(client_pair2[1]);
+    defer std.posix.close(upstream_pair2[1]);
+
+    var conn2 = Connection.init(allocator);
+    defer conn2.deinit();
+    conn2.client_fd = client_pair2[0];
+    conn2.upstream_fd = upstream_pair2[0];
+    conn2.state = .reading_response;
+    conn2.in_scope = false;
+    conn2.has_current_event = false;
+    const out_response = "HTTP/1.1 200 OK\r\nSet-Cookie: other=1; Path=/\r\nContent-Length: 0\r\n\r\n";
+    _ = try std.posix.write(upstream_pair2[1], out_response);
+    pipeline.processConnection(&listener, &conn2, &ring, null, null, null, &jar);
+    try std.testing.expectEqual(@as(u64, 1), jar.stats().out_of_scope_ignored);
+    const still = (try jar.snapshotHeader(allocator, "example.com", "/login", false, std.time.timestamp(), &count)).?;
+    allocator.free(still);
+    try std.testing.expectEqual(@as(usize, 1), count);
+    // Out-of-scope cookie was not stored.
+    try std.testing.expect(jar.countAt(std.time.timestamp()) == 1);
 }

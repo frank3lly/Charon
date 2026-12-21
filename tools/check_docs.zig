@@ -80,7 +80,7 @@ pub fn main() !void {
         }
     }
 
-    // 4. Verify all 18 canonical help topics appear in man page
+    // 4. Verify all 19 canonical help topics appear in man page
     const topics = [_][]const u8{
         "index",
         "proxy",
@@ -98,6 +98,7 @@ pub fn main() !void {
         "config",
         "export",
         "clipboard",
+        "cookies",
         "keys",
         "security",
     };
@@ -122,6 +123,7 @@ pub fn main() !void {
         "/scope",
         "/theme",
         "/export",
+        "/cookies",
     };
     for (commands) |cmd| {
         if (std.mem.indexOf(u8, normalized, cmd) == null) {

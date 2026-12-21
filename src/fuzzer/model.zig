@@ -248,6 +248,10 @@ pub const FuzzerModel = struct {
     /// Spec 402 §3.3: extracted values promoted from a completed run and
     /// installed as an in-memory payload source until the draft is cleared.
     chain_source: ?ChainSource = null,
+    /// Spec 404: per-context cookie auto-attach toggle and the baseline
+    /// cookie snapshot size captured at the last attack start.
+    cookies_enabled: bool = true,
+    baseline_cookie_count: usize = 0,
     concurrency: u8,
     delay_ms: u32,
     request_timeout_ms: u32,

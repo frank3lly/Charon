@@ -19,6 +19,8 @@ const SessionStore = @import("../session/store.zig").SessionStore;
 const AsyncResolver = @import("resolver.zig").AsyncResolver;
 const RepeaterClient = @import("client.zig").RepeaterClient;
 const diff_mod = @import("diff.zig");
+const cookie_mod = @import("../cookies/mod.zig");
+const cookies_apply = @import("../cookies/apply.zig");
 
 pub const RepeaterManagerError = error{
     TabLimitReached,
@@ -40,6 +42,8 @@ pub const RepeaterManager = struct {
     resolver: *AsyncResolver,
     client: RepeaterClient,
 
+    /// Spec 404: shared app-owned cookie jar, if enabled.
+    cookie_jar: ?*cookie_mod.CookieJar = null,
     last_diagnostic: ?[]u8 = null,
     pending_close_index: ?usize = null,
     pending_load_history_index: ?usize = null,
@@ -361,6 +365,30 @@ pub const RepeaterManager = struct {
             .ok => |prep| {
                 var mut_prep = prep;
                 defer mut_prep.deinit();
+
+                // Spec 404 §3.2: attach applicable jar cookies before
+                // serialization; a manual Cookie header keeps its values and
+                // jar cookies only fill names the manual header lacks.
+                if (self.cookie_jar) |jar| {
+                    if (tab.cookies_enabled) {
+                        const header_opt = try jar.snapshotHeader(
+                            self.allocator,
+                            mut_prep.host,
+                            mut_prep.origin_target,
+                            mut_prep.scheme == .https,
+                            std.time.timestamp(),
+                            null,
+                        );
+                        if (header_opt) |hdr| {
+                            defer self.allocator.free(hdr);
+                            if (hdr.len > 0) {
+                                const applied = try cookies_apply.applyCookieHeader(self.allocator, mut_prep.wire, hdr);
+                                self.allocator.free(mut_prep.wire);
+                                mut_prep.wire = applied;
+                            }
+                        }
+                    }
+                }
 
                 tab.generation = std.math.add(u32, tab.generation, 1) catch @panic("Repeater generation overflow");
 

@@ -108,6 +108,9 @@ pub const App = struct {
 
     // Scope & Filter (Spec 310)
     scope: @import("../scope/mod.zig").Scope,
+    /// Spec 404: one mutex-guarded cookie jar owned by the app.
+    cookie_jar: *@import("../cookies/mod.zig").CookieJar,
+    cookie_list_buf: [2048]u8 = undefined,
     active_filter: ?@import("../filter/mod.zig").CompiledFilter = null,
     visible_exchange_ids: std.ArrayList(u64),
     visible_events: std.ArrayList(Event),
@@ -124,6 +127,20 @@ pub const App = struct {
         cancel_active_send,
         replace_unsent_edits,
     };
+
+    fn cookieConfigFrom(cfg: @import("../config/model.zig").CookiesConfig) @import("../cookies/mod.zig").JarConfig {
+        return .{
+            .enabled = cfg.enabled,
+            .max_cookies = cfg.max_cookies,
+            .max_value_bytes = cfg.max_value_bytes,
+        };
+    }
+
+    /// Spec 404: apply reloaded cookie configuration atomically under the jar
+    /// lock (limits are clamped and excess entries evicted LRU immediately).
+    pub fn applyCookieConfig(self: *App, cfg: @import("../config/model.zig").CookiesConfig) void {
+        self.cookie_jar.configure(cookieConfigFrom(cfg));
+    }
 
     pub fn init(allocator: std.mem.Allocator, port: u16) !App {
         var fuzzer_ctrl: ?*@import("../fuzzer/controller.zig").FuzzerController = null;
@@ -155,6 +172,14 @@ pub const App = struct {
         var app_scope = @import("../scope/mod.zig").Scope.initFromConfig(allocator, cfg.scope) catch @import("../scope/mod.zig").Scope.init(allocator);
         errdefer app_scope.deinit();
 
+        const cookie_jar = try allocator.create(@import("../cookies/mod.zig").CookieJar);
+        errdefer allocator.destroy(cookie_jar);
+        cookie_jar.* = @import("../cookies/mod.zig").CookieJar.init(allocator, cookieConfigFrom(cfg.cookies));
+        if (fuzzer_ctrl) |fc| fc.cookie_jar = cookie_jar;
+        const rep_mgr: ?*@import("../repeater/mod.zig").RepeaterManager = @import("../repeater/mod.zig").RepeaterManager.init(allocator) catch null;
+        errdefer if (rep_mgr) |m| m.deinit();
+        if (rep_mgr) |m| m.cookie_jar = cookie_jar;
+
         return .{
             .allocator = allocator,
             .terminal = try Terminal.init(),
@@ -183,7 +208,7 @@ pub const App = struct {
             .diag_msg_buf = undefined,
             .workspace_label_buf = undefined,
             .held_editors = std.AutoHashMap(u64, @import("editor/mod.zig").Editor).init(allocator),
-            .repeater_manager = @import("../repeater/mod.zig").RepeaterManager.init(allocator) catch null,
+            .repeater_manager = rep_mgr,
             .repeater_response_scroll_offset = 0,
             .confirmation_prompt = null,
             .export_manager = @import("../export/mod.zig").ExportManager.init(allocator),
@@ -211,6 +236,7 @@ pub const App = struct {
             .proxy_decoded_response = null,
             .repeater_decoded_response = null,
             .scope = app_scope,
+            .cookie_jar = cookie_jar,
             .active_filter = null,
             .visible_exchange_ids = std.ArrayList(u64).init(allocator),
             .visible_events = std.ArrayList(Event).init(allocator),
@@ -261,6 +287,8 @@ pub const App = struct {
         self.repeater_response_viewer.deinit();
         self.export_manager.deinit();
         self.theme_manager.deinit(self.allocator);
+        self.cookie_jar.deinit();
+        self.allocator.destroy(self.cookie_jar);
         if (self.proxy_decoded_response) |buf| {
             self.allocator.free(buf);
             self.proxy_decoded_response = null;
@@ -2660,6 +2688,64 @@ pub const App = struct {
                 const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
                 return .{ .ok = ctrl.formatChainStatus(&self.diag_msg_buf) };
             },
+            .cookies_clear => {
+                self.cookie_jar.clear();
+                return .{ .ok = "Cookies cleared" };
+            },
+            .cookies => {
+                if (request.args.len > 1) return .{ .err = .{ .message = "Usage: /cookies [list|clear]" } };
+                if (request.args.len == 1) {
+                    const sub = request.args[0];
+                    if (std.ascii.eqlIgnoreCase(sub, "list")) {
+                        var raw_opt: ?[]u8 = null;
+                        if (self.active_tab == .repeater) {
+                            if (self.repeater_manager) |mgr| {
+                                if (mgr.getSelectedTab()) |tab| {
+                                    raw_opt = tab.editor.document.buffer.toOwnedSlice(self.allocator) catch null;
+                                }
+                            }
+                        } else if (self.active_tab == .fuzzer) {
+                            if (self.fuzzer_controller) |ctrl| {
+                                raw_opt = ctrl.model.editor.document.buffer.toOwnedSlice(self.allocator) catch null;
+                            }
+                        }
+                        defer if (raw_opt) |raw| self.allocator.free(raw);
+                        var host_buf: [256]u8 = undefined;
+                        var host: ?[]const u8 = null;
+                        if (raw_opt) |raw| {
+                            if (@import("../cookies/apply.zig").extractHost(raw)) |h| {
+                                const n = @min(h.len, host_buf.len);
+                                @memcpy(host_buf[0..n], h[0..n]);
+                                host = host_buf[0..n];
+                            }
+                        }
+                        const list = self.cookie_jar.formatList(&self.cookie_list_buf, host, std.time.timestamp());
+                        return .{ .ok = list };
+                    }
+                    if (std.ascii.eqlIgnoreCase(sub, "clear")) {
+                        return .{ .needs_confirmation = .{
+                            .prompt = "Clear all stored cookies? [y/N]",
+                            .action = .cookies_clear,
+                        } };
+                    }
+                    return .{ .err = .{ .message = "Usage: /cookies [list|clear]" } };
+                }
+
+                switch (self.active_tab) {
+                    .repeater => {
+                        const mgr = self.repeater_manager orelse return .{ .err = .{ .message = "Repeater not initialized" } };
+                        const tab = mgr.getSelectedTab() orelse return .{ .err = .{ .message = "No Repeater tab selected" } };
+                        tab.cookies_enabled = !tab.cookies_enabled;
+                        return .{ .ok = if (tab.cookies_enabled) "Cookie auto-attach: on" else "Cookie auto-attach: off" };
+                    },
+                    .fuzzer => {
+                        const ctrl = self.fuzzer_controller orelse return .{ .err = .{ .message = "Fuzzer not initialized" } };
+                        ctrl.model.cookies_enabled = !ctrl.model.cookies_enabled;
+                        return .{ .ok = if (ctrl.model.cookies_enabled) "Cookie auto-attach: on" else "Cookie auto-attach: off" };
+                    },
+                    else => return .{ .err = .{ .message = "Cookie toggle applies in Repeater or Fuzzer" } },
+                }
+            },
         }
     }
 
@@ -2986,6 +3072,10 @@ pub const App = struct {
                     },
                     .ca_regen => {
                         self.status_message = "Not available in this build";
+                    },
+                    .cookies_clear => {
+                        self.cookie_jar.clear();
+                        self.status_message = "Cookies cleared";
                     },
                     .app_quit => {
                         self.should_quit = true;
@@ -4036,7 +4126,9 @@ pub const App = struct {
         const rep_sending = if (rep_tab) |tab| (tab.state != .idle and tab.state != .complete and tab.state != .failed) else false;
         const rep_state = if (rep_tab) |tab| tab.state.toUppercase() else "";
 
+        const cookie_count = self.cookie_jar.count();
         if (tele_extra) |*te| {
+            te.cookie_count = cookie_count;
             te.is_repeater_sending = rep_sending;
             te.repeater_send_state = rep_state;
             te.is_exporting = self.export_manager.is_busy;
@@ -4052,6 +4144,7 @@ pub const App = struct {
             }
         } else {
             tele_extra = .{
+                .cookie_count = cookie_count,
                 .is_repeater_sending = rep_sending,
                 .repeater_send_state = rep_state,
                 .is_exporting = self.export_manager.is_busy,

@@ -5,6 +5,7 @@ const payload_mod = @import("payload/mod.zig");
 const template_mod = @import("template.zig");
 const substitute_mod = @import("substitute.zig");
 const extract_mod = @import("extract.zig");
+const cookies_apply = @import("../cookies/apply.zig");
 const net = @import("../net/mod.zig");
 const upstream = @import("../net/upstream.zig");
 const EventLoop = net.EventLoop;
@@ -150,18 +151,23 @@ pub const Worker = struct {
                     // Baseline bypasses rate limiter and does not increment started
                     const start_ns = std.time.nanoTimestamp();
                     const deadline = start_ns + @as(i128, @intCast(plan.timeout_ns));
+                    const baseline_wire = if (plan.cookie_header) |hdr|
+                        cookies_apply.applyCookieHeader(self.arena.allocator(), plan.template.base_request, hdr) catch plan.template.base_request
+                    else
+                        plan.template.base_request;
 
                     const tr = self.executeTransport(
                         plan.target.scheme,
                         plan.target.host,
                         plan.target.port,
-                        plan.template.base_request,
+                        baseline_wire,
                         plan.target.is_head,
                         plan.addresses,
                         deadline,
                         &runtime.control.cancel,
                         false,
                     );
+                    _ = self.arena.reset(.retain_capacity);
 
                     if (tr.error_code) |ec| {
                         self.ring.push(.{ .baseline = .{ .failed = ec } }, &runtime.writer_wakeup);
@@ -332,11 +338,15 @@ pub const Worker = struct {
     ) void {
         const deadline = @as(i128, @intCast(start_ns)) + @as(i128, @intCast(plan.timeout_ns));
 
+        const job_wire = if (plan.cookie_header) |hdr|
+            cookies_apply.applyCookieHeader(self.arena.allocator(), prepared_bytes, hdr) catch prepared_bytes
+        else
+            prepared_bytes;
         const tr = self.executeTransport(
             plan.target.scheme,
             plan.target.host,
             plan.target.port,
-            prepared_bytes,
+            job_wire,
             plan.target.is_head,
             plan.addresses,
             deadline,

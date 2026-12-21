@@ -472,3 +472,52 @@ test "Repeater diff: context collapses to three lines around edits" {
     try std.testing.expectEqual(@as(usize, 33), hidden_total);
     try std.testing.expectEqual(@as(usize, 6), equal_rows);
 }
+
+test "Repeater cookies: auto-attach, manual precedence, and per-tab toggle (spec 404)" {
+    const allocator = std.testing.allocator;
+    const cookies_mod = @import("../cookies/mod.zig");
+    var jar = cookies_mod.CookieJar.init(allocator, .{});
+    defer jar.deinit();
+
+    var malformed: u64 = 0;
+    const now = std.time.timestamp();
+    const sid = cookies_mod.parse.parseSetCookie("sid=jarvalue; Path=/", now, &malformed).?;
+    try jar.storeSetCookie("127.0.0.1", "/", sid, now);
+    const extra = cookies_mod.parse.parseSetCookie("extra=jar-extra; Path=/", now, &malformed).?;
+    try jar.storeSetCookie("127.0.0.1", "/", extra, now);
+
+    var mgr = try RepeaterManager.init(allocator);
+    defer mgr.deinit();
+    mgr.cookie_jar = &jar;
+
+    const replaceEditor = struct {
+        fn run(tab: *model.RepeaterTab, raw: []const u8) !void {
+            _ = tab.editor.document.buffer.deleteBefore(tab.editor.document.buffer.len());
+            try tab.editor.document.buffer.insert(raw);
+        }
+    }.run;
+
+    // 1. Auto-attach with no manual Cookie header.
+    const tab1 = try mgr.createEmpty();
+    try replaceEditor(tab1, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    try mgr.sendSelected();
+    const req1 = tab1.history.items[tab1.history.items.len - 1].request_raw;
+    try std.testing.expect(std.mem.indexOf(u8, req1, "Cookie: sid=jarvalue; extra=jar-extra\r\n") != null);
+
+    // 2. Manual Cookie header wins; jar fills only missing names, no duplicates.
+    const tab2 = try mgr.createEmpty();
+    try replaceEditor(tab2, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: sid=manual\r\n\r\n");
+    try mgr.sendSelected();
+    const req2 = tab2.history.items[tab2.history.items.len - 1].request_raw;
+    try std.testing.expect(std.mem.indexOf(u8, req2, "Cookie: sid=manual; extra=jar-extra\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req2, "sid=jarvalue") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, req2, "sid="));
+
+    // 3. Per-tab toggle off suppresses auto-attach.
+    const tab3 = try mgr.createEmpty();
+    tab3.cookies_enabled = false;
+    try replaceEditor(tab3, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    try mgr.sendSelected();
+    const req3 = tab3.history.items[tab3.history.items.len - 1].request_raw;
+    try std.testing.expect(std.mem.indexOf(u8, req3, "Cookie:") == null);
+}

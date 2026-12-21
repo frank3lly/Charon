@@ -22,6 +22,7 @@ pub const CANONICAL_ORDER = [_][]const u8{
     "config",
     "export",
     "clipboard",
+    "cookies",
     "keys",
     "security",
 };

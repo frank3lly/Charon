@@ -45,6 +45,7 @@ pub const TOPICS = [_]HelpTopic{
         \\- config         TOML configuration files, flags, and runtime reload
         \\- export         Exporting captured sessions to HAR and JSONL formats
         \\- clipboard      OSC 52 terminal clipboard integration and copy actions
+        \\- cookies        Cookie jar capture, matching bounds, and auto-attach
         \\- keys           Keyboard navigation, Vim motions, and global shortcuts
         \\- security       Local Root CA authority, certificate forging, and safety
         \\
@@ -517,6 +518,44 @@ pub const TOPICS = [_]HelpTopic{
         ,
     },
     .{
+        .name = "cookies",
+        .aliases = &.{ "cookie", "jar" },
+        .title = "Cookie Jar",
+        .summary = "Bounded cookie capture, matching, and Repeater/Fuzzer auto-attach",
+        .body =
+        \\# Cookie Jar
+        \\
+        \\Charon maintains a bounded, mutex-guarded cookie jar populated from in-scope
+        \\Set-Cookie response headers captured by the Proxy. Repeater and Fuzzer requests
+        \\automatically carry applicable cookies. The Proxy never rewrites client cookies.
+        \\
+        \\# Matching and Bounds
+        \\
+        \\- Host-only cookies match the exact host; Domain attributes use dot-domain
+        \\  matching (example.com also matches sub.example.com)
+        \\- Path prefix matching applies, longest path first in the Cookie header
+        \\- Secure cookies are sent only over TLS; expiry follows Max-Age then Expires
+        \\- Limits: 1024 cookies, 4 KiB per value; overflow evicts least-recently-used
+        \\- Out-of-scope Set-Cookie headers are ignored with a telemetry counter
+        \\
+        \\# Commands
+        \\
+        \\- /cookies toggles auto-attach for the current Repeater tab or Fuzzer draft
+        \\- /cookies list shows host-scoped names (values redacted as ***)
+        \\- /cookies clear asks for confirmation before clearing the jar
+        \\- :cookies accepts the same subcommands from the command dock
+        \\
+        \\# Configuration
+        \\
+        \\    [cookies]
+        \\    enabled = true
+        \\    max_cookies = 1024
+        \\    max_value_bytes = 4096
+        \\
+        \\A manual Cookie header always wins; jar cookies only fill missing names.
+        ,
+    },
+    .{
         .name = "keys",
         .aliases = &.{ "keybindings", "shortcuts", "vim" },
         .title = "Keyboard Navigation and Shortcuts",
@@ -639,6 +678,10 @@ pub const TOPIC_ACTIONS = [_]TopicActions{
     .{
         .topic_name = "clipboard",
         .actions = &.{.yank},
+    },
+    .{
+        .topic_name = "cookies",
+        .actions = &.{.cookies},
     },
     .{
         .topic_name = "keys",

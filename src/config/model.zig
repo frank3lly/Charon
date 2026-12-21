@@ -316,6 +316,21 @@ pub const DecompressionConfig = struct {
     }
 };
 
+pub const CookiesConfig = struct {
+    enabled: bool = true,
+    max_cookies: u16 = 1024,
+    max_value_bytes: u32 = 4096,
+
+    pub fn clone(self: *const CookiesConfig) CookiesConfig {
+        return self.*;
+    }
+
+    pub fn deinit(self: *CookiesConfig, allocator: std.mem.Allocator) void {
+        _ = self;
+        _ = allocator;
+    }
+};
+
 pub const Config = struct {
     allocator: std.mem.Allocator,
     proxy: ProxyConfig,
@@ -329,6 +344,7 @@ pub const Config = struct {
     fuzzer: FuzzerConfig,
     clipboard: ClipboardConfig,
     decompression: DecompressionConfig = .{},
+    cookies: CookiesConfig = .{},
 
     pub fn initDefault(allocator: std.mem.Allocator) !Config {
         const host = try allocator.dupe(u8, "127.0.0.1");
@@ -412,6 +428,7 @@ pub const Config = struct {
                 .max_bytes = 102400,
             },
             .decompression = .{},
+            .cookies = .{},
         };
     }
 
@@ -429,6 +446,7 @@ pub const Config = struct {
             .fuzzer = try self.fuzzer.clone(allocator),
             .clipboard = try self.clipboard.clone(allocator),
             .decompression = self.decompression.clone(),
+            .cookies = self.cookies.clone(),
         };
     }
 
@@ -441,5 +459,6 @@ pub const Config = struct {
         self.fuzzer.deinit(self.allocator);
         self.clipboard.deinit(self.allocator);
         self.decompression.deinit(self.allocator);
+        self.cookies.deinit(self.allocator);
     }
 };

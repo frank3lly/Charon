@@ -40,6 +40,7 @@ const TableType = enum {
     fuzzer,
     clipboard,
     display_decompression,
+    cookies,
 };
 
 pub fn parseToml(allocator: std.mem.Allocator, source: []const u8) ParseResult {
@@ -259,6 +260,8 @@ const Parser = struct {
                         self.current_table = .clipboard;
                     } else if (std.mem.eql(u8, header_name, "display.decompression")) {
                         self.current_table = .display_decompression;
+                    } else if (std.mem.eql(u8, header_name, "cookies")) {
+                        self.current_table = .cookies;
                     } else {
                         return self.fail(line_no, idx + 2, "Unknown table header");
                     }
@@ -610,6 +613,17 @@ const Parser = struct {
                     self.config.clipboard.max_bytes = @intCast(try self.parseU64(line, val_idx, line_no));
                 } else {
                     return self.fail(line_no, 1, "Unknown key in [clipboard]");
+                }
+            },
+            .cookies => {
+                if (std.mem.eql(u8, key, "enabled")) {
+                    self.config.cookies.enabled = try self.parseBool(line, val_idx, line_no);
+                } else if (std.mem.eql(u8, key, "max_cookies")) {
+                    self.config.cookies.max_cookies = try self.parseU16(line, val_idx, line_no);
+                } else if (std.mem.eql(u8, key, "max_value_bytes")) {
+                    self.config.cookies.max_value_bytes = try self.parseU32(line, val_idx, line_no);
+                } else {
+                    return self.fail(line_no, 1, "Unknown key in [cookies]");
                 }
             },
             .display_decompression => {

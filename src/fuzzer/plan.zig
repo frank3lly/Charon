@@ -176,6 +176,9 @@ pub const AttackPlan = struct {
     /// Spec 402: optional worker-side extraction pattern, copied from the
     /// model at plan creation (workers only read it).
     extract_pattern: ?extract_mod.ExtractPattern = null,
+    /// Spec 404: Cookie header value snapshot captured once at attack start
+    /// (null when the jar is disabled/empty or auto-attach is off).
+    cookie_header: ?[]u8 = null,
 
     pub fn multiList(self: *const AttackPlan) bool {
         return self.attack_type.isMultiList();
@@ -195,6 +198,10 @@ pub const AttackPlan = struct {
         self.target.deinit(self.allocator);
         self.allocator.free(self.addresses);
         self.addresses = &.{};
+        if (self.cookie_header) |hdr| {
+            self.allocator.free(hdr);
+            self.cookie_header = null;
+        }
     }
 };
 

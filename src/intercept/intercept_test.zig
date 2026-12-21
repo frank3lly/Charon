@@ -375,7 +375,7 @@ test "Integration: intercept, hold, forward byte-for-byte, drop, overflow, timeo
     conns[0].buf_len = n;
 
     // Process connection through pipeline gate
-    pipeline.processConnection(&listener, &conns[0], &ring, &store, &ctrl, null);
+    pipeline.processConnection(&listener, &conns[0], &ring, &store, &ctrl, null, null);
 
     // Assert request is held!
     try std.testing.expectEqual(ConnectionState.intercepted_request, conns[0].state);
@@ -396,10 +396,10 @@ test "Integration: intercept, hold, forward byte-for-byte, drop, overflow, timeo
     try std.testing.expectEqual(ConnectionState.queued_for_upstream, conns[0].state);
 
     // Step pipeline to perform upstream write
-    pipeline.processConnection(&listener, &conns[0], &ring, &store, &ctrl, null);
+    pipeline.processConnection(&listener, &conns[0], &ring, &store, &ctrl, null, null);
     try std.testing.expectEqual(ConnectionState.forwarding_to_upstream, conns[0].state);
 
-    pipeline.processConnection(&listener, &conns[0], &ring, &store, &ctrl, null);
+    pipeline.processConnection(&listener, &conns[0], &ring, &store, &ctrl, null, null);
     try std.testing.expectEqual(ConnectionState.reading_response, conns[0].state);
 
     const received_len = try std.posix.read(upstream_pair[1], &upstream_buf);

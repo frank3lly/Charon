@@ -1013,3 +1013,86 @@ test "Spec 402: /extract validation, status, clear and /chain commands via App" 
         else => return error.ExpectedUsageError,
     }
 }
+
+test "Spec 404: /cookies toggles, redacted list, clear confirmation, reload, telemetry" {
+    const allocator = std.testing.allocator;
+    const cookies_mod = @import("../cookies/mod.zig");
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.terminal.cols = 120;
+    app.terminal.rows = 40;
+    app.setActiveTab(.repeater);
+    const tab = app.repeater_manager.?.getSelectedTab().?;
+
+    const now = std.time.timestamp();
+    var malformed: u64 = 0;
+    const sc1 = cookies_mod.parse.parseSetCookie("session=secretvalue; Path=/", now, &malformed).?;
+    try app.cookie_jar.storeSetCookie("example.com", "/", sc1, now);
+    const sc2 = cookies_mod.parse.parseSetCookie("pref=darkmode; Path=/", now, &malformed).?;
+    try app.cookie_jar.storeSetCookie("example.com", "/", sc2, now);
+
+    // /cookies list shows scoped names with values redacted.
+    const list_res = app.executeAction(.{ .id = .cookies, .args = &.{"list"} });
+    try std.testing.expect(list_res == .ok);
+    try std.testing.expect(std.mem.indexOf(u8, list_res.ok, "session=***") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_res.ok, "pref=***") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_res.ok, "secretvalue") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_res.ok, "darkmode") == null);
+
+    // Toggle applies per Repeater tab and per Fuzzer draft.
+    try std.testing.expect(tab.cookies_enabled);
+    const t1 = app.executeAction(.{ .id = .cookies });
+    try std.testing.expect(t1 == .ok);
+    try std.testing.expect(!tab.cookies_enabled);
+    _ = app.executeAction(.{ .id = .cookies });
+    try std.testing.expect(tab.cookies_enabled);
+
+    app.setActiveTab(.fuzzer);
+    const ctrl = app.fuzzer_controller.?;
+    try std.testing.expect(ctrl.model.cookies_enabled);
+    _ = app.executeAction(.{ .id = .cookies });
+    try std.testing.expect(!ctrl.model.cookies_enabled);
+    _ = app.executeAction(.{ .id = .cookies });
+    try std.testing.expect(ctrl.model.cookies_enabled);
+
+    // Clear requires confirmation; accepting clears the jar.
+    const clear_res = app.executeAction(.{ .id = .cookies, .args = &.{"clear"} });
+    switch (clear_res) {
+        .needs_confirmation => |conf| {
+            try std.testing.expectEqual(@import("command.zig").ActionId.cookies_clear, conf.action);
+            try std.testing.expect(std.mem.indexOf(u8, conf.prompt, "Clear") != null);
+            app.confirmation_modal = conf;
+            app.handleKey(.{ .key = .char, .ch = 'y' });
+        },
+        else => return error.ExpectedConfirmation,
+    }
+    try std.testing.expectEqual(@as(usize, 0), app.cookie_jar.count());
+
+    // Telemetry shows the cookie count when the jar is populated.
+    app.setActiveTab(.repeater);
+    try app.cookie_jar.storeSetCookie("example.com", "/", sc1, now);
+    const frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(frame);
+    const plain = try stripAnsiAlloc(allocator, frame);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Cookies 1") != null);
+
+    // Reloading config applies limits immediately and can disable attachment.
+    try app.cookie_jar.storeSetCookie("example.com", "/", sc2, now);
+    try std.testing.expectEqual(@as(usize, 2), app.cookie_jar.count());
+    app.applyCookieConfig(.{ .enabled = true, .max_cookies = 1, .max_value_bytes = 4096 });
+    try std.testing.expectEqual(@as(usize, 1), app.cookie_jar.count());
+    app.applyCookieConfig(.{ .enabled = false, .max_cookies = 1, .max_value_bytes = 4096 });
+    var count: usize = 0;
+    try std.testing.expect(try app.cookie_jar.snapshotHeader(allocator, "example.com", "/", false, now, &count) == null);
+
+    // Dock parser accepts both /cookies and :cookies forms.
+    var scratch: [512]u8 = undefined;
+    const p1 = @import("command.zig").parseCommand("/cookies list", app.getActionContext(), &scratch);
+    try std.testing.expect(p1 == .ok);
+    try std.testing.expectEqual(@import("command.zig").ActionId.cookies, p1.ok.id);
+    try std.testing.expectEqualStrings("list", p1.ok.args[0]);
+    const p2 = @import("command.zig").parseCommand(":cookies clear", app.getActionContext(), &scratch);
+    try std.testing.expect(p2 == .ok);
+    try std.testing.expectEqualStrings("clear", p2.ok.args[0]);
+}

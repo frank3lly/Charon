@@ -30,18 +30,23 @@ pub fn render(
 ) !void {
     if (width == 0 or height == 0) return;
 
-    // Fixed fields occupy rows 0..6; rows 7..8 show extraction/chain
-    // status (Spec 402 §3.2); multi-list types use the remaining rows for
-    // per-position slot summaries (Spec 401 §3.9), one row per slot.
-    const slot_start_row: u16 = 9;
+    // Fixed fields occupy rows 0..6; rows 7..9 show extraction/chain and
+    // cookie baseline status (Specs 402/404); multi-list types use the
+    // remaining rows for per-position slot summaries (Spec 401 §3.9).
+    const slot_start_row: u16 = 10;
 
     var row: u16 = first_row;
     const end_row: u16 = first_row + height;
     while (row < end_row) : (row += 1) {
-        if (row == 7 or row == 8) {
+        if (row == 7 or row == 8 or row == 9) {
             try writer.writeAll(Theme.SURFACE ++ Theme.FG_MUTED ++ "  ");
             var status_buf: [256]u8 = undefined;
-            const status_line: []const u8 = if (row == 7) blk: {
+            const status_line: []const u8 = if (row == 9) blk: {
+                break :blk std.fmt.bufPrint(&status_buf, "Baseline: cookies: {d} · auto-attach {s}", .{
+                    model.baseline_cookie_count,
+                    if (model.cookies_enabled) "on" else "off",
+                }) catch "Baseline: cookies: 0";
+            } else if (row == 7) blk: {
                 if (model.extract_pattern) |*pat| {
                     const matches: u64 = if (model.runtime) |rt| rt.counters.extract_matches.load(.acquire) else 0;
                     break :blk std.fmt.bufPrint(&status_buf, "Extract: {s} · {d} matches", .{ pat.patternSlice(), matches }) catch "Extract: pattern";
@@ -190,12 +195,14 @@ test "Spec 402: payload configuration shows extract pattern and chain source sta
         .target_position = 0,
         .values = try model_mod.payload_mod.MemorySource.init(allocator, &chain_values),
     };
+    model.baseline_cookie_count = 3;
 
     var buf: [4096]u8 = undefined;
     var fbs = std.io.fixedBufferStream(&buf);
-    try render(fbs.writer(), &model, 0, 80, 10, false, 0);
+    try render(fbs.writer(), &model, 0, 80, 11, false, 0);
     const text = fbs.getWritten();
     try std.testing.expect(std.mem.indexOf(u8, text, "Extract: value=\"([^\"]+)\" · 0 matches") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "Chain: attack #7 · 2 extracts · pos 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Baseline: cookies: 3 · auto-attach on") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "Pos 1: Chain attack #7 (2 extracts)") != null);
 }

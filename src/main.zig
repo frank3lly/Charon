@@ -124,6 +124,7 @@ pub fn main() !void {
     tui_app.event_ring = event_ring;
     tui_app.config.deinit();
     tui_app.config = try loaded.config.clone(allocator);
+    tui_app.applyCookieConfig(tui_app.config.cookies);
     coord.app = &tui_app;
     coord.app_initialized = true;
 
@@ -144,7 +145,7 @@ pub fn main() !void {
 
         // Process any received client requests and forward
         for (listener.connections) |*conn| {
-            Charon.proxy.processConnection(&listener, conn, event_ring, &session_store, &intercept_controller, &tui_app.scope);
+            Charon.proxy.processConnection(&listener, conn, event_ring, &session_store, &intercept_controller, &tui_app.scope, tui_app.cookie_jar);
         }
 
         // Sweep expired held requests
@@ -244,6 +245,7 @@ pub fn main() !void {
                     loaded.config = c.config;
                     tui_app.config.deinit();
                     tui_app.config = app_config;
+                    tui_app.applyCookieConfig(tui_app.config.cookies);
                     tui_app.scope.deinit();
                     tui_app.scope = app_scope;
                     tui_app.status_message = "Configuration reloaded";

@@ -10,6 +10,7 @@ pub const tui = @import("tui/mod.zig");
 pub const session = @import("session/mod.zig");
 pub const intercept = @import("intercept/mod.zig");
 pub const repeater = @import("repeater/mod.zig");
+pub const cookies = @import("cookies/mod.zig");
 pub const export_mod = @import("export/mod.zig");
 pub const config = @import("config/mod.zig");
 pub const fuzzer = @import("fuzzer/mod.zig");
@@ -32,6 +33,7 @@ test "all tests" {
     _ = session;
     _ = intercept;
     _ = repeater;
+    _ = cookies;
     _ = export_mod;
     _ = @import("export/tests.zig");
     _ = config;

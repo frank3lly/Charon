@@ -119,6 +119,12 @@ Select syntax and interface theme palette.
 .TP
 .BI "/export " format
 Export captured traffic or fuzzing results.
+.TP
+.BI "/cookies [" "list|clear" "]"
+Toggle cookie auto-attach for the active Repeater tab or Fuzzer draft.
+With "list", show host-scoped cookie names with values redacted. With "clear",
+ask for confirmation and then empty the cookie jar. The ":cookies" form accepts
+the same subcommands.
 .SH FUZZER
 The Charon Fuzzer executes high-speed parameterized HTTP requests against target endpoints.
 Payload insertion points are specified in the request template using section markers (\fB§marker§\fR).
@@ -168,6 +174,26 @@ Show the chained source attack, extract count, and target position.
 .PP
 Results are spooled out-of-core to temporary disk storage and support multi-criteria external merge sorting,
 instant pagination, payload filtering, and JSONL/CSV export.
+.SH COOKIES
+The cookie jar captures in-scope Set-Cookie response headers from the Proxy and
+applies them to Repeater and Fuzzer requests. The Proxy itself never rewrites
+client cookies. Cookies are keyed by host, path, and name with RFC 6265 dot-domain
+matching for Domain attributes, path-prefix matching ordered longest path first,
+Secure-only transmission over TLS, and lazy expiration from Max-Age or Expires.
+The jar is bounded to 1024 cookies and 4096 bytes per value with LRU eviction;
+out-of-scope Set-Cookie headers are ignored and counted.
+A manual Cookie header always wins; jar cookies only fill names it lacks.
+.PP
+Configuration section:
+.PP
+.nf
+[cookies]
+enabled = true
+max_cookies = 1024
+max_value_bytes = 4096
+.fi
+.PP
+Changes reload transactionally; lower caps evict excess entries immediately.
 .SH CONFIGURATION
 Configuration files use TOML syntax. Charon recognizes the following configuration sections:
 .TP

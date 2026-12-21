@@ -250,6 +250,7 @@ pub fn processConnection(
     session_store: ?*@import("../session/store.zig").SessionStore,
     controller: ?*@import("../intercept/controller.zig").InterceptController,
     scope: ?*const @import("../scope/mod.zig").Scope,
+    cookies: ?*@import("../cookies/mod.zig").CookieJar,
 ) void {
     if (conn.state == .idle or conn.state == .closing or conn.state == .intercepted_request) return;
 
@@ -481,6 +482,21 @@ pub fn processConnection(
                         std.time.nanoTimestamp(),
                     ) catch {};
                 }
+                // Spec 404 §3.1: in-scope Set-Cookie headers feed the jar.
+                if (cookies) |jar| {
+                    jar.storeFromResponse(
+                        conn.current_event.getHost(),
+                        conn.current_event.getPath(),
+                        conn.is_tls,
+                        response.raw,
+                        std.time.timestamp(),
+                    ) catch |err| {
+                        std.log.warn("Cookie capture failed on conn #{d}: {}", .{ conn.id, err });
+                    };
+                }
+            } else if (!conn.in_scope) {
+                // Out-of-scope Set-Cookie headers are ignored and counted.
+                if (cookies) |jar| jar.noteOutOfScopeResponse(response.raw);
             }
         } else if (result.eof) {
             failConnection(listener, conn, "Incomplete upstream response");

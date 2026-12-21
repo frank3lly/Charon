@@ -49,6 +49,9 @@ pub const TelemetryInfo = struct {
     // Visual mode telemetry (Spec 306 Section 9)
     visual_byte_count: ?usize = null,
 
+    // Cookie jar telemetry (Spec 404)
+    cookie_count: usize = 0,
+
     // Filter telemetry (Spec 310 Section 5, 9)
     filter_in_progress: bool = false,
     filter_processed: usize = 0,
@@ -187,6 +190,17 @@ pub fn renderTelemetryBar(writer: anytype, width: u16, info: TelemetryInfo) !voi
     try writer.print(" {s}Workspace {s}{s} ", .{ Theme.FG_MUTED, Theme.FG_TEXT_STRONG, info.workspace_name });
     try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
     printed_cols += 1 + 10 + info.workspace_name.len + 1 + 1;
+
+    // Cookies (Spec 404, if space permits)
+    if (info.cookie_count > 0) {
+        var cookie_buf: [24]u8 = undefined;
+        const cookie_str = std.fmt.bufPrint(&cookie_buf, "{d}", .{info.cookie_count}) catch "0";
+        if (width > printed_cols + 12 + cookie_str.len) {
+            try writer.print(" {s}Cookies {s}{s} ", .{ Theme.FG_MUTED, Theme.FG_TEXT_STRONG, cookie_str });
+            try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+            printed_cols += 1 + 8 + cookie_str.len + 1 + 1;
+        }
+    }
 
     // Intercept queue info (if held)
     if (info.is_intercept_held and info.intercept_total > 0) {
@@ -364,6 +378,17 @@ fn renderFuzzerTelemetry(writer: anytype, width: u16, info: TelemetryInfo, print
         try writer.print(" {s}{s} ", .{ Theme.FG_MUTED, rate_str });
         try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
         printed_cols.* += 1 + rate_str.len + 1 + 1;
+    }
+
+    // Cookies (Spec 404, if space permits)
+    if (info.cookie_count > 0) {
+        var cookie_buf: [24]u8 = undefined;
+        const cookie_str = std.fmt.bufPrint(&cookie_buf, "{d}", .{info.cookie_count}) catch "0";
+        if (width > printed_cols.* + 12 + cookie_str.len) {
+            try writer.print(" {s}Cookies {s}{s} ", .{ Theme.FG_MUTED, Theme.FG_TEXT_STRONG, cookie_str });
+            try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+            printed_cols.* += 1 + 8 + cookie_str.len + 1 + 1;
+        }
     }
 
     // Right-side: Active Pane & navigation hint

@@ -21,6 +21,7 @@ pub const position_mod = @import("position.zig");
 pub const substitute_mod = @import("substitute.zig");
 pub const payload_mod = @import("payload/mod.zig");
 const extract_mod = @import("extract.zig");
+const cookie_mod = @import("../cookies/mod.zig");
 
 pub const WordlistIndexer = struct {
     allocator: std.mem.Allocator,
@@ -116,6 +117,8 @@ pub const FuzzerController = struct {
     selected_field: u3 = 0,
     next_attack_id: AttackId = 1,
     indexing_task: ?*WordlistIndexer = null,
+    /// Spec 404: optional shared cookie jar; snapshotted once per attack.
+    cookie_jar: ?*cookie_mod.CookieJar = null,
 
     pub fn init(allocator: std.mem.Allocator) !FuzzerController {
         const model = try FuzzerModel.init(allocator);
@@ -947,6 +950,28 @@ pub const FuzzerController = struct {
         var plan_owned = true;
         errdefer if (plan_owned) plan.deinit();
         plan.extract_pattern = self.model.extract_pattern;
+        self.model.baseline_cookie_count = 0;
+        if (self.cookie_jar) |jar| {
+            if (self.model.cookies_enabled) {
+                var cookie_count: usize = 0;
+                const header = try jar.snapshotHeader(
+                    self.model.allocator,
+                    prepared.host,
+                    prepared.origin_target,
+                    prepared.scheme == .https,
+                    std.time.timestamp(),
+                    &cookie_count,
+                );
+                if (header) |hdr| {
+                    if (hdr.len > 0) {
+                        plan.cookie_header = hdr;
+                        self.model.baseline_cookie_count = cookie_count;
+                    } else {
+                        self.model.allocator.free(hdr);
+                    }
+                }
+            }
+        }
 
         // The confirmed flag gates exactly one start; a later cluster bomb
         // must ask again.
@@ -1096,6 +1121,7 @@ pub const FuzzerController = struct {
         self.model.template_dirty = false;
         self.model.config_dirty = false;
         self.model.cluster_bomb_confirmed = false;
+        self.model.baseline_cookie_count = 0;
         if (self.model.diagnostic) |d| {
             allocator.free(d);
             self.model.diagnostic = null;

@@ -1414,3 +1414,104 @@ test "controller: chained source mixes with payload slots in Pitchfork (spec 402
     try std.testing.expect(saw_first and saw_second);
     try std.testing.expect(ctrl.model.chain_source != null);
 }
+
+test "controller: jar snapshot applied to baseline and workers, cookie count badge (spec 404)" {
+    const allocator = std.testing.allocator;
+    const cookies_mod = @import("../cookies/mod.zig");
+
+    var recorder = RequestRecorder.init(allocator);
+    defer recorder.deinit(allocator);
+    global_recorder = &recorder;
+    global_allocator = allocator;
+    defer {
+        global_recorder = null;
+        global_allocator = null;
+    }
+
+    var jar = cookies_mod.CookieJar.init(allocator, .{});
+    defer jar.deinit();
+    var malformed: u64 = 0;
+    const now = std.time.timestamp();
+    const sc = cookies_mod.parse.parseSetCookie("sid=session123; Path=/", now, &malformed).?;
+    try jar.storeSetCookie("localhost", "/", sc, now);
+
+    var ctrl = try fuzzer_controller_mod.FuzzerController.init(allocator);
+    defer ctrl.deinit();
+    worker_mod.test_transport_override = mockExtractFixtureTransport;
+    defer worker_mod.test_transport_override = null;
+    ctrl.cookie_jar = &jar;
+    ctrl.model.concurrency = 1;
+
+    const raw = "GET /v?q=\xC2\xA7q\xC2\xA7 HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    _ = ctrl.model.editor.document.buffer.deleteBefore(ctrl.model.editor.document.buffer.len());
+    try ctrl.model.editor.document.buffer.insert(raw);
+    ctrl.model.editor.document.revision +%= 1;
+    try ctrl.recompileTemplate(true);
+    try ctrl.setNumericRange(1, 2, 1);
+
+    try ctrl.startAttackWithStore(null);
+    try std.testing.expectEqual(@as(usize, 1), ctrl.model.baseline_cookie_count);
+    const runtime = ctrl.model.runtime.?;
+    try std.testing.expect(runtime.plan.cookie_header != null);
+    try std.testing.expectEqualStrings("sid=session123", runtime.plan.cookie_header.?);
+
+    // Clearing the live jar after the snapshot must not change the attack's
+    // baseline/worker cookie header.
+    jar.clear();
+    var waited: usize = 0;
+    while (ctrl.model.state != .completed and waited < 5000) : (waited += 1) {
+        ctrl.tick();
+        std.time.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@import("model.zig").AttackState.completed, ctrl.model.state);
+
+    // Baseline + 2 fuzz jobs all carry the snapshotted cookie header.
+    try std.testing.expect(recorder.requests.items.len >= 3);
+    for (recorder.requests.items) |wire| {
+        try std.testing.expect(std.mem.indexOf(u8, wire, "Cookie: sid=session123\r\n") != null);
+    }
+}
+
+test "attack runtime: cookie merge preserves payload-overridden Cookie header (spec 404)" {
+    const allocator = std.testing.allocator;
+
+    var recorder = RequestRecorder.init(allocator);
+    defer recorder.deinit(allocator);
+    global_recorder = &recorder;
+    global_allocator = allocator;
+    defer {
+        global_recorder = null;
+        global_allocator = null;
+    }
+
+    const raw = "GET / HTTP/1.1\r\nHost: example.com\r\nCookie: sid=\xC2\xA7s\xC2\xA7\r\n\r\n";
+    const template = try template_mod.compile(allocator, raw, 0, true, null);
+    const target = PreparedTarget{
+        .scheme = .http,
+        .host = try allocator.dupe(u8, "example.com"),
+        .port = 80,
+        .is_head = false,
+    };
+    const dummy_addr = [_]std.net.Address{try std.net.Address.parseIp4("127.0.0.1", 80)};
+    const payload_one = PayloadSource{ .memory = try MemorySource.init(allocator, &[_][]const u8{"override"}) };
+    const payloads = try singleSourceSlice(allocator, payload_one);
+    var plan = try createPlan(allocator, 404, .battering_ram, template, payloads, 1, 0, 5000, target, &dummy_addr);
+    plan.cookie_header = try allocator.dupe(u8, "sid=jar; extra=1");
+
+    const runtime = try AttackRuntime.create(allocator, plan, true);
+    defer runtime.destroy();
+    for (runtime.workers) |*w| w.transport_override = mockRecordingTransport;
+
+    try runtime.start();
+    while (runtime.control.phase_atomic.load(.acquire) != @intFromEnum(Phase.completed)) {
+        std.time.sleep(1 * std.time.ns_per_ms);
+    }
+    runtime.joinAll();
+
+    // Requests[0] is baseline ("s"), requests[1] is the fuzz job ("override").
+    try std.testing.expect(recorder.requests.items.len >= 2);
+    const fuzz_req = recorder.requests.items[1];
+    try std.testing.expect(std.mem.indexOf(u8, fuzz_req, "Cookie: sid=override; extra=1\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fuzz_req, "sid=jar") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, fuzz_req, "sid="));
+}
