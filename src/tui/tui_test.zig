@@ -1096,3 +1096,195 @@ test "Spec 404: /cookies toggles, redacted list, clear confirmation, reload, tel
     try std.testing.expect(p2 == .ok);
     try std.testing.expectEqualStrings("clear", p2.ok.args[0]);
 }
+
+fn writeImportTempFile(allocator: std.mem.Allocator, name: []const u8, content: []const u8) ![]u8 {
+    const path = try std.fmt.allocPrint(allocator, "/tmp/opencode/{s}-{d}-{d}.har", .{ name, std.posix.system.getpid(), std.time.nanoTimestamp() });
+    errdefer allocator.free(path);
+    var f = try std.fs.cwd().createFile(path, .{ .truncate = true });
+    defer f.close();
+    try f.writeAll(content);
+    return path;
+}
+
+test "Spec 405: :import curl matrix creates a tab with scheme/port and explicit errors" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.setActiveTab(.repeater);
+    const mgr = app.repeater_manager.?;
+    const tabs_before = mgr.tabs.items.len;
+
+    const cmd = "curl -X POST 'https://api.example.com:8443/submit?q=1' -H 'X-A: one' -H 'X-A: two' -H 'Content-Type: application/json' -b 'sid=1' -u 'u:p' --data-raw '{\"k\":\"v v\"}' -k -L --compressed";
+    const res = app.executeAction(.{ .id = .import_curl, .args = &.{cmd} });
+    try std.testing.expect(res == .ok);
+    try std.testing.expect(std.mem.indexOf(u8, res.ok, "--compressed ignored") != null);
+    try std.testing.expectEqual(tabs_before + 1, mgr.tabs.items.len);
+    const tab = mgr.getSelectedTab().?;
+    try std.testing.expectEqual(@import("../http/owned_request.zig").Scheme.https, tab.source_scheme);
+    try std.testing.expectEqual(@as(u16, 8443), tab.source_port);
+    try std.testing.expect(!tab.upstream_verify);
+    try std.testing.expect(tab.follow_redirects);
+    try std.testing.expect(app.repeater_follow_redirects);
+    const raw = try tab.editor.document.buffer.toOwnedSlice(allocator);
+    defer allocator.free(raw);
+    try std.testing.expect(std.mem.startsWith(u8, raw, "POST /submit?q=1 HTTP/1.1\r\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "X-A:"));
+    try std.testing.expect(std.mem.indexOf(u8, raw, "X-A: two\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "X-A: one") == null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "Content-Type: application/json\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "Cookie: sid=1\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "Authorization: Basic dTpw\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, raw, "\r\n\r\n{\"k\":\"v v\"}"));
+    try std.testing.expectEqual(@import("tab_bar.zig").Tab.repeater, app.active_tab);
+
+    // Unknown flag: named diagnostic, no tab created.
+    const bad = app.executeAction(.{ .id = .import_curl, .args = &.{"curl --bogus https://api.example.com/"} });
+    switch (bad) {
+        .err => |diag| try std.testing.expect(std.mem.indexOf(u8, diag.message, "--bogus") != null),
+        else => return error.ExpectedUsageError,
+    }
+    try std.testing.expectEqual(tabs_before + 1, mgr.tabs.items.len);
+
+    // Unquoted multi-token command is a usage error with an example.
+    const usage = app.executeAction(.{ .id = .import_curl, .args = &.{ "curl", "-X", "GET", "http://example.com/" } });
+    switch (usage) {
+        .err => |diag| {
+            try std.testing.expect(std.mem.indexOf(u8, diag.message, ":import curl") != null);
+            try std.testing.expect(std.mem.indexOf(u8, diag.message, "quote") != null);
+        },
+        else => return error.ExpectedUsageError,
+    }
+    try std.testing.expectEqual(tabs_before + 1, mgr.tabs.items.len);
+
+    // Dock parser keeps the quoted curl command as one argument.
+    var scratch: [512]u8 = undefined;
+    const parsed = @import("command.zig").parseCommand(":import curl 'curl -H \"X: y\" http://example.com/'", app.getActionContext(), &scratch);
+    switch (parsed) {
+        .ok => |req| {
+            try std.testing.expectEqual(@import("command.zig").ActionId.import_curl, req.id);
+            try std.testing.expectEqual(@as(usize, 1), req.args.len);
+            try std.testing.expectEqualStrings("curl -H \"X: y\" http://example.com/", req.args[0]);
+        },
+        else => return error.ExpectedUsageError,
+    }
+    const parsed_har = @import("command.zig").parseCommand(":import har /tmp/session.har", app.getActionContext(), &scratch);
+    switch (parsed_har) {
+        .ok => |req| {
+            try std.testing.expectEqual(@import("command.zig").ActionId.import_har, req.id);
+            try std.testing.expectEqualStrings("/tmp/session.har", req.args[0]);
+        },
+        else => return error.ExpectedUsageError,
+    }
+}
+
+test "Spec 405: :import har flow, events, busy refusal, cap confirmation, malformed abort" {
+    const allocator = std.testing.allocator;
+    const har_json =
+        \\{"log":{"version":"1.2","entries":[
+        \\{"startedDateTime":"2024-01-02T00:00:00Z","time":5.5,
+        \\ "request":{"method":"GET","url":"http://a.test/one","headers":[]},
+        \\ "response":{"status":200,"statusText":"OK","headers":[],"content":{"text":"alpha"}}},
+        \\{"startedDateTime":"2024-01-01T00:00:00Z","time":2.0,
+        \\ "request":{"method":"GET","url":"http://b.test/two","headers":[]},
+        \\ "response":{"status":404,"statusText":"Not Found","headers":[],"content":{"text":"beta"}}}
+        \\]}}
+    ;
+    const one_json =
+        \\{"log":{"version":"1.2","entries":[
+        \\{"startedDateTime":"2024-01-03T00:00:00Z","time":1.0,
+        \\ "request":{"method":"GET","url":"http://c.test/three","headers":[]},
+        \\ "response":{"status":201,"statusText":"Created","headers":[],"content":{"text":"gamma"}}}
+        \\]}}
+    ;
+    const bad_json = "{\"log\":{\"version\":\"1.2\",\"entries\":[{\"startedDateTime\"";
+    const path = try writeImportTempFile(allocator, "app-har", har_json);
+    defer allocator.free(path);
+    defer std.fs.cwd().deleteFile(path) catch {};
+    const one_path = try writeImportTempFile(allocator, "app-har-one", one_json);
+    defer allocator.free(one_path);
+    defer std.fs.cwd().deleteFile(one_path) catch {};
+    const bad_path = try writeImportTempFile(allocator, "app-har-bad", bad_json);
+    defer allocator.free(bad_path);
+    defer std.fs.cwd().deleteFile(bad_path) catch {};
+
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.config.history.max_exchanges = 2;
+    var store = try @import("../session/store.zig").SessionStore.init(allocator, .{ .capacity = 2 });
+    defer store.deinit();
+    app.session_store = &store;
+
+    // Busy filter rebuild refusal.
+    app.filter_rebuild_in_progress = true;
+    const busy = app.executeAction(.{ .id = .import_har, .args = &.{path} });
+    switch (busy) {
+        .err => |diag| try std.testing.expect(std.mem.indexOf(u8, diag.message, "busy") != null),
+        else => return error.ExpectedImportError,
+    }
+    try std.testing.expectEqual(@as(usize, 0), store.len);
+    app.filter_rebuild_in_progress = false;
+
+    // Malformed JSON aborts with a stable message and no history changes.
+    const malformed = app.executeAction(.{ .id = .import_har, .args = &.{bad_path} });
+    switch (malformed) {
+        .err => |diag| try std.testing.expectEqualStrings("Malformed HAR JSON", diag.message),
+        else => return error.ExpectedImportError,
+    }
+    try std.testing.expectEqual(@as(usize, 0), store.len);
+    try std.testing.expectEqual(@as(usize, 0), app.events.items.len);
+
+    // Success: store + events ordered by HAR timestamps, imported origin.
+    const ok = app.executeAction(.{ .id = .import_har, .args = &.{path} });
+    try std.testing.expect(ok == .ok);
+    try std.testing.expect(std.mem.indexOf(u8, ok.ok, "Imported 2 exchanges") != null);
+    try std.testing.expectEqual(@as(usize, 2), store.len);
+    try std.testing.expectEqual(@as(usize, 2), app.events.items.len);
+    try std.testing.expectEqualStrings("b.test", app.events.items[0].getHost());
+    try std.testing.expectEqualStrings("a.test", app.events.items[1].getHost());
+    try std.testing.expectEqual(@import("tab_bar.zig").Tab.proxy, app.active_tab);
+    const snap = try store.snapshot(allocator);
+    defer {
+        for (snap) |*e| e.deinit();
+        allocator.free(snap);
+    }
+    try std.testing.expectEqual(@import("../session/exchange.zig").ExchangeOrigin.imported, snap[0].origin);
+    try std.testing.expectEqualStrings("b.test", snap[0].host);
+    try std.testing.expectEqualStrings("a.test", snap[1].host);
+
+    // History cap confirmation: decline leaves store unchanged.
+    app.setActiveTab(.repeater);
+    const cap_res = app.executeAction(.{ .id = .import_har, .args = &.{one_path} });
+    switch (cap_res) {
+        .needs_confirmation => |conf| {
+            try std.testing.expectEqual(@import("command.zig").ActionId.import_confirm, conf.action);
+            try std.testing.expect(std.mem.indexOf(u8, conf.prompt, "exceed history cap") != null);
+            app.confirmation_modal = conf;
+            app.handleKey(.{ .key = .char, .ch = 'n' });
+        },
+        else => return error.ExpectedConfirmation,
+    }
+    try std.testing.expectEqual(@as(usize, 2), store.len);
+    try std.testing.expect(app.pending_import_har_path == null);
+
+    // Accept confirmation: import proceeds despite cap (store evicts oldest).
+    const cap_res2 = app.executeAction(.{ .id = .import_har, .args = &.{one_path} });
+    switch (cap_res2) {
+        .needs_confirmation => |conf| {
+            app.confirmation_modal = conf;
+            app.handleKey(.{ .key = .char, .ch = 'y' });
+        },
+        else => return error.ExpectedConfirmation,
+    }
+    try std.testing.expectEqual(@as(usize, 2), store.len);
+    try std.testing.expect(app.pending_import_har_path == null);
+    var found_c = false;
+    for (0..2) |i| {
+        const slot_idx = (store.head + i) % store.slots.len;
+        if (store.slots[slot_idx]) |*ex| {
+            if (std.mem.eql(u8, ex.host, "c.test")) found_c = true;
+        }
+    }
+    try std.testing.expect(found_c);
+    try std.testing.expect(app.status_message != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.status_message.?, "Imported 1 exchanges") != null);
+}

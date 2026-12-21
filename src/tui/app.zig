@@ -78,6 +78,9 @@ pub const App = struct {
     confirmation_prompt: ?ConfirmationType = null,
     command_history: @import("command.zig").CommandHistory = @import("command.zig").CommandHistory.init(),
     confirmation_modal: ?@import("command.zig").Confirmation = null,
+    pending_import_har_path: ?[]u8 = null,
+    pending_import_prompt_buf: [192]u8 = undefined,
+    pending_import_prompt_len: usize = 0,
     repeater_follow_redirects: bool = false,
     export_manager: @import("../export/mod.zig").ExportManager,
     export_status_buf: ?[]u8 = null,
@@ -280,6 +283,10 @@ pub const App = struct {
             fc.deinit();
             self.allocator.destroy(fc);
             self.fuzzer_controller = null;
+        }
+        if (self.pending_import_har_path) |p| {
+            self.allocator.free(p);
+            self.pending_import_har_path = null;
         }
         self.clipboard_output_queue.deinit();
         self.proxy_request_viewer.deinit();
@@ -1564,6 +1571,149 @@ pub const App = struct {
         };
     }
 
+    fn parseRequestLineForEvent(raw: []const u8, ev: *Event) void {
+        const line_end = std.mem.indexOfAny(u8, raw, "\r\n") orelse raw.len;
+        const line = raw[0..line_end];
+        const sp1 = std.mem.indexOfScalar(u8, line, ' ') orelse return;
+        ev.setMethod(line[0..sp1]);
+        const rest = line[sp1 + 1 ..];
+        const sp2 = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
+        var target = rest[0..sp2];
+        if (std.mem.indexOf(u8, target, "://")) |s_end| {
+            const after = target[s_end + 3 ..];
+            if (std.mem.indexOfScalar(u8, after, '/')) |slash| {
+                target = after[slash..];
+            } else {
+                target = "/";
+            }
+        }
+        ev.setPath(target);
+    }
+
+    fn bodyLengthForEvent(raw: []const u8) u64 {
+        if (std.mem.indexOf(u8, raw, "\r\n\r\n")) |idx| return raw.len - (idx + 4);
+        if (std.mem.indexOf(u8, raw, "\n\n")) |idx| return raw.len - (idx + 2);
+        return 0;
+    }
+
+    fn contentTypeForEvent(raw: []const u8) ?[]const u8 {
+        const header_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse (std.mem.indexOf(u8, raw, "\n\n") orelse raw.len);
+        const first_nl = std.mem.indexOfScalar(u8, raw[0..header_end], '\n') orelse return null;
+        var i = first_nl + 1;
+        while (i < header_end) {
+            const next_nl = std.mem.indexOfScalarPos(u8, raw[0..header_end], i, '\n') orelse header_end;
+            var line = raw[i..next_nl];
+            if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+            i = if (next_nl < header_end) next_nl + 1 else header_end;
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const name = std.mem.trim(u8, line[0..colon], " \t");
+            if (std.ascii.eqlIgnoreCase(name, "Content-Type")) {
+                return std.mem.trim(u8, line[colon + 1 ..], " \t");
+            }
+        }
+        return null;
+    }
+
+    fn runHarImport(self: *App, path: []const u8, force: bool) @import("command.zig").CommandResult {
+        if (self.filter_rebuild_in_progress) {
+            return .{ .err = .{ .message = "busy: filter rebuild in progress" } };
+        }
+        const store = self.session_store orelse return .{ .err = .{ .message = "Session store not initialized" } };
+        const imp = @import("../import/mod.zig");
+        const limits = imp.HarLimits{
+            .max_request_bytes = self.config.history.max_request_bytes,
+            .max_response_bytes = self.config.history.max_response_bytes,
+        };
+        var parsed = imp.har.parseFile(self.allocator, path, limits) catch |err| {
+            return .{ .err = .{ .message = imp.har.describeError(err) } };
+        };
+        defer parsed.deinit();
+
+        const cap: usize = if (self.config.history.max_exchanges > 0) self.config.history.max_exchanges else 10000;
+        if (!force and store.len + parsed.entries.len > cap) {
+            if (self.pending_import_har_path) |old| {
+                self.allocator.free(old);
+                self.pending_import_har_path = null;
+            }
+            self.pending_import_har_path = self.allocator.dupe(u8, path) catch return .{ .err = .{ .message = "Out of memory" } };
+            const prompt = std.fmt.bufPrint(
+                &self.pending_import_prompt_buf,
+                "Import {d} entries and exceed history cap {d}? [y/N]",
+                .{ parsed.entries.len, cap },
+            ) catch "Import exceeds history cap; continue? [y/N]";
+            self.pending_import_prompt_len = prompt.len;
+            self.confirmation_modal = .{
+                .prompt = self.pending_import_prompt_buf[0..self.pending_import_prompt_len],
+                .action = .import_confirm,
+            };
+            return .{ .needs_confirmation = self.confirmation_modal.? };
+        }
+
+        var summary = imp.har.commit(self.allocator, store, &parsed) catch |err| {
+            return .{ .err = .{ .message = @errorName(err) } };
+        };
+        defer summary.deinit();
+
+        for (summary.ids) |id| {
+            const rec = store.get(id) orelse continue;
+            var ev = @import("../event/event.zig").Event.init();
+            ev.id = rec.id;
+            ev.timestamp_ns = rec.started_ns;
+            if (rec.completed_ns) |comp| {
+                if (comp > rec.started_ns) ev.duration_ns = @intCast(comp - rec.started_ns);
+            }
+            ev.direction = .request;
+            ev.state = .forwarded;
+            parseRequestLineForEvent(rec.request_raw, &ev);
+            ev.setHost(rec.host);
+            ev.status = rec.status;
+            ev.req_body_len = bodyLengthForEvent(rec.request_raw);
+            ev.res_body_len = rec.response_body_size;
+            if (rec.response_raw) |resp| {
+                if (contentTypeForEvent(resp)) |ct| ev.setContentType(ct);
+            }
+            self.upsertEvent(ev) catch |err| return .{ .err = .{ .message = @errorName(err) } };
+        }
+
+        if (self.pending_import_har_path) |old| {
+            self.allocator.free(old);
+            self.pending_import_har_path = null;
+        }
+        self.setActiveTab(.proxy);
+        const msg = std.fmt.bufPrint(
+            &self.diag_msg_buf,
+            "Imported {d} exchanges (skipped {d}, truncated {d}){s}",
+            .{ summary.imported, summary.skipped, summary.truncated, if (summary.version_warning) " [HAR 1.1]" else "" },
+        ) catch "HAR imported";
+        return .{ .ok = msg };
+    }
+
+    fn runCurlImport(self: *App, args: []const []const u8) @import("command.zig").CommandResult {
+        if (args.len != 1) {
+            return .{ .err = .{ .message = "Usage: :import curl '<curl command>' — quote the entire command as one argument" } };
+        }
+        const imp = @import("../import/mod.zig");
+        @memset(&self.diag_msg_buf, 0);
+        var req = imp.curl.parse(self.allocator, args[0], &self.diag_msg_buf) catch |err| switch (err) {
+            error.OutOfMemory => return .{ .err = .{ .message = "Out of memory" } },
+            error.InvalidCurl => {
+                const msg = std.mem.sliceTo(&self.diag_msg_buf, 0);
+                return .{ .err = .{ .message = if (msg.len > 0) msg else "Invalid curl command" } };
+            },
+        };
+        defer req.deinit(self.allocator);
+        const mgr = self.repeater_manager orelse return .{ .err = .{ .message = "Repeater not initialized" } };
+        _ = mgr.createWithContent(req.raw, req.scheme, req.port, req.upstream_verify, req.follow_redirects) catch |err| {
+            return .{ .err = .{ .message = switch (err) {
+                error.TabLimitReached => "Repeater tab limit reached",
+                else => @errorName(err),
+            } } };
+        };
+        self.repeater_follow_redirects = req.follow_redirects;
+        self.setActiveTab(.repeater);
+        return .{ .ok = if (req.compressed_ignored) "Imported curl command to Repeater (--compressed ignored)" else "Imported curl command to Repeater" };
+    }
+
     pub fn executeAction(self: *App, request: @import("command.zig").ActionRequest) @import("command.zig").CommandResult {
         switch (request.id) {
             .workspace_dashboard => {
@@ -2380,6 +2530,22 @@ pub const App = struct {
                 };
                 return .{ .ok = "" };
             },
+            .import_har => {
+                if (request.args.len != 1) return .{ .err = .{ .message = "Usage: :import har <path>" } };
+                return self.runHarImport(request.args[0], false);
+            },
+            .import_curl => {
+                return self.runCurlImport(request.args);
+            },
+            .import_confirm => {
+                const path = self.pending_import_har_path orelse return .{ .err = .{ .message = "No pending import" } };
+                const res = self.runHarImport(path, true);
+                if (self.pending_import_har_path != null) {
+                    self.allocator.free(self.pending_import_har_path.?);
+                    self.pending_import_har_path = null;
+                }
+                return res;
+            },
             .help => {
                 const topic_name = if (request.args.len > 0) request.args[0] else "index";
                 if (@import("../help/mod.zig").findTopic(topic_name)) |topic| {
@@ -3077,6 +3243,24 @@ pub const App = struct {
                         self.cookie_jar.clear();
                         self.status_message = "Cookies cleared";
                     },
+                    .import_confirm => {
+                        self.confirmation_modal = null;
+                        if (self.pending_import_har_path) |path| {
+                            const res = self.runHarImport(path, true);
+                            if (self.pending_import_har_path != null) {
+                                self.allocator.free(self.pending_import_har_path.?);
+                                self.pending_import_har_path = null;
+                            }
+                            switch (res) {
+                                .ok => |msg| self.status_message = msg,
+                                .err => |diag| self.status_message = diag.message,
+                                .needs_confirmation => self.status_message = "Import still requires confirmation",
+                            }
+                        } else {
+                            self.status_message = "No pending import";
+                        }
+                        return;
+                    },
                     .app_quit => {
                         self.should_quit = true;
                     },
@@ -3114,6 +3298,12 @@ pub const App = struct {
                 if (conf.action == .fuzzer_open_from_proxy or conf.action == .fuzzer_mark_position or conf.action == .fuzzer_clear_positions or conf.action == .fuzzer_start or conf.action == .fuzzer_chain_start) {
                     if (self.fuzzer_controller) |ctrl| {
                         ctrl.handleConfirmation(false, self.session_store) catch {};
+                    }
+                }
+                if (conf.action == .import_confirm) {
+                    if (self.pending_import_har_path) |p| {
+                        self.allocator.free(p);
+                        self.pending_import_har_path = null;
                     }
                 }
             }

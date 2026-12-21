@@ -5,6 +5,11 @@ pub const OwnedRequest = owned_request.OwnedRequest;
 
 pub const ExchangeId = u64;
 
+pub const ExchangeOrigin = enum {
+    proxy,
+    imported,
+};
+
 pub const Outcome = enum {
     pending,
     held,
@@ -32,6 +37,9 @@ pub const CapturedExchange = struct {
     outcome: Outcome,
     error_text: ?[]u8,
     modified: bool = false,
+    /// Spec 405: origin marker distinguishing imported HAR exchanges from
+    /// proxy-captured traffic.
+    origin: ExchangeOrigin = .proxy,
 
     pub fn clone(self: *const CapturedExchange, allocator: std.mem.Allocator) !CapturedExchange {
         const host_copy = try allocator.dupe(u8, self.host);
@@ -64,6 +72,7 @@ pub const CapturedExchange = struct {
             .outcome = self.outcome,
             .error_text = err_copy,
             .modified = self.modified,
+            .origin = self.origin,
         };
     }
 

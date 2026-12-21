@@ -128,6 +128,46 @@ pub const RepeaterManager = struct {
         return &self.tabs.items[self.selected_index];
     }
 
+    /// Spec 405: creates a new Repeater tab preloaded with imported curl
+    /// request text and the URL's replay scheme/port plus per-tab flags.
+    pub fn createWithContent(
+        self: *RepeaterManager,
+        raw: []const u8,
+        source_scheme: Scheme,
+        source_port: u16,
+        upstream_verify: bool,
+        follow_redirects: bool,
+    ) !*RepeaterTab {
+        if (self.tabs.items.len >= self.max_tabs_limit) {
+            return error.TabLimitReached;
+        }
+        const id = self.next_tab_id;
+        self.next_tab_id = std.math.add(u32, self.next_tab_id, 1) catch @panic("RepeaterTabId overflow");
+
+        var ed = try Editor.init(self.allocator, raw, 1024 * 1024);
+        errdefer ed.deinit();
+        const tab = RepeaterTab{
+            .allocator = self.allocator,
+            .id = id,
+            .editor = ed,
+            .source_exchange_id = null,
+            .source_scheme = source_scheme,
+            .source_port = source_port,
+            .state = .idle,
+            .generation = 1,
+            .dirty = false,
+            .response = null,
+            .history = .{},
+            .history_open = false,
+            .history_selection = 0,
+            .upstream_verify = upstream_verify,
+            .follow_redirects = follow_redirects,
+        };
+        try self.tabs.append(self.allocator, tab);
+        self.selected_index = self.tabs.items.len - 1;
+        return &self.tabs.items[self.selected_index];
+    }
+
     pub fn createFromExchange(self: *RepeaterManager, exchange_id: u64, session_store: *SessionStore) !*RepeaterTab {
         if (self.tabs.items.len >= self.max_tabs_limit) {
             return error.TabLimitReached;

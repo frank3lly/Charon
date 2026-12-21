@@ -121,6 +121,10 @@ pub const RepeaterTab = struct {
     /// Spec 404: per-tab cookie auto-attach toggle (default on when the jar
     /// is enabled). Manual Cookie headers always win during merge.
     cookies_enabled: bool = true,
+    /// Spec 405: import curl flag mappings. `upstream_verify` false maps
+    /// -k/--insecure (verification override); `follow_redirects` maps -L.
+    upstream_verify: bool = true,
+    follow_redirects: bool = false,
 
     pub const DiffPair = struct {
         raw_a: []u8,

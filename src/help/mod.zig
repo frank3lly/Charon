@@ -21,6 +21,7 @@ pub const CANONICAL_ORDER = [_][]const u8{
     "decompression",
     "config",
     "export",
+    "import",
     "clipboard",
     "cookies",
     "keys",

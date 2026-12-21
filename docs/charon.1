@@ -120,6 +120,21 @@ Select syntax and interface theme palette.
 .BI "/export " format
 Export captured traffic or fuzzing results.
 .TP
+.BI ":import har " path
+Import a HAR 1.2 session file (1.1 is accepted with a warning) into Proxy
+history. Entries are re-serialized through the request serializer, marked with
+an imported origin, ordered by their HAR timestamps, and malformed entries are
+skipped with diagnostics. Oversized bodies are truncated by history limits;
+malformed JSON aborts without partial import. Import asks for confirmation when
+it would exceed the history cap and is refused while a filter rebuild is busy.
+.TP
+.BI ":import curl " "'command'"
+Import a quoted curl command as a new Repeater tab using the URL's scheme and
+port for replay. Supported flags: -X/--request, -H/--header, -d/--data,
+--data-raw, --data-binary, -b/--cookie, -u/--user, --compressed (ignored and
+noted), -k/--insecure, and -L/--location. Unsupported flags produce a diagnostic
+naming the flag and no tab is created.
+.TP
 .BI "/cookies [" "list|clear" "]"
 Toggle cookie auto-attach for the active Repeater tab or Fuzzer draft.
 With "list", show host-scoped cookie names with values redacted. With "clear",
@@ -194,6 +209,19 @@ max_value_bytes = 4096
 .fi
 .PP
 Changes reload transactionally; lower caps evict excess entries immediately.
+.SH IMPORT
+Session import complements export:
+.PP
+.nf
+:import har 'capture.har'
+:import curl 'curl -X POST https://api.example.com/login -d "u=a"'
+.fi
+.PP
+HAR import streams the file with a fixed tokenizer buffer (no whole-file read),
+caps request and response bodies by the [history] limits, and marks every
+imported exchange with the imported origin. curl import maps -k to the tab's
+upstream-verify override and -L to the tab's follow-redirects toggle; header
+duplicates use the last -H value and Content-Length is recomputed on send.
 .SH CONFIGURATION
 Configuration files use TOML syntax. Charon recognizes the following configuration sections:
 .TP

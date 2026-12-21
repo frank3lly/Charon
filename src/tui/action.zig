@@ -69,6 +69,10 @@ pub const ActionId = enum {
     /// Spec 404: cookie jar controls.
     cookies,
     cookies_clear,
+    /// Spec 405: HAR/curl session import.
+    import_har,
+    import_curl,
+    import_confirm,
 };
 
 pub const LocatedArg = @import("../filter/parser.zig").LocatedArg;

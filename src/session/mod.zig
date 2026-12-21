@@ -14,3 +14,5 @@ test {
     _ = store;
     _ = @import("store_test.zig");
 }
+
+pub const ExchangeOrigin = @import("exchange.zig").ExchangeOrigin;

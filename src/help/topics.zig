@@ -44,6 +44,7 @@ pub const TOPICS = [_]HelpTopic{
         \\- decompression  Transparent gzip, deflate, and Brotli decoding
         \\- config         TOML configuration files, flags, and runtime reload
         \\- export         Exporting captured sessions to HAR and JSONL formats
+        \\- import         Importing HAR sessions and curl commands
         \\- clipboard      OSC 52 terminal clipboard integration and copy actions
         \\- cookies        Cookie jar capture, matching bounds, and auto-attach
         \\- keys           Keyboard navigation, Vim motions, and global shortcuts
@@ -494,6 +495,43 @@ pub const TOPICS = [_]HelpTopic{
         ,
     },
     .{
+        .name = "import",
+        .aliases = &.{ "har", "curl" },
+        .title = "Session Import",
+        .summary = "Importing HAR 1.2 sessions and curl commands into Charon",
+        .body =
+        \\# Session Import
+        \\
+        \\Charon imports outside sessions into Proxy history (HAR) or a new
+        \\Repeater tab (curl), closing the capture/export/import round-trip.
+        \\
+        \\# HAR Import
+        \\
+        \\    :import har 'session.har'
+        \\
+        \\- Validates HAR 1.2 (HAR 1.1 is imported with a warning)
+        \\- Each entry becomes an exchange marked with imported origin
+        \\- Entries are ordered by their HAR startedDateTime timestamps
+        \\- Malformed entries are skipped with per-entry diagnostics
+        \\- Oversized bodies are truncated by the configured history limits
+        \\- Malformed JSON aborts before any history changes
+        \\- Exceeding the history cap asks for confirmation first
+        \\- Refused while a Proxy filter rebuild is in progress
+        \\
+        \\# curl Import
+        \\
+        \\    :import curl 'curl -X POST https://api.example.com/login -d "u=a"'
+        \\
+        \\- Quote the entire curl command as one argument
+        \\- Supports -X/--request, -H/--header, -d/--data/--data-raw/--data-binary,
+        \\  -b/--cookie, -u/--user, --compressed (noted, ignored), -k/--insecure,
+        \\  and -L/--location
+        \\- Unknown flags fail with a diagnostic naming the flag and no tab
+        \\- -d defaults Content-Type to application/x-www-form-urlencoded; -H wins
+        \\- The new tab keeps the URL scheme/port for HTTPS replay
+        ,
+    },
+    .{
         .name = "clipboard",
         .aliases = &.{ "osc52", "copy" },
         .title = "Clipboard Integration",
@@ -617,7 +655,7 @@ pub const TOPICS = [_]HelpTopic{
 pub const TOPIC_ACTIONS = [_]TopicActions{
     .{
         .topic_name = "index",
-        .actions = &.{ .help, .docs_open, .app_quit },
+        .actions = &.{ .help, .docs_open, .app_quit, .import_har, .import_curl },
     },
     .{
         .topic_name = "proxy",
@@ -629,7 +667,7 @@ pub const TOPIC_ACTIONS = [_]TopicActions{
     },
     .{
         .topic_name = "repeater",
-        .actions = &.{ .repeater_send, .repeater_new, .repeater_history, .toggle_raw, .repeater_pretty, .repeater_diff, .repeater_redirects },
+        .actions = &.{ .repeater_send, .repeater_new, .repeater_history, .toggle_raw, .repeater_pretty, .repeater_diff, .repeater_redirects, .import_har, .import_curl },
     },
     .{
         .topic_name = "fuzzer",
@@ -674,6 +712,10 @@ pub const TOPIC_ACTIONS = [_]TopicActions{
     .{
         .topic_name = "export",
         .actions = &.{ .export_write, .export_har, .export_jsonl },
+    },
+    .{
+        .topic_name = "import",
+        .actions = &.{ .import_har, .import_curl },
     },
     .{
         .topic_name = "clipboard",
