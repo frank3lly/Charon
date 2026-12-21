@@ -267,7 +267,11 @@ pub fn renderSuggestionsOverlay(
         // Columns: command (accent-strong), description (text), scope (muted).
         // Clip each column to a fixed display width so a long usage string can
         // never wrap and corrupt the block (Spec 504 §3.2).
-        const scope_str = if (item.scope == .workspace) "WORKSPACE" else "GLOBAL";
+        const scope_str = switch (item.scope) {
+            .workspace => "WORKSPACE",
+            .global => "GLOBAL",
+            .plugin => "PLUGIN",
+        };
 
         const cmd_w: usize = 20;
         const desc_w: usize = if (width > 40) @as(usize, width) - 40 else 10;

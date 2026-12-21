@@ -12,6 +12,7 @@ pub const intercept = @import("intercept/mod.zig");
 pub const repeater = @import("repeater/mod.zig");
 pub const cookies = @import("cookies/mod.zig");
 pub const import_mod = @import("import/mod.zig");
+pub const plugin = @import("plugin/mod.zig");
 pub const export_mod = @import("export/mod.zig");
 pub const config = @import("config/mod.zig");
 pub const fuzzer = @import("fuzzer/mod.zig");
@@ -36,6 +37,7 @@ test "all tests" {
     _ = repeater;
     _ = cookies;
     _ = import_mod;
+    _ = plugin;
     _ = export_mod;
     _ = @import("export/tests.zig");
     _ = config;

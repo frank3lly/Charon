@@ -22,11 +22,21 @@ pub const CANONICAL_ORDER = [_][]const u8{
     "config",
     "export",
     "import",
+    "plugins",
     "clipboard",
     "cookies",
     "keys",
     "security",
 };
+
+/// Spec 406: true when the pointer refers to a built-in topic rather than a
+/// dynamically registered plugin help topic.
+pub fn isStaticTopic(topic: *const HelpTopic) bool {
+    for (&TOPICS) |*t| {
+        if (t == topic) return true;
+    }
+    return false;
+}
 
 /// Resolves exact canonical topic name first, then exact alias.
 /// No prefix or fuzzy matching (Spec 311 Section 4).

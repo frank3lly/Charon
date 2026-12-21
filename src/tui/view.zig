@@ -350,6 +350,8 @@ pub fn renderFullFrame(
         tele_info.filter_in_progress = it.filter_in_progress;
         tele_info.filter_processed = it.filter_processed;
         tele_info.filter_total = it.filter_total;
+        tele_info.plugin_count = it.plugin_count;
+        tele_info.plugin_event = it.plugin_event;
         if (it.total_event_count) |tot| {
             tele_info.total_event_count = tot;
         }

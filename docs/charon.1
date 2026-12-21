@@ -14,7 +14,7 @@ Stage 300 implements the foundational terminal UI workspaces (Dashboard, Proxy, 
 single-position and synchronized multi-position payload testing, external out-of-core result sorting,
 and live content decompression.
 .PP
-\fBNote:\fR In this build (Stage 300), Pitchfork, Cluster Bomb, automatic redirects, import, and plugins are not available.
+\fBNote:\fR In this build, Pitchfork, Cluster Bomb, and automatic redirects are not available.
 .SH OPTIONS
 .TP
 .BI \-\-config " PATH"
@@ -162,7 +162,7 @@ For Pitchfork and Cluster Bomb, repeat
 .B /payloads
 once per marker position to arm each slot in order; the Payload Configuration pane lists every configured position.
 .PP
-Automatic redirects, import, and plugins are not available in this build.
+Automatic redirects are not available in this build.
 .PP
 Response extraction and chained attacks:
 .TP
@@ -222,6 +222,39 @@ caps request and response bodies by the [history] limits, and marks every
 imported exchange with the imported origin. curl import maps -k to the tab's
 upstream-verify override and -L to the tab's follow-redirects toggle; header
 duplicates use the last -H value and Content-Length is recomputed on send.
+.SH PLUGINS
+Plugins are opt-in native shared libraries (.so or .dylib) loaded through a
+stable C ABI (ABI_VERSION 1). Plugins can observe and modify traffic through
+on_request and on_response hooks, register namespaced commands such as
+:logger:stats, and add help topics. UI takeover and plugin-created threads are
+not supported.
+.PP
+Trust model: plugins run in-process with full access to Charon memory,
+including all intercepted plaintext traffic. A malicious plugin could read all
+traffic. Only install plugins you audit.
+.PP
+Hooks run on the connection-owning thread with a deadline (default 25 ms).
+A hook that exceeds the deadline logs a warning and is treated as pass; three
+strikes disable the plugin and emit a telemetry marker. Modifications use
+copy-then-replace writers validated by the standard request/response
+serializer; invalid modifications are rejected and original traffic continues.
+Drop returns the standard 502 response for requests and closes the client for
+responses. Plugin commands appear in dock suggestions with a PLUGIN label.
+.PP
+Configuration section:
+.PP
+.nf
+[plugins]
+enabled = false   # opt-in; default off
+paths = []
+hook_timeout_ms = 25
+.fi
+.PP
+Discovery also scans <config>/plugins/*.so plus configured paths in sorted,
+deterministic order. A failing plugin or ABI mismatch logs a warning and is
+skipped without affecting the proxy. SIGHUP reload picks up newly added plugins
+transactionally. See docs/plugins.md for the ABI reference, example plugin, and
+review checklist.
 .SH KEYBINDINGS
 Keybindings are remapped through [[keybindings]] entries in config.toml:
 .PP
@@ -273,6 +306,9 @@ Configuration files use TOML syntax. Charon recognizes the following configurati
 .TP
 .B [ui]
 \fBtheme\fR, \fBcompact_width\fR, \fBcolor_mode\fR.
+.TP
+.B [plugins]
+\fBenabled\fR (default false), \fBpaths\fR, \fBhook_timeout_ms\fR (default 25).
 .SH FILES
 .TP
 .I ~/.config/charon/config.toml
@@ -347,7 +383,10 @@ Other canonical help topics include:
 .B decompression\fR,
 .B config\fR,
 .B export\fR,
+.B import\fR,
+.B plugins\fR,
 .B clipboard\fR,
+.B cookies\fR,
 .B keys\fR,
 and
 .B security\fR.

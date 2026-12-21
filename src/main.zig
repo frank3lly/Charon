@@ -49,6 +49,12 @@ pub fn main() !void {
         .allocator = allocator,
         .loaded_config = &loaded,
     };
+
+    // Spec 406: opt-in plugin registry loaded from config (failures warn only).
+    const config_dir: ?[]const u8 = if (loaded.resolved_path) |p| (std.fs.path.dirname(p) orelse ".") else null;
+    var plugin_registry = Charon.plugin.PluginRegistry.init(allocator);
+    defer plugin_registry.deinit();
+    plugin_registry.loadFromConfig(loaded.config.plugins, config_dir);
     var clean_shutdown = false;
     defer {
         if (!clean_shutdown) {
@@ -126,6 +132,7 @@ pub fn main() !void {
     tui_app.config = try loaded.config.clone(allocator);
     tui_app.applyCookieConfig(tui_app.config.cookies);
     _ = tui_app.applyKeybindingConfig(tui_app.config.keybindings);
+    tui_app.plugins = &plugin_registry;
     coord.app = &tui_app;
     coord.app_initialized = true;
 
@@ -137,6 +144,7 @@ pub fn main() !void {
         if (Charon.shutdown.isShutdownRequested() or tui_app.should_quit) {
             const reason = Charon.shutdown.getReason() orelse .user_quit;
             const exit_code = coord.teardown(reason);
+            plugin_registry.deinit();
             clean_shutdown = true;
             std.process.exit(exit_code);
         }
@@ -146,7 +154,7 @@ pub fn main() !void {
 
         // Process any received client requests and forward
         for (listener.connections) |*conn| {
-            Charon.proxy.processConnection(&listener, conn, event_ring, &session_store, &intercept_controller, &tui_app.scope, tui_app.cookie_jar);
+            Charon.proxy.processConnection(&listener, conn, event_ring, &session_store, &intercept_controller, &tui_app.scope, tui_app.cookie_jar, &plugin_registry);
         }
 
         // Sweep expired held requests
@@ -169,6 +177,7 @@ pub fn main() !void {
         if (tui_app.should_quit or Charon.shutdown.isShutdownRequested()) {
             const reason = Charon.shutdown.getReason() orelse .user_quit;
             const exit_code = coord.teardown(reason);
+            plugin_registry.deinit();
             clean_shutdown = true;
             std.process.exit(exit_code);
         }
@@ -248,6 +257,11 @@ pub fn main() !void {
                     tui_app.config = app_config;
                     tui_app.applyCookieConfig(tui_app.config.cookies);
                     _ = tui_app.applyKeybindingConfig(tui_app.config.keybindings);
+                    // Spec 406: clear plugin-owned topic pointers before the
+                    // transactional candidate swap unloads old plugins.
+                    tui_app.onPluginsReloaded();
+                    const reload_config_dir: ?[]const u8 = if (loaded.resolved_path) |p| (std.fs.path.dirname(p) orelse ".") else null;
+                    plugin_registry.reload(tui_app.config.plugins, reload_config_dir);
                     tui_app.scope.deinit();
                     tui_app.scope = app_scope;
                     tui_app.status_message = "Configuration reloaded";

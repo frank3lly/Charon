@@ -5,6 +5,7 @@ const Theme = theme.Theme;
 pub const ActionScope = enum {
     workspace,
     global,
+    plugin,
 };
 
 pub const ActionItem = struct {

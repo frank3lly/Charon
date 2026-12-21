@@ -52,6 +52,10 @@ pub const TelemetryInfo = struct {
     // Cookie jar telemetry (Spec 404)
     cookie_count: usize = 0,
 
+    // Plugin telemetry (Spec 406)
+    plugin_count: usize = 0,
+    plugin_event: []const u8 = "",
+
     // Filter telemetry (Spec 310 Section 5, 9)
     filter_in_progress: bool = false,
     filter_processed: usize = 0,
@@ -199,6 +203,24 @@ pub fn renderTelemetryBar(writer: anytype, width: u16, info: TelemetryInfo) !voi
             try writer.print(" {s}Cookies {s}{s} ", .{ Theme.FG_MUTED, Theme.FG_TEXT_STRONG, cookie_str });
             try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
             printed_cols += 1 + 8 + cookie_str.len + 1 + 1;
+        }
+    }
+
+    // Plugins telemetry (Spec 406): loaded count and last drop/strike event.
+    if (info.plugin_count > 0) {
+        var plugin_buf: [24]u8 = undefined;
+        const plugin_str = std.fmt.bufPrint(&plugin_buf, "{d}", .{info.plugin_count}) catch "0";
+        if (width > printed_cols + 12 + plugin_str.len) {
+            try writer.print(" {s}Plugins {s}{s} ", .{ Theme.FG_MUTED, Theme.FG_TEXT_STRONG, plugin_str });
+            try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+            printed_cols += 1 + 8 + plugin_str.len + 1 + 1;
+        }
+    }
+    if (info.plugin_event.len > 0) {
+        if (width > printed_cols + info.plugin_event.len + 4) {
+            try writer.print(" {s}{s}{s} ", .{ Theme.FG_WARNING ++ Theme.BOLD, info.plugin_event, Theme.RESET ++ Theme.SURFACE_ACTIVE });
+            try writer.writeAll(Theme.FG_BORDER ++ "│" ++ Theme.RESET ++ Theme.SURFACE_ACTIVE);
+            printed_cols += 1 + info.plugin_event.len + 1 + 1;
         }
     }
 

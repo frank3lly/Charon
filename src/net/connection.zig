@@ -78,6 +78,14 @@ pub const Connection = struct {
     pending_write: []const u8,
     write_offset: usize,
 
+    /// Spec 406: request bytes/host/port retained for response hooks.
+    plugin_request_raw: []const u8 = &.{},
+    plugin_request_host: []const u8 = &.{},
+    plugin_request_port: u16 = 80,
+    /// Spec 406: plugin-modified response bytes owned by the connection arena;
+    /// writeClient prefers this over conn.buf when set.
+    response_override: ?[]const u8 = null,
+
     /// Pending owned request resolved from intercept gate waiting for upstream connect/write.
     pending_request: ?OwnedRequest = null,
 
@@ -165,6 +173,10 @@ pub const Connection = struct {
 
         self.pending_write = &.{};
         self.write_offset = 0;
+        self.plugin_request_raw = &.{};
+        self.plugin_request_host = &.{};
+        self.plugin_request_port = 80;
+        self.response_override = null;
         self.current_event = Event.init();
         self.has_current_event = false;
 

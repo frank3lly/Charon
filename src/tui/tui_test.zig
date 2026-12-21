@@ -1373,3 +1373,67 @@ test "Spec 409: keybinding overlay remaps x per context, send gestures, yank, do
     app.handleKey(.{ .key = .char, .ch = 'x' });
     try std.testing.expect(app.status_message == null);
 }
+
+test "Spec 406: plugin command appears in dock with PLUGIN label, runs, help works, telemetry marks event" {
+    const allocator = std.testing.allocator;
+    const plugin_mod = @import("../plugin/mod.zig");
+
+    var reg = plugin_mod.PluginRegistry.init(allocator);
+    defer reg.deinit();
+    const paths = try allocator.alloc([]u8, 1);
+    paths[0] = try allocator.dupe(u8, "zig-out/lib/logger.so");
+    var pcfg = @import("../config/model.zig").PluginsConfig{
+        .enabled = true,
+        .paths = paths,
+        .hook_timeout_ms = 25,
+    };
+    defer pcfg.deinit(allocator);
+    reg.loadFromConfig(pcfg, null);
+    try std.testing.expectEqual(@as(usize, 1), reg.stats.loaded);
+
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.plugins = &reg;
+    app.terminal.cols = 140;
+    app.terminal.rows = 40;
+
+    // Dock suggestions include the namespaced command with PLUGIN scope.
+    app.mode = .command;
+    app.dock.setText(":log");
+    const sug_frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(sug_frame);
+    const sug_plain = try stripAnsiAlloc(allocator, sug_frame);
+    defer allocator.free(sug_plain);
+    try std.testing.expect(std.mem.indexOf(u8, sug_plain, ":logger:stats") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sug_plain, "PLUGIN") != null);
+
+    // Typed command executes end-to-end through the dock.
+    app.dock.setText(":logger:stats");
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expectEqual(@import("vim.zig").Mode.normal, app.mode);
+    try std.testing.expect(app.status_message != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.status_message.?, "logger: 0 requests, 0 responses") != null);
+    try std.testing.expectEqual(@as(usize, 0), app.dock.input_len);
+
+    // Plugin-registered help topic opens in the help overlay.
+    app.mode = .command;
+    app.dock.setText(":help logger");
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expect(app.help_overlay != null);
+    try std.testing.expectEqualStrings("logger", app.help_overlay.?.topic.name);
+    try std.testing.expect(std.mem.indexOf(u8, app.help_overlay.?.topic.body, ":logger:stats") != null);
+    app.onPluginsReloaded();
+    try std.testing.expect(app.help_overlay == null);
+
+    // Telemetry bar shows loaded plugin count and last plugin event name.
+    reg.setEvent("{s}: dropped request", .{"logger"});
+    app.status_message = null;
+    app.mode = .normal;
+    app.terminal.cols = 160;
+    const frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(frame);
+    const plain = try stripAnsiAlloc(allocator, frame);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Plugins 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "logger: dropped request") != null);
+}

@@ -164,6 +164,50 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
 
+    // Spec 406: shared-library plugins built for unit tests and as the
+    // first-party example. Tests load these from zig-out/lib.
+    const plugin_api_mod = b.createModule(.{
+        .root_source_file = b.path("src/plugin/api.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const logger_plugin = b.addSharedLibrary(.{
+        .name = "logger",
+        .root_source_file = b.path("examples/plugins/logger.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const install_logger = b.addInstallFileWithDir(logger_plugin.getEmittedBin(), .lib, "logger.so");
+    const plugins_step = b.step("plugins", "Build the example Charon plugin shared library");
+    plugins_step.dependOn(&install_logger.step);
+    test_step.dependOn(&install_logger.step);
+
+    const fixture_names = [_][]const u8{
+        "fixture_modify",
+        "fixture_invalid",
+        "fixture_drop_request",
+        "fixture_drop_response",
+        "fixture_slow",
+        "fixture_abi0",
+    };
+    inline for (fixture_names) |fixture_name| {
+        const source_path = "tests/plugins/" ++ fixture_name ++ ".zig";
+        const fixture_mod = b.createModule(.{
+            .root_source_file = b.path(source_path),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "plugin_api", .module = plugin_api_mod },
+            },
+        });
+        const fixture_lib = b.addSharedLibrary(.{
+            .name = fixture_name,
+            .root_module = fixture_mod,
+        });
+        const install_fixture = b.addInstallFileWithDir(fixture_lib.getEmittedBin(), .lib, fixture_name ++ ".so");
+        test_step.dependOn(&install_fixture.step);
+    }
+
     // Integration tests (Spec 311 Section 7 and 11)
     const shutdown_tests = b.addTest(.{
         .root_module = b.createModule(.{

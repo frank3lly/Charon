@@ -45,6 +45,7 @@ pub const TOPICS = [_]HelpTopic{
         \\- config         TOML configuration files, flags, and runtime reload
         \\- export         Exporting captured sessions to HAR and JSONL formats
         \\- import         Importing HAR sessions and curl commands
+        \\- plugins        Native traffic hooks, commands, and trust model
         \\- clipboard      OSC 52 terminal clipboard integration and copy actions
         \\- cookies        Cookie jar capture, matching bounds, and auto-attach
         \\- keys           Keyboard navigation, Vim motions, and global shortcuts
@@ -322,6 +323,11 @@ pub const TOPICS = [_]HelpTopic{
         \\Press ':' to open the ex-command dock. Commands configure settings, export
         \\files, filter traffic, and manage application state (e.g., :help, :quit).
         \\
+        \\# Plugin Commands
+        \\
+        \\Plugins register namespaced commands such as :logger:stats. They appear
+        \\in dock suggestions with a PLUGIN scope label and never shadow built-ins.
+        \\
         \\# Command History
         \\
         \\Use Up and Down arrow keys in the dock to navigate through command history.
@@ -455,6 +461,7 @@ pub const TOPICS = [_]HelpTopic{
         \\- [tls]:       Root CA certificate and key paths, upstream TLS validation
         \\- [intercept]: Default enabled state, queue capacity, auto-forward timeout
         \\- [scope]:     Default include and exclude host pattern lists
+        \\- [plugins]:   Plugin enabled flag, paths, and hook_timeout_ms
         \\- [ui]:        Theme name, color mode, and layout preferences
         \\
         \\# Live Reload
@@ -529,6 +536,49 @@ pub const TOPICS = [_]HelpTopic{
         \\- Unknown flags fail with a diagnostic naming the flag and no tab
         \\- -d defaults Content-Type to application/x-www-form-urlencoded; -H wins
         \\- The new tab keeps the URL scheme/port for HTTPS replay
+        ,
+    },
+    .{
+        .name = "plugins",
+        .aliases = &.{ "plugin", "extensions" },
+        .title = "Native Plugin API",
+        .summary = "Traffic hooks, namespaced commands, help topics, and trust model",
+        .body =
+        \\# Plugin API
+        \\
+        \\Charon loads opt-in native shared libraries (.so/.dylib) through a stable
+        \\C ABI. Plugins can observe and rewrite traffic, register commands, and add
+        \\help topics. UI takeover and plugin-created threads are out of scope.
+        \\
+        \\# Hooks
+        \\
+        \\- on_request / on_response return Pass, Modify, or Drop
+        \\- Modify replaces traffic through validated copy-then-replace writers
+        \\- Invalid modifications are rejected; the original traffic continues
+        \\- Drop returns 502 for requests and closes the client for responses
+        \\- Hooks run on the connection owner thread with a deadline (default 25 ms)
+        \\- Three deadline strikes disable a slow plugin; traffic keeps flowing
+        \\
+        \\# Commands and Help
+        \\
+        \\- Plugin commands are namespaced as :<plugin>:<name>
+        \\- Dock suggestions show plugin commands with a PLUGIN scope label
+        \\- :help <slug> displays help topics registered by plugins
+        \\
+        \\# Configuration
+        \\
+        \\    [plugins]
+        \\    enabled = false
+        \\    paths = []
+        \\    hook_timeout_ms = 25
+        \\
+        \\Discovery also scans <config>/plugins/*.so in sorted path order.
+        \\Configuration reload is transactional and picks up new plugins.
+        \\
+        \\# Trust Model
+        \\
+        \\Plugins run in-process with full access to Charon memory, including all
+        \\intercepted plaintext traffic. Only install plugins you have audited.
         ,
     },
     .{
@@ -667,6 +717,11 @@ pub const TOPICS = [_]HelpTopic{
         \\guaranteeing that untargeted connections (e.g. banking, personal traffic)
         \\are never decrypted or inspected.
         \\
+        \\# Plugins
+        \\
+        \\Plugins run in-process with full access to Charon memory and all
+        \\plaintext proxy traffic. Only install plugins you have audited.
+        \\
         \\# Commands
         \\
         \\    :ca install
@@ -739,6 +794,10 @@ pub const TOPIC_ACTIONS = [_]TopicActions{
     .{
         .topic_name = "import",
         .actions = &.{ .import_har, .import_curl },
+    },
+    .{
+        .topic_name = "plugins",
+        .actions = &.{},
     },
     .{
         .topic_name = "clipboard",

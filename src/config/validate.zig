@@ -343,6 +343,22 @@ pub fn validateConfig(config: *const Config, check_fs_files: bool) ?ValidationEr
         }
     }
 
+    // 21.5 Plugins config (Spec 406)
+    if (config.plugins.paths.len > 64) {
+        return .{ .key = "plugins.paths", .message = "Maximum 64 plugin paths exceeded" };
+    }
+    for (config.plugins.paths) |p| {
+        if (p.len == 0 or p.len > 4096) {
+            return .{ .key = "plugins.paths", .message = "Plugin path must be 1..4096 bytes" };
+        }
+        for (p) |c| {
+            if (c == 0) return .{ .key = "plugins.paths", .message = "Plugin path contains embedded NUL" };
+        }
+    }
+    if (config.plugins.hook_timeout_ms < 1 or config.plugins.hook_timeout_ms > 5000) {
+        return .{ .key = "plugins.hook_timeout_ms", .message = "hook_timeout_ms must be in range 1..5000" };
+    }
+
     // 22. Cookies config (Spec 404)
     if (config.cookies.max_cookies < 1 or config.cookies.max_cookies > 1024) {
         return .{ .key = "cookies.max_cookies", .message = "max_cookies must be in range 1..1024" };

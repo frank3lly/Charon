@@ -47,8 +47,6 @@ pub fn main() !void {
         "Pitchfork",
         "Cluster Bomb",
         "automatic redirects",
-        "import",
-        "plugins",
     };
     for (unavailable_features) |feat| {
         if (std.mem.indexOf(u8, file_content, feat) == null) {
@@ -80,7 +78,7 @@ pub fn main() !void {
         }
     }
 
-    // 4. Verify all 20 canonical help topics appear in man page
+    // 4. Verify all 21 canonical help topics appear in man page
     const topics = [_][]const u8{
         "index",
         "proxy",
@@ -98,6 +96,7 @@ pub fn main() !void {
         "config",
         "export",
         "import",
+        "plugins",
         "clipboard",
         "cookies",
         "keys",
@@ -172,6 +171,43 @@ pub fn main() !void {
             std.debug.print("check-docs error: man page missing command '{s}'\n", .{cmd});
             std.process.exit(1);
         }
+    }
+
+    // 6. Verify plugin documentation exists and states the trust model and
+    // review checklist plainly (Spec 406). Plugin help topics registered at
+    // runtime are validated by the plugin tests; this is the static gate.
+    const plugins_md = std.fs.cwd().readFileAlloc(allocator, "docs/plugins.md", max_bytes) catch {
+        std.debug.print("check-docs error: missing docs/plugins.md\n", .{});
+        std.process.exit(1);
+    };
+    defer allocator.free(plugins_md);
+    const required_plugin_doc = [_][]const u8{
+        "charon_plugin_abi",
+        "charon_plugin_init",
+        "charon_plugin_deinit",
+        "charon_on_request",
+        "charon_on_response",
+        "[plugins]",
+        "hook_timeout_ms",
+        ":logger:stats",
+        "PLUGIN",
+        "run in-process",
+        "Only install plugins you audit",
+        "review checklist",
+    };
+    for (required_plugin_doc) |needle| {
+        if (std.mem.indexOf(u8, plugins_md, needle) == null) {
+            std.debug.print("check-docs error: docs/plugins.md missing '{s}'\n", .{needle});
+            std.process.exit(1);
+        }
+    }
+    std.fs.cwd().access("examples/plugins/logger.zig", .{}) catch {
+        std.debug.print("check-docs error: missing examples/plugins/logger.zig\n", .{});
+        std.process.exit(1);
+    };
+    if (std.mem.indexOf(u8, normalized, ".SH PLUGINS") == null) {
+        std.debug.print("check-docs error: man page missing .SH PLUGINS section\n", .{});
+        std.process.exit(1);
     }
 
     std.debug.print("check-docs: docs/charon.1 passed all validation checks.\n", .{});

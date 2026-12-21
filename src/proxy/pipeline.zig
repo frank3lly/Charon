@@ -1,6 +1,7 @@
 const std = @import("std");
 const types = @import("../http/types.zig");
 const upstream = @import("../net/upstream.zig");
+const plugin_mod = @import("../plugin/mod.zig");
 
 pub const UpstreamTarget = upstream.UpstreamTarget;
 pub const Request = types.Request;
@@ -188,7 +189,8 @@ fn readUpstream(conn: anytype) !ReadResult {
 }
 
 fn writeClient(conn: anytype) !bool {
-    const pending = conn.buf[conn.write_offset..conn.buf_len];
+    const source: []const u8 = if (conn.response_override) |ov| ov else conn.buf[0..conn.buf_len];
+    const pending = source[conn.write_offset..];
     const n = if (conn.is_tls)
         (@import("../tls/mod.zig").TlsStream{
             .ctx = conn.tls_client_ctx orelse return error.NoClientTls,
@@ -205,7 +207,7 @@ fn writeClient(conn: anytype) !bool {
 
     conn.write_offset += n;
     conn.last_activity_ns = std.time.nanoTimestamp();
-    return conn.write_offset == conn.buf_len;
+    return conn.write_offset == source.len;
 }
 
 fn failConnection(listener: anytype, conn: anytype, message: []const u8) void {
@@ -251,6 +253,7 @@ pub fn processConnection(
     controller: ?*@import("../intercept/controller.zig").InterceptController,
     scope: ?*const @import("../scope/mod.zig").Scope,
     cookies: ?*@import("../cookies/mod.zig").CookieJar,
+    plugins: ?*plugin_mod.PluginRegistry,
 ) void {
     if (conn.state == .idle or conn.state == .closing or conn.state == .intercepted_request) return;
 
@@ -462,13 +465,69 @@ pub fn processConnection(
         else
             parser.parse(conn.buf[0..conn.buf_len]) catch null;
 
-        if (maybe_response) |response| {
+        if (maybe_response) |parsed_response| {
+            var response = parsed_response;
+            var response_modified = false;
+
+            // Spec 406: response hooks run on the connection state machine
+            // before session capture and client writeback.
+            if (plugins) |preg| {
+                if (preg.enabled and preg.plugins.items.len > 0) {
+                    const hook_scheme: @import("../http/owned_request.zig").Scheme = if (conn.is_tls) .https else .http;
+                    const hook_host: []const u8 = if (conn.plugin_request_host.len > 0)
+                        conn.plugin_request_host
+                    else if (conn.has_current_event) conn.current_event.getHost() else "";
+                    const hook_port: u16 = if (conn.plugin_request_port != 0)
+                        conn.plugin_request_port
+                    else if (conn.is_tls) 443 else 80;
+                    const outcome = preg.runResponseHook(
+                        conn.arena.allocator(),
+                        hook_host,
+                        hook_scheme,
+                        hook_port,
+                        conn.plugin_request_raw,
+                        response.raw,
+                        response.status_line.status_code,
+                    );
+                    switch (outcome.action) {
+                        .drop => {
+                            if (conn.in_scope and conn.has_current_event) {
+                                conn.current_event.state = .dropped;
+                                conn.current_event.status = response.status_line.status_code;
+                                if (session_store) |store| {
+                                    store.setOutcome(conn.current_event.id, .dropped) catch {};
+                                }
+                                event_ring.publish(conn.current_event);
+                            }
+                            listener.closeConnection(conn);
+                            return;
+                        },
+                        .modify => if (outcome.modified) |m| {
+                            var mod_parser = @import("../http/response_parser.zig").ResponseParser.init();
+                            mod_parser.no_body = conn.request_is_head;
+                            const maybe_mod = mod_parser.parse(m) catch null;
+                            if (maybe_mod) |mod_resp| {
+                                response = mod_resp;
+                                response_modified = true;
+                                conn.response_override = mod_resp.raw;
+                                if (conn.in_scope and conn.has_current_event) conn.current_event.state = .modified;
+                            } else {
+                                std.log.warn("plugin modified response failed validation; forwarding original", .{});
+                            }
+                        },
+                        .pass => {},
+                    }
+                }
+            }
+
             if (conn.in_scope and conn.has_current_event) {
                 conn.current_event.status = response.status_line.status_code;
                 conn.current_event.res_body_len = response.body.len;
                 if (response.getHeader("Content-Type")) |value| conn.current_event.setContentType(value);
             }
-            conn.buf_len = response.raw.len;
+            if (!response_modified) {
+                conn.buf_len = response.raw.len;
+            }
             conn.write_offset = 0;
             conn.state = .forwarding_to_client;
 
@@ -547,7 +606,7 @@ pub fn processConnection(
         failConnection(listener, conn, "Invalid HTTP request");
         return;
     };
-    const request = maybe_request orelse {
+    var request = maybe_request orelse {
         if (conn.buf_len == conn.buf.len) {
             failConnection(listener, conn, "Request exceeds the Stage 100 capture limit");
         }
@@ -692,6 +751,63 @@ pub fn processConnection(
     }
     event_ring.publish(event);
 
+    // Step 4.5: Plugin on_request hooks (Spec 406) run on the connection
+    // state machine before interception/forwarding. Modify produces a
+    // validated replacement request; Drop uses the standard 502 path.
+    var plugin_modified_wire: ?[]const u8 = null;
+    if (plugins) |preg| {
+        if (preg.enabled and preg.plugins.items.len > 0) {
+            const outcome = preg.runRequestHook(
+                conn.arena.allocator(),
+                target.host,
+                scheme,
+                target.port,
+                request.raw,
+            );
+            switch (outcome.action) {
+                .drop => {
+                    event.state = .dropped;
+                    event.status = 502;
+                    if (session_store) |store| store.setOutcome(exchange_id, .dropped) catch {};
+                    event_ring.publish(event);
+                    sendBadGateway(conn, "Request dropped by plugin");
+                    listener.closeConnection(conn);
+                    return;
+                },
+                .modify => if (outcome.modified) |m| {
+                    var mod_req_parser = @import("../http/request_parser.zig").RequestParser.init();
+                    const maybe_mod_req = mod_req_parser.parse(m) catch null;
+                    if (maybe_mod_req) |mod_req| {
+                        request = mod_req;
+                        plugin_modified_wire = mod_req.raw;
+                        event.setMethod(mod_req.request_line.raw_method);
+                        event.setPath(mod_req.request_line.target);
+                        event.req_body_len = mod_req.body.len;
+                        if (mod_req.getHeader("Content-Type")) |ct| event.setContentType(ct);
+                        event.state = .modified;
+                        if (session_store) |store| {
+                            store.updateRequest(exchange_id, scheme, target.host, target.port, mod_req.raw, true) catch {};
+                        }
+                    } else {
+                        std.log.warn("plugin modified request failed validation; forwarding original", .{});
+                    }
+                },
+                .pass => {},
+            }
+        }
+    }
+
+    // Retain a connection-arena copy of the effective request for response
+    // hooks; conn.buf is reused for upstream reads after forwarding.
+    {
+        const arena_alloc = conn.arena.allocator();
+        const req_copy = arena_alloc.dupe(u8, request.raw) catch request.raw;
+        const host_copy = arena_alloc.dupe(u8, target.host) catch target.host;
+        conn.plugin_request_raw = req_copy;
+        conn.plugin_request_host = host_copy;
+        conn.plugin_request_port = target.port;
+    }
+
     // Step 5 & 6: Evaluate intercept controller rules
     const matched_rule = if (controller) |ctrl|
         ctrl.evaluate(target.host, target.path, request.request_line.raw_method, request.getHeader("Content-Type"))
@@ -773,10 +889,13 @@ pub fn processConnection(
         conn.upstream_addr = address;
     }
 
-    const serialized = serializeUpstreamRequest(conn.arena.allocator(), request, target) catch {
-        failConnection(listener, conn, "Failed to serialize request");
-        return;
-    };
+    const serialized = if (plugin_modified_wire) |modified_wire|
+        modified_wire
+    else
+        serializeUpstreamRequest(conn.arena.allocator(), request, target) catch {
+            failConnection(listener, conn, "Failed to serialize request");
+            return;
+        };
 
     conn.pending_write = serialized;
     conn.write_offset = 0;

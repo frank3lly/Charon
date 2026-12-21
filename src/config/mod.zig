@@ -12,6 +12,7 @@ pub const ExportConfig = model.ExportConfig;
 pub const ScopeConfig = model.ScopeConfig;
 pub const CookiesConfig = model.CookiesConfig;
 pub const KeybindingConfig = model.KeybindingConfig;
+pub const PluginsConfig = model.PluginsConfig;
 
 pub const toml = @import("toml.zig");
 pub const parseToml = toml.parseToml;

@@ -119,7 +119,7 @@ const ProxyContext = struct {
 fn pumpProxy(ctx: *const ProxyContext) !void {
     _ = try ctx.listener.tick(1);
     for (ctx.listener.connections) |*conn| {
-        Charon.proxy.processConnection(ctx.listener, conn, ctx.ring, ctx.store, ctx.intercept, ctx.scope);
+        Charon.proxy.processConnection(ctx.listener, conn, ctx.ring, ctx.store, ctx.intercept, ctx.scope, null, null);
     }
 }
 

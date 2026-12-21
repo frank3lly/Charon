@@ -72,8 +72,12 @@ pub const App = struct {
     listener: ?*@import("../net/listener.zig").TcpListener = null,
     session_store: ?*@import("../session/store.zig").SessionStore = null,
     event_ring: ?*@import("../event/ring_buffer.zig").RingBuffer(1024) = null,
+    /// Spec 406: optional plugin registry owned by main; supplies commands,
+    /// help topics, and telemetry.
+    plugins: ?*@import("../plugin/mod.zig").PluginRegistry = null,
     status_message: ?[]const u8 = null,
     diag_msg_buf: [256]u8 = undefined,
+    plugin_msg_buf: [1024]u8 = undefined,
     workspace_label_buf: [32]u8 = undefined,
     held_editors: std.AutoHashMap(u64, @import("editor/mod.zig").Editor),
     repeater_manager: ?*@import("../repeater/mod.zig").RepeaterManager = null,
@@ -159,6 +163,23 @@ pub const App = struct {
         self.keymap = candidate;
         self.kb_accum.reset();
         return true;
+    }
+
+    /// Spec 406: drop overlays/docs pointing at plugin-owned topic memory
+    /// before the old plugin set is unloaded.
+    pub fn onPluginsReloaded(self: *App) void {
+        if (self.help_overlay) |hov| {
+            if (!@import("../help/mod.zig").isStaticTopic(hov.topic)) self.help_overlay = null;
+        }
+        if (self.docs_topic) |t| {
+            if (!@import("../help/mod.zig").isStaticTopic(t)) self.docs_topic = null;
+        }
+    }
+
+    pub fn findHelpTopic(self: *const App, query: []const u8) ?*const @import("../help/mod.zig").HelpTopic {
+        if (@import("../help/mod.zig").findTopic(query)) |t| return t;
+        if (self.plugins) |preg| return preg.findHelpTopic(query);
+        return null;
     }
 
     pub fn init(allocator: std.mem.Allocator, port: u16) !App {
@@ -2570,7 +2591,7 @@ pub const App = struct {
             },
             .help => {
                 const topic_name = if (request.args.len > 0) request.args[0] else "index";
-                if (@import("../help/mod.zig").findTopic(topic_name)) |topic| {
+                if (self.findHelpTopic(topic_name)) |topic| {
                     const prev_p = if (self.help_overlay) |hov| hov.previous_pane else self.focus_ring.active();
                     self.help_overlay = .{
                         .topic = topic,
@@ -2593,7 +2614,7 @@ pub const App = struct {
                 }
                 if (request.args.len > 0) {
                     const topic_name = request.args[0];
-                    if (@import("../help/mod.zig").findTopic(topic_name)) |topic| {
+                    if (self.findHelpTopic(topic_name)) |topic| {
                         self.docs_topic = topic;
                         self.docs_scroll_offset = 0;
                     } else {
@@ -4381,11 +4402,88 @@ pub const App = struct {
         self.panes[0].scroll_offset = self.scroll_offset;
     }
 
+    fn tryExecutePluginCommand(self: *App, text: []const u8) bool {
+        const preg = self.plugins orelse return false;
+        if (!preg.enabled and preg.plugins.items.len == 0) return false;
+        const rest = std.mem.trim(u8, text[1..], " \t");
+        if (rest.len == 0) return false;
+        var tok_end: usize = 0;
+        while (tok_end < rest.len and rest[tok_end] != ' ' and rest[tok_end] != '\t') : (tok_end += 1) {}
+        const token = rest[0..tok_end];
+        if (preg.findCommand(token) == null) return false;
+        const args = std.mem.trim(u8, rest[tok_end..], " \t");
+        const out = preg.executeCommand(token, args, &self.plugin_msg_buf) orelse return false;
+        self.command_history.push(text);
+        self.mode = .normal;
+        self.dock.clear();
+        if (out.len > 0) {
+            self.status_message = out;
+        } else {
+            self.status_message = null;
+        }
+        return true;
+    }
+
+    const DockSuggestionMeta = union(enum) {
+        builtin: @import("command.zig").RegistryEntry,
+        plugin_token: []const u8,
+    };
+
+    fn collectDockSuggestions(
+        self: *const App,
+        mode: vim.Mode,
+        query: []const u8,
+        items: []ActionItem,
+        meta: ?[]DockSuggestionMeta,
+    ) usize {
+        if (mode != .action and mode != .command) return 0;
+        const sigil: u8 = if (mode == .action) '/' else ':';
+        const q = if (query.len > 0 and (query[0] == '/' or query[0] == ':')) query[1..] else query;
+        var entries: [@import("command.zig").max_suggestions]@import("command.zig").RegistryEntry = undefined;
+        const count = @import("command.zig").getSuggestions(sigil, q, self.getActionContext(), &entries);
+        var i: usize = 0;
+        while (i < count and i < items.len) : (i += 1) {
+            const ent = entries[i];
+            items[i] = .{
+                .command = ent.usage,
+                .label = ent.name,
+                .shortcut = ent.shortcut orelse "",
+                .description = ent.summary,
+                .scope = if (ent.sigil == '/') .workspace else .global,
+                .is_destructive = (ent.id == .intercept_drop or ent.id == .sessions_clear),
+            };
+            if (meta) |m| m[i] = .{ .builtin = ent };
+        }
+        if (mode == .command) {
+            if (self.plugins) |preg| {
+                if (preg.enabled or preg.plugins.items.len > 0) {
+                    var psugs: [8]@import("../plugin/mod.zig").PluginSuggestion = undefined;
+                    const pn = preg.appendSuggestions(q, &psugs);
+                    for (psugs[0..pn]) |ps| {
+                        if (i >= items.len) break;
+                        items[i] = .{
+                            .command = ps.command,
+                            .label = ps.command,
+                            .shortcut = "",
+                            .description = ps.description,
+                            .scope = .plugin,
+                            .is_destructive = false,
+                        };
+                        if (meta) |m| m[i] = .{ .plugin_token = if (ps.command.len > 0 and ps.command[0] == ':') ps.command[1..] else ps.command };
+                        i += 1;
+                    }
+                }
+            }
+        }
+        return i;
+    }
+
     /// Parses and executes the current dock text (Spec 504 §7): a successful
     /// command is pushed to history, closes the dock, and returns to Normal;
     /// a parse error keeps the dock open with the diagnostic visible.
     fn executeDockCommand(self: *App) void {
         const text = self.dock.getText();
+        if (text.len > 0 and text[0] == ':' and self.tryExecutePluginCommand(text)) return;
         var scratch: [512]u8 = undefined;
         const ctx = self.getActionContext();
         const parse_res = @import("command.zig").parseCommand(text, ctx, &scratch);
@@ -4414,12 +4512,9 @@ pub const App = struct {
     /// without rewriting the input; further Tabs cycle forward, Shift+Tab
     /// cycles backward, wrapping at both ends.
     fn cycleDockSuggestions(self: *App, shift: bool) void {
-        const sigil: u8 = if (self.mode == .action) '/' else ':';
         const cur_text = self.dock.getText();
-        const q = if (cur_text.len > 0 and (cur_text[0] == '/' or cur_text[0] == ':')) cur_text[1..] else cur_text;
-        var reg_sugs: [8]@import("command.zig").RegistryEntry = undefined;
-        const ctx = self.getActionContext();
-        const count = @import("command.zig").getSuggestions(sigil, q, ctx, &reg_sugs);
+        var items: [16]ActionItem = undefined;
+        const count = self.collectDockSuggestions(self.mode, cur_text, &items, null);
         if (count == 0) return;
 
         if (self.dock.selected_suggestion) |sel| {
@@ -4441,37 +4536,49 @@ pub const App = struct {
         const sel = self.dock.selected_suggestion orelse return false;
         const sigil: u8 = if (self.mode == .action) '/' else ':';
         const cur_text = self.dock.getText();
-        const q = if (cur_text.len > 0 and (cur_text[0] == '/' or cur_text[0] == ':')) cur_text[1..] else cur_text;
-        var reg_sugs: [8]@import("command.zig").RegistryEntry = undefined;
-        const ctx = self.getActionContext();
-        const count = @import("command.zig").getSuggestions(sigil, q, ctx, &reg_sugs);
+        var items: [16]ActionItem = undefined;
+        var meta: [16]DockSuggestionMeta = undefined;
+        const count = self.collectDockSuggestions(self.mode, cur_text, &items, &meta);
         if (count == 0) {
             self.dock.selected_suggestion = null;
             return false;
         }
-        const entry = reg_sugs[@min(sel, count - 1)];
+        const picked = meta[@min(sel, count - 1)];
+        switch (picked) {
+            .plugin_token => |tok| {
+                var filled_buf: [512]u8 = undefined;
+                const filled = std.fmt.bufPrint(&filled_buf, ":{s}", .{tok}) catch {
+                    self.dock.selected_suggestion = null;
+                    return false;
+                };
+                self.dock.setText(filled);
+                self.executeDockCommand();
+                return true;
+            },
+            .builtin => |entry| {
+                // Fill the canonical name; this also clears the selection (setText).
+                var filled_buf: [512]u8 = undefined;
+                const filled = std.fmt.bufPrint(&filled_buf, "{c}{s}", .{ sigil, entry.name }) catch {
+                    self.dock.selected_suggestion = null;
+                    return false;
+                };
+                self.dock.setText(filled);
 
-        // Fill the canonical name; this also clears the selection (setText).
-        var filled_buf: [512]u8 = undefined;
-        const filled = std.fmt.bufPrint(&filled_buf, "{c}{s}", .{ sigil, entry.name }) catch {
-            self.dock.selected_suggestion = null;
-            return false;
-        };
-        self.dock.setText(filled);
+                const min_args: usize = switch (entry.arity) {
+                    .exact => |n| n,
+                    .range => |r| r.min,
+                };
+                if (min_args == 0) {
+                    // Complete command: execute immediately.
+                    self.executeDockCommand();
+                    return true;
+                }
 
-        const min_args: usize = switch (entry.arity) {
-            .exact => |n| n,
-            .range => |r| r.min,
-        };
-        if (min_args == 0) {
-            // Complete command: execute immediately.
-            self.executeDockCommand();
-            return true;
+                // Command needs arguments: keep the dock open with the cursor ready.
+                self.dock.appendChar(' ');
+                return true;
+            },
         }
-
-        // Command needs arguments: keep the dock open with the cursor ready.
-        self.dock.appendChar(' ');
-        return true;
     }
 
     /// Display column (0-based) where the dock caret should sit: after the
@@ -4526,7 +4633,7 @@ pub const App = struct {
         var sug_count: usize = 0;
         const proxy_state = self.getProxyState();
         if (self.mode == .action or self.mode == .command) {
-            sug_count = command_dock.getSuggestions(self.mode, self.dock.getText(), self.getActionContext(), &suggestions_buf);
+            sug_count = self.collectDockSuggestions(self.mode, self.dock.getText(), &suggestions_buf, null);
         }
 
         const is_search_active = (self.mode == .search or (self.search_state.phase == .committed and self.search_state.matchCount() > 0));
@@ -4592,6 +4699,13 @@ pub const App = struct {
                 .filter_processed = self.filter_rebuild_idx,
                 .filter_total = self.filter_total_sessions,
             };
+        }
+
+        if (tele_extra) |*te| {
+            if (self.plugins) |preg| {
+                te.plugin_count = preg.stats.loaded;
+                if (preg.lastEvent().len > 0) te.plugin_event = preg.lastEvent();
+            }
         }
 
         const rep_inst = if (self.repeater_manager) |mgr| mgr.selected_index + 1 else 1;

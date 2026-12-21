@@ -316,6 +316,32 @@ pub const DecompressionConfig = struct {
     }
 };
 
+pub const PluginsConfig = struct {
+    enabled: bool = false,
+    paths: [][]u8 = &.{},
+    hook_timeout_ms: u32 = 25,
+
+    pub fn clone(self: *const PluginsConfig, allocator: std.mem.Allocator) !PluginsConfig {
+        const out = try allocator.alloc([]u8, self.paths.len);
+        var inited: usize = 0;
+        errdefer {
+            for (out[0..inited]) |item| allocator.free(item);
+            allocator.free(out);
+        }
+        for (self.paths, 0..) |p, i| {
+            out[i] = try allocator.dupe(u8, p);
+            inited += 1;
+        }
+        return .{ .enabled = self.enabled, .paths = out, .hook_timeout_ms = self.hook_timeout_ms };
+    }
+
+    pub fn deinit(self: *PluginsConfig, allocator: std.mem.Allocator) void {
+        for (self.paths) |p| allocator.free(p);
+        if (self.paths.len > 0) allocator.free(self.paths);
+        self.paths = &.{};
+    }
+};
+
 pub const KeybindingConfig = struct {
     context: []u8,
     key: []u8,
@@ -387,6 +413,7 @@ pub const Config = struct {
     decompression: DecompressionConfig = .{},
     cookies: CookiesConfig = .{},
     keybindings: []KeybindingConfig = &.{},
+    plugins: PluginsConfig = .{},
 
     pub fn initDefault(allocator: std.mem.Allocator) !Config {
         const host = try allocator.dupe(u8, "127.0.0.1");
@@ -472,6 +499,7 @@ pub const Config = struct {
             .decompression = .{},
             .cookies = .{},
             .keybindings = try allocator.alloc(KeybindingConfig, 0),
+            .plugins = .{ .enabled = false, .paths = try allocator.alloc([]u8, 0), .hook_timeout_ms = 25 },
         };
     }
 
@@ -491,6 +519,7 @@ pub const Config = struct {
             .decompression = self.decompression.clone(),
             .cookies = self.cookies.clone(),
             .keybindings = try cloneKeybindings(allocator, self.keybindings),
+            .plugins = try self.plugins.clone(allocator),
         };
     }
 
@@ -507,5 +536,6 @@ pub const Config = struct {
         for (self.keybindings) |*k| k.deinit(self.allocator);
         self.allocator.free(self.keybindings);
         self.keybindings = &.{};
+        self.plugins.deinit(self.allocator);
     }
 };
