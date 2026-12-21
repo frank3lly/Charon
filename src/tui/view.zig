@@ -26,6 +26,7 @@ const Theme = theme.Theme;
 const vim = @import("vim.zig");
 const cells = @import("cells.zig");
 const keybind = @import("keybind.zig");
+const version_mod = @import("../version.zig");
 const repeater_diff = @import("views/repeater_diff.zig");
 const DiffPair = @import("../repeater/model.zig").RepeaterTab.DiffPair;
 
@@ -740,8 +741,9 @@ fn renderFullProxyWorkspace(
                         const used_host = try cells.writeClipped(writer, ev.getHost(), host_width);
                         printed_line = 7 + used_host;
                     } else if (req_line == 2) {
-                        try writer.print(" {s}User-Agent:{s} charon/0.1.0", .{ Theme.FG_SYNTAX_KEY, Theme.RESET ++ Theme.SURFACE ++ Theme.FG_TEXT });
-                        printed_line = " User-Agent: charon/0.1.0".len;
+                        const ua = " User-Agent: " ++ version_mod.user_agent_token;
+                        try writer.print(" {s}User-Agent:{s} {s}", .{ Theme.FG_SYNTAX_KEY, Theme.RESET ++ Theme.SURFACE ++ Theme.FG_TEXT, version_mod.user_agent_token });
+                        printed_line = ua.len;
                     } else if (req_line == 3 and ev.req_body_len > 0) {
                         try writer.print(" {s}Content-Length:{s} {d}", .{ Theme.FG_SYNTAX_KEY, Theme.RESET ++ Theme.SURFACE ++ Theme.FG_TEXT, ev.req_body_len });
                         printed_line = 17 + std.fmt.count("{d}", .{ev.req_body_len});
@@ -927,8 +929,8 @@ fn renderCompactProxyWorkspace(
                         try writer.writeAll(" Host: ");
                         printed = 7 + try cells.writeClipped(writer, ev.getHost(), w -| 7);
                     } else if (line == 2) {
-                        try writer.writeAll(" User-Agent: charon/0.1.0");
-                        printed = 25;
+                        try writer.writeAll(" " ++ "User-Agent: " ++ version_mod.user_agent_token);
+                        printed = " User-Agent: ".len + version_mod.user_agent_token.len;
                     }
                 }
                 if (w > printed) for (0..(w - printed)) |_| try writer.writeByte(' ');

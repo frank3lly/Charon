@@ -11,6 +11,7 @@ pub const intercept = @import("intercept/mod.zig");
 pub const config = @import("config/mod.zig");
 pub const shutdown = @import("shutdown.zig");
 pub const platform = @import("platform.zig");
+pub const version = @import("version.zig");
 
 pub const tui = struct {
     pub const terminal = @import("tui/terminal.zig");

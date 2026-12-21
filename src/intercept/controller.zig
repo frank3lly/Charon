@@ -1,5 +1,6 @@
 const std = @import("std");
 const sys = @import("../net/sys.zig");
+const version_mod = @import("../version.zig");
 const rule_mod = @import("rule.zig");
 pub const Rule = rule_mod.Rule;
 const queue_mod = @import("queue.zig");
@@ -230,7 +231,7 @@ pub const InterceptController = struct {
                 }
                 const drop_response =
                     "HTTP/1.1 502 Bad Gateway\r\n" ++
-                    "Server: Charon/0.2.0\r\n" ++
+                    "Server: " ++ version_mod.server_token ++ "\r\n" ++
                     "Content-Type: text/plain; charset=utf-8\r\n" ++
                     "Content-Length: 26\r\n" ++
                     "Connection: close\r\n" ++

@@ -212,5 +212,99 @@ pub fn main() !void {
         std.process.exit(1);
     }
 
+    // 7. Verify single-source version consistency (Spec 411).
+    {
+        const version_src = try std.fs.cwd().readFileAlloc(allocator, "src/version.zig", max_bytes);
+        defer allocator.free(version_src);
+        const marker = "pub const version = \"";
+        const vs = std.mem.indexOf(u8, version_src, marker) orelse {
+            std.debug.print("check-docs error: version.zig missing version constant\n", .{});
+            std.process.exit(1);
+        };
+        const vstart = vs + marker.len;
+        const vend = std.mem.indexOfScalarPos(u8, version_src, vstart, '"') orelse {
+            std.debug.print("check-docs error: unterminated version constant\n", .{});
+            std.process.exit(1);
+        };
+        const version = version_src[vstart..vend];
+        const date_marker = "pub const man_date = \"";
+        const ds = std.mem.indexOf(u8, version_src, date_marker) orelse {
+            std.debug.print("check-docs error: version.zig missing man_date constant\n", .{});
+            std.process.exit(1);
+        };
+        const dstart = ds + date_marker.len;
+        const dend = std.mem.indexOfScalarPos(u8, version_src, dstart, '"') orelse {
+            std.debug.print("check-docs error: unterminated man_date constant\n", .{});
+            std.process.exit(1);
+        };
+        const man_date = version_src[dstart..dend];
+
+        const zon_src = try std.fs.cwd().readFileAlloc(allocator, "build.zig.zon", max_bytes);
+        defer allocator.free(zon_src);
+        var zon_needle_buf: [64]u8 = undefined;
+        const zon_needle = try std.fmt.bufPrint(&zon_needle_buf, ".version = \"{s}\"", .{version});
+        if (std.mem.indexOf(u8, zon_src, zon_needle) == null) {
+            std.debug.print("check-docs error: build.zig.zon version does not match src/version.zig ({s})\n", .{version});
+            std.process.exit(1);
+        }
+        var th_buf: [128]u8 = undefined;
+        const th_needle = try std.fmt.bufPrint(&th_buf, ".TH CHARON 1 \"{s}\" \"Charon {s}\"", .{ man_date, version });
+        if (std.mem.indexOf(u8, file_content, th_needle) == null) {
+            std.debug.print("check-docs error: man page .TH header does not match src/version.zig ({s} {s})\n", .{ man_date, version });
+            std.process.exit(1);
+        }
+        var opt_buf: [96]u8 = undefined;
+        const opt_needle = try std.fmt.bufPrint(&opt_buf, "charon {s}", .{version});
+        if (std.mem.indexOf(u8, normalized, opt_needle) == null) {
+            std.debug.print("check-docs error: man page missing version string '{s}'\n", .{opt_needle});
+            std.process.exit(1);
+        }
+    }
+
+    // 8. Verify release engineering docs/manifests/version source (Spec 411).
+    {
+        const release_files = [_][]const u8{
+            "LICENSE",
+            "CHANGELOG.md",
+            "docs/install.md",
+            "docs/minisign.pub",
+            "tools/package.zig",
+            ".github/workflows/release.yml",
+            "packaging/homebrew/charon.rb",
+            "packaging/aur/PKGBUILD",
+            "packaging/scoop/charon.json",
+        };
+        for (release_files) |path| {
+            std.fs.cwd().access(path, .{}) catch {
+                std.debug.print("check-docs error: missing release file '{s}'\n", .{path});
+                std.process.exit(1);
+            };
+        }
+        const license_txt = try std.fs.cwd().readFileAlloc(allocator, "LICENSE", max_bytes);
+        defer allocator.free(license_txt);
+        if (std.mem.indexOf(u8, license_txt, "MIT License") == null) {
+            std.debug.print("check-docs error: LICENSE is not MIT\n", .{});
+            std.process.exit(1);
+        }
+        const changelog_txt = try std.fs.cwd().readFileAlloc(allocator, "CHANGELOG.md", max_bytes);
+        defer allocator.free(changelog_txt);
+        if (std.mem.indexOf(u8, changelog_txt, "## [1.0.0]") == null) {
+            std.debug.print("check-docs error: CHANGELOG.md missing 1.0.0 entry\n", .{});
+            std.process.exit(1);
+        }
+        const install_txt = try std.fs.cwd().readFileAlloc(allocator, "docs/install.md", max_bytes);
+        defer allocator.free(install_txt);
+        if (std.mem.indexOf(u8, install_txt, "MITM") == null or std.mem.indexOf(u8, install_txt, "minisign") == null) {
+            std.debug.print("check-docs error: docs/install.md missing trust/verification guidance\n", .{});
+            std.process.exit(1);
+        }
+        const release_yml = try std.fs.cwd().readFileAlloc(allocator, ".github/workflows/release.yml", max_bytes);
+        defer allocator.free(release_yml);
+        if (std.mem.indexOf(u8, release_yml, "minisign") == null or std.mem.indexOf(u8, release_yml, "Reproducibility check") == null) {
+            std.debug.print("check-docs error: release workflow missing signing/reproducibility gates\n", .{});
+            std.process.exit(1);
+        }
+    }
+
     std.debug.print("check-docs: docs/charon.1 passed all validation checks.\n", .{});
 }

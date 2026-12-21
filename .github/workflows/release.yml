@@ -1,0 +1,341 @@
+name: Release
+
+# Pushed via the SSH route (workflow-scope PATs are blocked; see STATUS).
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  checks: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Refuse to run on a dirty tree
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "release: working tree is dirty" >&2
+            exit 1
+          fi
+
+      - name: Verify annotated signed tag exists on main with green CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          test "$(git cat-file -t "$GITHUB_REF_NAME")" = "tag"
+          git cat-file tag "$GITHUB_REF_NAME" | grep -Eq -- '-----BEGIN (PGP|SSH) SIGNATURE-----'
+          green=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs" \
+            --jq '[.check_runs[] | select(.name == "linux-debug" and .status == "completed" and .conclusion == "success")] | length')
+          test "$green" -ge 1
+
+      - name: Setup Zig 0.14.0
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.14.0
+
+      - name: Verify Zig version and release version source
+        id: version
+        run: |
+          zig version
+          version=$(sed -n 's/pub const version = "\(.*\)";/\1/p' src/version.zig)
+          test -n "$version"
+          case "$GITHUB_REF_NAME" in
+            "v${version}"|"v${version}"-*) ;;
+            *) echo "tag $GITHUB_REF_NAME does not match version $version" >&2; exit 1 ;;
+          esac
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Install OpenSSL development files
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
+
+      - name: Reproducibility check (two clean ReleaseSafe builds)
+        run: |
+          rm -rf repro1 repro2
+          zig build -Doptimize=ReleaseSafe -p repro1
+          zig build -Doptimize=ReleaseSafe -p repro2
+          sha256sum repro1/bin/charon repro2/bin/charon
+          cmp repro1/bin/charon repro2/bin/charon
+          # Also prove the stripped archive path is deterministic.
+          rm -rf dist-a dist-b
+          zig build package -- --out-dir dist-a --target x86_64-linux
+          zig build package -- --out-dir dist-b --target x86_64-linux
+          diff -u dist-a/checksums.txt dist-b/checksums.txt
+          rm -rf repro1 repro2 dist-a dist-b
+
+  package-linux:
+    runs-on: ubuntu-latest
+    needs: verify
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.14.0
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.14.0
+
+      - name: Install OpenSSL development files
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
+
+      - name: Build Linux release archives
+        run: |
+          zig build package -- --out-dir dist --target x86_64-linux --target aarch64-linux
+
+      - name: Smoke-test native Linux artifact (version + loopback HTTP capture)
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p smoke smoke-home
+          tar -xzf "dist/charon-${VERSION}-x86_64-linux.tar.gz" -C smoke
+          BIN="smoke/charon-${VERSION}-x86_64-linux/charon"
+          test "$("$BIN" --version)" = "charon ${VERSION}"
+          python3 -m http.server 18081 --bind 127.0.0.1 >/dev/null 2>&1 &
+          UP=$!
+          trap 'kill ${PROXY:-0} $UP 2>/dev/null || true' EXIT
+          HOME="$PWD/smoke-home" "$BIN" --port 18080 >/dev/null 2>&1 &
+          PROXY=$!
+          sleep 1
+          env -u NO_PROXY -u no_proxy -u HTTP_PROXY -u http_proxy \
+            curl -fsS -m 5 -x http://127.0.0.1:18080 http://127.0.0.1:18081/ >/dev/null
+          kill -TERM "$PROXY" 2>/dev/null || true
+          wait "$PROXY" 2>/dev/null || true
+          kill "$UP" 2>/dev/null || true
+          printf '%s\n' \
+            "charon-${VERSION}-x86_64-linux.tar.gz: smoke-tested on ubuntu-latest (--version + loopback HTTP capture)" \
+            "charon-${VERSION}-aarch64-linux.tar.gz: cross-compiled, not smoke-tested (emulation-free policy)" \
+            > dist/smoke-linux.txt
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/*
+          if-no-files-found: error
+
+  package-macos:
+    runs-on: macos-latest
+    needs: verify
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.14.0
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.14.0
+
+      - name: Install OpenSSL
+        run: brew install openssl@3
+
+      - name: Build macOS release archives
+        run: |
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          zig build package -- --out-dir dist --target x86_64-macos --target aarch64-macos --zig-arg="-Dopenssl-prefix=${OPENSSL_PREFIX}"
+
+      - name: Smoke-test native macOS artifact
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          case "$ARCH" in arm64) TARGET=aarch64-macos ;; *) TARGET=x86_64-macos ;; esac
+          mkdir -p smoke smoke-home
+          tar -xzf "dist/charon-${VERSION}-${TARGET}.tar.gz" -C smoke
+          BIN="smoke/charon-${VERSION}-${TARGET}/charon"
+          test "$("$BIN" --version)" = "charon ${VERSION}"
+          python3 -m http.server 18081 --bind 127.0.0.1 >/dev/null 2>&1 &
+          UP=$!
+          trap 'kill ${PROXY:-0} $UP 2>/dev/null || true' EXIT
+          HOME="$PWD/smoke-home" "$BIN" --port 18080 >/dev/null 2>&1 &
+          PROXY=$!
+          sleep 1
+          env -u NO_PROXY -u no_proxy -u HTTP_PROXY -u http_proxy \
+            curl -fsS -m 5 -x http://127.0.0.1:18080 http://127.0.0.1:18081/ >/dev/null
+          kill -TERM "$PROXY" 2>/dev/null || true
+          wait "$PROXY" 2>/dev/null || true
+          kill "$UP" 2>/dev/null || true
+          if [ "$TARGET" = "aarch64-macos" ]; then
+            printf '%s\n' \
+              "charon-${VERSION}-aarch64-macos.tar.gz: smoke-tested on macos-latest (--version + loopback HTTP capture)" \
+              "charon-${VERSION}-x86_64-macos.tar.gz: cross-compiled, not smoke-tested (emulation-free policy)" \
+              > dist/smoke-macos.txt
+          else
+            printf '%s\n' \
+              "charon-${VERSION}-x86_64-macos.tar.gz: smoke-tested on macos-latest (--version + loopback HTTP capture)" \
+              "charon-${VERSION}-aarch64-macos.tar.gz: cross-compiled, not smoke-tested (emulation-free policy)" \
+              > dist/smoke-macos.txt
+          fi
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/*
+          if-no-files-found: error
+
+  package-windows:
+    runs-on: windows-latest
+    needs: verify
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.14.0
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.14.0
+
+      - name: Run Windows unit and headless console tests
+        run: zig build test --summary all
+
+      - name: Build Windows release archive
+        run: zig build package -- --out-dir dist --target x86_64-windows-gnu
+
+      - name: Smoke-test Windows artifact (version + help) and zip
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p smoke
+          tar -xzf "dist/charon-${VERSION}-x86_64-windows-gnu.tar.gz" -C smoke
+          BIN="smoke/charon-${VERSION}-x86_64-windows-gnu/charon.exe"
+          test "$("$BIN" --version)" = "charon ${VERSION}"
+          "$BIN" --help >/dev/null
+          cp "$BIN" dist/charon.exe
+          printf '%s\n' "charon-${VERSION}-x86_64-windows-gnu.tar.gz: smoke-tested on windows-latest (--version/--help; headless IOCP loopback tests in CI)" > dist/smoke-windows.txt
+
+      - name: Package Windows zip convenience artifact
+        shell: pwsh
+        run: Compress-Archive -Path dist/charon.exe -DestinationPath dist/charon-x86_64-windows.zip -Force
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [verify, package-linux, package-macos, package-windows]
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.14.0
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.14.0
+
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble artifacts, checksums, and checksum verification
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          find artifacts -type f \( -name 'charon-*.tar.gz' -o -name 'charon-x86_64-windows.zip' \) -exec cp {} release/ \;
+          cat artifacts/release-linux/checksums.txt artifacts/release-macos/checksums.txt artifacts/release-windows/checksums.txt > release/checksums.txt
+          if [ -f release/charon-x86_64-windows.zip ]; then
+            (cd release && sha256sum charon-x86_64-windows.zip >> checksums.txt)
+          fi
+          sort -k2 -u -o release/checksums.txt release/checksums.txt
+          (cd release && sha256sum -c checksums.txt)
+          cat artifacts/release-*/smoke-*.txt > release/smoke-labels.txt
+
+      - name: Install minisign and sign / verify artifacts
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y minisign
+          if [ -z "${MINISIGN_SECRET_KEY:-}" ]; then
+            echo "release: MINISIGN_SECRET_KEY secret is not provisioned" >&2
+            exit 1
+          fi
+          printf '%s' "$MINISIGN_SECRET_KEY" | base64 -d > minisign.key
+          chmod 600 minisign.key
+          for f in release/charon-*.tar.gz release/charon-x86_64-windows.zip; do
+            minisign -S -W -s minisign.key -m "$f" -x "$f.minisig"
+            minisign -Vm "$f" -p docs/minisign.pub
+          done
+          rm -f minisign.key
+
+      - name: Generate release notes from CHANGELOG + provenance + smoke labels
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          {
+            echo "# Charon ${GITHUB_REF_NAME}"
+            echo
+            awk -v ver="$VERSION" '
+              $0 ~ "^## \\[" ver "\\]" {flag=1}
+              flag {
+                if (seen && $0 ~ "^## \\[") exit
+                print
+                seen=1
+              }
+            ' CHANGELOG.md
+            echo
+            echo "## Release provenance"
+            echo
+            echo "- Tag: \`${GITHUB_REF_NAME}\`"
+            echo "- Commit: \`${GITHUB_SHA}\` (verified reachable from \`main\` with green CI)"
+            echo "- Zig: \`$(zig version)\`"
+            echo "- Reproducibility: two ReleaseSafe builds and two stripped package runs produced identical SHA-256 digests"
+            echo "- Signing: minisign; committed public key (\`docs/minisign.pub\`):"
+            echo
+            echo '```'
+            cat docs/minisign.pub
+            echo '```'
+            echo
+            echo "## Artifact smoke tests"
+            echo
+            sed 's/^/- /' release/smoke-labels.txt
+            echo
+            echo "## Checksums (SHA-256)"
+            echo
+            echo '```'
+            cat release/checksums.txt
+            echo '```'
+            echo
+            echo "## Packaging PRs"
+            echo
+            echo "Prepared manifests: \`packaging/homebrew/charon.rb\`, \`packaging/aur/PKGBUILD\`, \`packaging/scoop/charon.json\`. Submit with the digests above; record opened PR links here."
+          } > release-notes.md
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --title "Charon ${GITHUB_REF_NAME}" \
+            --notes-file release-notes.md

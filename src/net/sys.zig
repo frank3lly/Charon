@@ -132,7 +132,7 @@ pub fn getsockname(s: Sock, addr: *std.posix.sockaddr, len: *std.posix.socklen_t
 
 pub fn recv(s: Sock, buf: []u8, flags: u32) !usize {
     if (comptime is_windows) {
-        const win_flags: u32 = if ((flags & std.posix.MSG.PEEK) != 0) windows.ws2_32.MSG.PEEK else 0;
+        const win_flags: u32 = if ((flags & 2) != 0) windows.ws2_32.MSG.PEEK else 0;
         return std.posix.recv(toSocket(s), buf, win_flags) catch |err| switch (err) {
             error.WouldBlock => error.WouldBlock,
             error.ConnectionResetByPeer => error.ConnectionClosed,
@@ -178,7 +178,7 @@ pub fn write(s: Sock, data: []const u8) !usize {
 }
 
 pub fn peek(s: Sock, buf: []u8) !usize {
-    return recv(s, buf, std.posix.MSG.PEEK);
+    return recv(s, buf, 2);
 }
 
 pub fn shutdownBoth(s: Sock) void {

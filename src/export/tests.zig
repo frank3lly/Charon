@@ -212,6 +212,7 @@ test "Export: HAR 1.2 log structure, headers, query, postData, and std.json pars
     const log = root.get("log").?.object;
     try std.testing.expectEqualStrings("1.2", log.get("version").?.string);
     try std.testing.expectEqualStrings("Charon", log.get("creator").?.object.get("name").?.string);
+    try std.testing.expectEqualStrings(@import("../version.zig").version, log.get("creator").?.object.get("version").?.string);
 
     const entries_arr = log.get("entries").?.array;
     try std.testing.expectEqual(@as(usize, 1), entries_arr.items.len);

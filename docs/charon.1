@@ -1,4 +1,4 @@
-.TH CHARON 1 "September 2026" "Charon 0.1.0" "User Commands"
+.TH CHARON 1 "December 2026" "Charon 1.0.0" "User Commands"
 .SH NAME
 charon \- terminal HTTP/HTTPS inspection and resilience testing tool
 .SH SYNOPSIS
@@ -48,7 +48,7 @@ Disable proxy request interception mode at startup (default).
 Display command-line options and usage information and exit.
 .TP
 .BR \-V ", " \-\-version
-Display version information (\fBcharon 0.1.0\fR) and exit.
+Display version information (\fBcharon 1.0.0\fR) and exit.
 .SH WORKSPACES
 Charon organizes workflows into five primary workspaces accessible via number keys (\fB1\fR through \fB5\fR) or tab navigation (\fBgt\fR / \fBgT\fR):
 .TP
@@ -348,10 +348,10 @@ User configuration file (Linux/macOS).
 .I %APPDATA%\\charon\\config.toml
 User configuration file on Windows.
 .TP
-.I ~/.local/share/charon/ca.crt
-Self-signed root CA certificate for client browser installation.
+.I ~/.config/charon/ca/cert.pem
+Self-signed root CA certificate for client browser installation (Linux/macOS).
 .TP
-.I ~/.local/share/charon/ca.key
+.I ~/.config/charon/ca/charon.key
 Root CA private key (permissions must be 0600).
 .TP
 .I %APPDATA%\\charon\\ca\\

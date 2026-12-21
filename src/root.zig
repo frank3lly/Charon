@@ -22,6 +22,7 @@ pub const filter = @import("filter/mod.zig");
 pub const scope = @import("scope/mod.zig");
 pub const help = @import("help/mod.zig");
 pub const shutdown = @import("shutdown.zig");
+pub const version = @import("version.zig");
 
 test "all tests" {
     std.testing.refAllDecls(@This());

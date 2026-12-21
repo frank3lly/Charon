@@ -1,0 +1,23 @@
+{
+  "version": "1.0.0",
+  "description": "Terminal HTTP/HTTPS intercepting proxy and resilience testing tool",
+  "homepage": "https://github.com/frank3lly/Charon",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/frank3lly/Charon/releases/download/v1.0.0/charon-x86_64-windows.zip",
+      "hash": "UPDATE_FROM_RELEASE_SHA256"
+    }
+  },
+  "bin": "charon.exe",
+  "checkver": {
+    "github": "https://github.com/frank3lly/Charon"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/frank3lly/Charon/releases/download/v$version/charon-x86_64-windows.zip"
+      }
+    }
+  }
+}

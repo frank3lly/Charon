@@ -1,84 +1,144 @@
 # Charon
 
-A terminal HTTP/HTTPS intercepting proxy written in Zig. Charon is aimed at the same
-core workflows as Burp Suite's Proxy, Repeater, and Intruder, but as a keyboard-driven
-terminal application.
+Charon is a terminal HTTP/HTTPS intercepting proxy and resilience testing tool
+written in Zig. It brings the core workflows of Burp Suite's Proxy, Repeater,
+and Intruder to a keyboard-driven TUI, with a Vim-like editor, a scriptable
+command dock, and a built-in documentation workspace.
 
-> **Read this first:** [`specs/500_correction/500_correction.md`](specs/500_correction/500_correction.md)
-> is the recovery plan and its verified progress table. A personal guide
-> (`specs/human.md`) and a live status dashboard (`specs/STATUS.md`) are kept
-> local-only on the maintainer's machine by design; the repo itself carries the
-> specs and the man page.
+**Version:** 1.0.0 ([CHANGELOG.md](CHANGELOG.md)) · **License:** [MIT](LICENSE)
 
-## Current status (honest)
+> **MITM trust warning:** to inspect HTTPS, Charon generates a local Root CA
+> and forges leaf certificates on the fly. Installing that CA means anyone who
+> obtains its private key can impersonate any HTTPS site on that machine. Only
+> install the CA on machines you control and remove it when you are done.
+> See [docs/install.md](docs/install.md) for per-OS trust-store walkthroughs.
 
-> **2026-12-16 — Stage 500 recovery landed on `main`.** The stage chain
-> (000–300) is merged, tagged (`stage-000`…`stage-300`), and the retired branches are
-> deleted. The build is pinned to Zig 0.14.0 and passes on a clean clone; the unit
-> suite runs in ~30 s (398/398, deadlock fixed) and integration passes. The worst
-> backlog bugs are fixed: dock flicker, Tab/Enter completion, editor motions,
-> Ctrl+Enter/Ctrl-S sends, intercept toggle reset, intercept rules, HEAD hangs,
-> HTTPS replay, the always-on option bar, literal FOCUS labels, and `:docs`.
->
-> Still open (tracked in the Stage 500 master's progress table):
-> Proxy detail panes render synthetic bytes, themes are unwired, Dashboard/Settings
-> are placeholders, proxy DNS blocks the UI, and the golden-frame harness is unbuilt.
+## Install
 
-- **Stage 500** — corrective recovery: trunk ✅, build ✅, dock ✅, editors ✅,
-  intercept ✅, docs ✅; design fidelity and quality gates in progress.
-- **Stage 600** — agent mode: headless JSON control protocol (specs ready).
+Download verified archives from the GitHub Releases page for your platform
+(`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, or
+`x86_64-windows-gnu` / `charon-x86_64-windows.zip`). Verify
+`checksums.txt` and the minisign signature with
+[`docs/minisign.pub`](docs/minisign.pub), then install:
 
-## Build
+```sh
+# Linux/macOS
+tar -xzf charon-1.0.0-x86_64-linux.tar.gz
+sudo install -m 0755 charon-1.0.0-x86_64-linux/charon /usr/local/bin/charon
+charon --version   # charon 1.0.0
+```
 
-Charon currently targets **Zig 0.14.0**. A 0.17 migration is a separate project.
+Windows users should run `charon.exe` from **Windows Terminal** (Windows 10+
+with virtual terminal support); legacy consoles are refused with a readable
+message. See [docs/install.md](docs/install.md) for:
+- checksum and minisign verification;
+- Linux (Debian/Fedora/Arch), macOS, and Windows CA trust-store instructions;
+- Homebrew tap, AUR (`charon-bin`), and Scoop manifests under
+  [`packaging/`](packaging/README.md);
+- verifier steps for contributors.
 
-```bash
-~/.zvm/0.14.0/zig build
+Build from source with **Zig 0.14.0** (Linux also needs OpenSSL development
+headers/libraries, e.g. `libssl-dev`):
+
+```sh
+zig build -Doptimize=ReleaseSafe
 ./zig-out/bin/charon --port 8080
 ```
 
-Requirements: Zig 0.14.0, OpenSSL development headers/libraries (`libssl-dev` on
-Debian/Ubuntu), and a terminal of at least 80x24.
-
-> Until Stage 502, a clean checkout of `300_fuzzer_polish` may fail at install because
-> `docs/charon.1` was ignored by git. That is fixed on `main`; the Build Doctor lives in
-> `specs/500_correction/502_build_and_toolchain.md`.
-
 ## Quick start
 
-```bash
-# Plain HTTP
-curl -x http://127.0.0.1:8080 http://example.com
+```sh
+# Plain HTTP through the proxy
+NO_PROXY= no_proxy= curl -x http://127.0.0.1:8080 http://example.com
 
-# HTTPS MITM: install ~/.config/charon/ca/cert.pem in your trust store first
-curl -x http://127.0.0.1:8080 https://example.com
+# HTTPS MITM (after trusting the generated Root CA)
+NO_PROXY= no_proxy= curl -x http://127.0.0.1:8080 https://example.com
 ```
 
-The first run generates a Root CA under `~/.config/charon/ca/` and prints its
-fingerprint and install instructions.
+The first run generates a Root CA and prints its fingerprint and trust-store
+instructions:
+- Linux/macOS: `~/.config/charon/ca/cert.pem` and `charon.key`
+- Windows: `%APPDATA%\charon\ca\cert.pem` and `charon.key`
 
-## Test
+## Features
 
-```bash
-~/.zvm/0.14.0/zig build test              # bounded unit suite (~30 s)
-~/.zvm/0.14.0/zig build test-integration  # fixtures, shutdown, acceptance
-~/.zvm/0.14.0/zig build check-files       # required files present
-~/.zvm/0.14.0/zig build check-docs        # man page / command coverage
+- **Proxy** workspace with bounded exchange capture, request/response panes,
+  scope include/exclude rules, view-only filters, and live interception gate.
+- **Repeater** with tabbed manual replay, Vim editor motions, Ctrl+Enter send,
+  response history, and side-by-side Myers response diffing.
+- **Fuzzer** with Sniper, Battering Ram, Pitchfork, and Cluster Bomb attacks,
+  wordlist/numeric/charset sources, response grep/extract, and chained attacks.
+- **Session import/export**: streaming HAR 1.2 import, curl command import,
+  HAR/JSONL export, and atomic file publishing.
+- **Cookies**: bounded RFC 6265 cookie jar with Repeater/Fuzzer auto-attach and
+  manual `Cookie` precedence.
+- **HTTP/2 awareness**: `http/1.1`-only downstream ALPN, upstream ALPN/TLS
+  truth, H1-forced retry with per-host caching, strict `h2-only` 502
+  degradation, prior-knowledge CONNECT tunneling, and textual H2 badges.
+- **Plugin API**: stable C ABI v1 traffic hooks (`Pass`/`Modify`/`Drop`),
+  deadline-bounded hooks with 3-strike disable, namespaced `:plugin:command`
+  registration, plugin help topics, opt-in config, hot reload, and an example
+  plugin (`examples/plugins/logger.zig`); trust model and review checklist in
+  [docs/plugins.md](docs/plugins.md).
+- **Configurable keybindings**: 63 stable action ids, per-context defaults and
+  overlay precedence, chord support, conflict validation, and reload support.
+- **Documentation workspace** (`:docs`, 22 canonical topics), man page
+  [`docs/charon.1`](docs/charon.1), and opt-in configured keybindings.
+- **Native Windows support**: IOCP readiness loop, Windows console terminal
+  backend (VT probe, `ReadConsoleInputW`, native Ctrl+Enter), and
+  `SetConsoleCtrlHandler` shutdown.
+
+## Measured performance
+
+Honest baseline from `bench/stage400.zig` / `bench/baseline-linux-x86_64.json`
+(dev workstation, Zig 0.14.0, ReleaseSafe). These measure current reality, not
+aspirational targets:
+
+| Metric | Target | Measured | Status |
+|---|---|---|---|
+| Cold start to listening | < 100 ms | 23.9 ms | met |
+| First rendered frame | — | 2.2 ms | measured |
+| Idle RSS | < 15 MB | 9.1 MB | met |
+| RSS after 10k exchanges | < 15 MB | 13.7 MB | met |
+| Plaintext proxy latency p50 | < 1 ms | 5.59 ms | gap |
+| Plaintext proxy latency p99 | — | 6.56 ms | measured |
+| Proxy throughput | ≥ 10,000 req/s | 176.5 req/s | gap |
+| Render frames/s | — | 8,989 | measured |
+| Fuzzer synthetic jobs/s | — | 8.34M | measured |
+
+The nightly benchmark gate compares fresh runs against a machine-consistent
+cached baseline and fails on >20% regression. Run `zig build bench-400` locally
+and compare with `zig build bench-report -- fresh.json bench/baseline-linux-x86_64.json`.
+
+## Build, test, and release
+
+```sh
+zig build test --summary all      # bounded unit suite
+zig build test-integration        # shutdown + Stage 300 acceptance fixtures
+zig build check-files             # required files present
+zig build check-docs              # man page / commands / topics / version sync
+zig build bench-400               # performance baseline JSON
+zig build package -- --out-dir dist   # 5 target archives + checksums.txt
 ```
 
-The suite deadlock (raw ANSI writes to a piped fd 1) is fixed; every raw terminal
-write is isatty-guarded. `test-scale` stays separate.
+Cross-compile gates: `zig build -Dtarget=x86_64-windows-gnu`,
+`zig build -Dtarget=aarch64-linux-gnu`, `zig build -Dtarget=x86_64-macos`,
+`zig build -Dtarget=aarch64-macos`. Release tagging (`v*`) runs
+[`.github/workflows/release.yml`](.github/workflows/release.yml): clean-tree
+check, tag-on-main + green-CI check, reproducible build verification, artifact
+signing, smoke labels, and `gh release create`.
 
 ## Documentation
 
 | Document | Purpose |
 |---|---|
-| [`specs/500_correction/500_correction.md`](specs/500_correction/500_correction.md) | Recovery master plan + verified progress |
-| [`specs/600_agent_mode/600_agent_mode.md`](specs/600_agent_mode/600_agent_mode.md) | Agent control plan |
-| [`specs/400_advanced_ecosystem/400_advanced_ecosystem.md`](specs/400_advanced_ecosystem/400_advanced_ecosystem.md) | Stage 400 master + 11 sub-specs |
-| [`desing-reference/charon-tui-proposal.html`](desing-reference/charon-tui-proposal.html) | Visual source of truth |
-| [`docs/charon.1`](docs/charon.1) | Man page |
+| [`docs/charon.1`](docs/charon.1) | Man page (commands, config, workspaces, protocols, platforms) |
+| [`docs/install.md`](docs/install.md) | Install, verify, and trust-store CA walkthroughs |
+| [`docs/plugins.md`](docs/plugins.md) | Plugin ABI, trust model, example, review checklist |
+| [`CHANGELOG.md`](CHANGELOG.md) | Keep a Changelog release history |
+| [`specs/400_advanced_ecosystem/`](specs/400_advanced_ecosystem/400_advanced_ecosystem.md) | Stage 400 specifications + statuses |
+| [`specs/500_correction/`](specs/500_correction/500_correction.md) | Recovery plan and verification history |
 
 ## License
 
-MIT (per the PRD). See the eventual `LICENSE` file; it is not present yet.
+MIT — see [LICENSE](LICENSE).

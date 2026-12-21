@@ -1,0 +1,100 @@
+# Changelog
+
+All notable changes to Charon are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.0] - 2026-12-20
+
+### Added
+
+- **Pitchfork and Cluster Bomb** attack modes for the Fuzzer, with per-position
+  payload sources, bounded combination warning/confirmation, and mixed
+  wordlist/numeric/charset/extract sources (Spec 401).
+- **Grep/Extract and chained attacks**: bounded one-capture-group regex
+  extraction in worker threads, parallel Extract results ledger, `/extract`,
+  `/chain start`, and `/chain status` (Spec 402).
+- **Repeater response diffing**: Myers diff engine, full and compact
+  side-by-side rendering, change-block navigation, stale marking, Esc restore,
+  and `y` yanking of the newer response (Spec 403).
+- **Bounded cookie jar**: RFC 6265 domain/path/expiry matching, Secure-only
+  transport, Set-Cookie capture from in-scope Proxy traffic, auto-attach for
+  Repeater/Fuzzer with manual-header precedence, `/cookies` and `:cookies`
+  controls, `[cookies]` config, and telemetry (Spec 404).
+- **Session import**: streaming HAR 1.2 import (no whole-file read) with
+  per-entry diagnostics, history-cap confirmation, imported-origin markers, and
+  curl command import into Repeater tabs covering common flags (Spec 405).
+- **Plugin API**: stable C ABI v1 with on_request/on_response hooks, Pass/
+  Modify/Drop outcomes, validated copy-then-replace writers, deadline-bounded
+  hooks with 3-strike auto-disable, namespaced `:plugin:command` registration,
+  plugin help topics, opt-in `[plugins]` configuration, deterministic
+  discovery, hot reload, first-party logger example, and trust-model/checklist
+  documentation in `docs/plugins.md` (Spec 406).
+- **HTTP/2 awareness**: downstream ALPN restricted to `http/1.1`, upstream ALPN
+  offering `http/1.1`/`h2` with negotiated protocol truth recorded on events
+  and exchanges, single h1-only retry with per-host decision cache, strict
+  `h2-only` degradation to 502, prior-knowledge H2 preface detection and
+  transparent CONNECT tunneling, textual H2 badges, and TLS/ALPN telemetry
+  (Spec 407).
+- **Native Windows support**: IOCP-backed readiness loop, Windows console
+  terminal backend (VT probe, ReadConsoleInputW raw input, resize events,
+  native Ctrl+Enter translation), SetConsoleCtrlHandler shutdown, `%APPDATA%`
+  config/CA paths, cross-compile and windows-latest CI gates, and Windows
+  packaging artifact (Spec 408).
+- **Configurable keybindings**: single registry of 63 stable action ids,
+  per-context defaults and overlay precedence, chord support, conflict
+  validation with config line numbers, reload transactionality, Settings
+  keybinding view, and help/man documentation (Spec 409).
+- **Performance baseline**: `zig build bench-400` suite, committed linux-x86_64
+  baseline, 20% regression report gate, and nightly CI workflow (Spec 410).
+- **Release engineering**: single version source (`src/version.zig`),
+  reproducible ReleaseSafe builds, deterministic `zig build package` archives
+  for five release targets with checksums, minisign public key and release
+  workflow, MIT LICENSE, installation/CA walkthroughs, and package-manager
+  manifests (Spec 411).
+
+### Changed
+
+- Recovered trunk and restored a clean, buildable `main` from the Stage 000–300
+  chain; removed merge debris and retired branches (Stage 500).
+- Pinned Zig 0.14.0, added bounded unit/integration test steps, early
+  required-file checks, documentation gates, and CI timeouts.
+- Reworked the command dock for in-frame suggestions/completion (Tab/Enter/Esc),
+  added editor Vim motions and reliable Ctrl+Enter/Ctrl-S/Alt+Enter send.
+- Intercept toggle now resets stale held-session state; interrupt rules load at
+  startup; parked held requests are exempt from the idle sweep.
+- Fixed HEAD response hangs, HTTPS replay scheme/port handling, CONNECT tunnel
+  event identity collisions, bounded history, and SIGHUP reload behavior.
+- Added the Docs workspace tab (`:docs`): 22 canonical help topics including
+  plugins, HTTP/2 awareness, Windows support, import, cookies, keybindings.
+
+### Fixed
+
+- Client/proxy memory-safety and resource-lifecycle fixes across TLS, net,
+  intercept, import/export, and config reload paths.
+- Correct protocol truth in telemetry (negotiated TLS version and ALPN instead
+  of hardcoded values) and no raw terminal writes to piped output.
+- Cross-platform file/config/CA path checks and Windows path handling.
+
+### Known limitations
+
+- Agent mode (Stage 600 control protocol/headless runtime) is specified in
+  `specs/600_agent_mode/` but is not part of this release.
+- Stage 500 design-fidelity items tracked in the private status dashboard
+  remain: theme switching and `[ui.colors]` wiring, Dashboard/Settings depth,
+  async DNS in the proxy loop, and the remaining transport size limit beyond
+  64 KiB.
+- Native Windows builds use the compile-safe TLS fallback when OpenSSL is not
+  available at build time; Linux builds link system OpenSSL.
+- The committed `bench/baseline-linux-x86_64.json` is a dev-workstation
+  reference; CI uses a machine-consistent cached baseline for regression gates.
+
+## [0.1.0] - 2026-12-16
+
+### Added
+
+- Initial Stage 000–300 implementation: HTTP/1.1 capturing proxy, TLS MITM
+  with dynamic certificate forging, intercept gate, Repeater, Fuzzer
+  (Sniper/Battering Ram), scope/filter, export (HAR/JSONL), themes, Brotli
+  decompression, and TUI workspaces.

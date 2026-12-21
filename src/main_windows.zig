@@ -35,7 +35,7 @@ pub fn main() !void {
         return;
     }
     if (cli_flags.show_version) {
-        try std.io.getStdOut().writer().writeAll("charon 0.1.0\n");
+        try std.io.getStdOut().writer().print("charon {s}\n", .{Charon.version.version});
         return;
     }
 

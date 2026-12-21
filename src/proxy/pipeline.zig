@@ -3,6 +3,7 @@ const types = @import("../http/types.zig");
 const upstream = @import("../net/upstream.zig");
 const plugin_mod = @import("../plugin/mod.zig");
 const sys = @import("../net/sys.zig");
+const version_mod = @import("../version.zig");
 
 pub const UpstreamTarget = upstream.UpstreamTarget;
 pub const Request = types.Request;
@@ -76,7 +77,7 @@ pub fn sendBadGateway(target: anytype, message: []const u8) void {
     const response = std.fmt.bufPrint(
         &buf,
         "HTTP/1.1 502 Bad Gateway\r\n" ++
-            "Server: Charon/0.1.0\r\n" ++
+            "Server: " ++ version_mod.server_token ++ "\r\n" ++
             "Content-Type: text/plain; charset=utf-8\r\n" ++
             "Content-Length: {d}\r\n" ++
             "Connection: close\r\n" ++
@@ -109,7 +110,7 @@ pub fn sendGatewayTimeout(target: anytype) void {
     const body = "Gateway Timeout (Charon)\n";
     const response =
         "HTTP/1.1 504 Gateway Timeout\r\n" ++
-        "Server: Charon/0.1.0\r\n" ++
+        "Server: " ++ version_mod.server_token ++ "\r\n" ++
         "Content-Type: text/plain; charset=utf-8\r\n" ++
         "Content-Length: " ++ std.fmt.comptimePrint("{d}", .{body.len}) ++ "\r\n" ++
         "Connection: close\r\n" ++
@@ -792,7 +793,7 @@ pub fn processConnection(
             conn.upstream_addr = address;
             conn.setTargetHost(authority.host, authority.port);
 
-            const resp = "HTTP/1.1 200 Connection Established\r\nProxy-Agent: Charon/0.1.0\r\n\r\n";
+            const resp = "HTTP/1.1 200 Connection Established\r\nProxy-Agent: " ++ version_mod.server_token ++ "\r\n\r\n";
             _ = sys.write(conn.client_fd, resp) catch |err| switch (err) {
                 error.WouldBlock => {},
                 else => {

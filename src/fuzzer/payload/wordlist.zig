@@ -94,8 +94,8 @@ pub const WordlistSource = struct {
         if (size_u64 == 0) return error.EmptySource;
 
         const identity = FileIdentity{
-            .device = stat.dev,
-            .inode = stat.ino,
+            .device = @intCast(stat.dev),
+            .inode = @intCast(stat.ino),
             .size = size_u64,
             .mtime_ns = timespecToNs(stat.mtime()),
         };
@@ -156,8 +156,8 @@ pub const WordlistSource = struct {
         const r = self.shared_index.read_counter.fetchAdd(1, .monotonic);
         if (r % 4096 == 0) {
             const stat = std.posix.fstat(self.file_fd) catch return error.FileChanged;
-            if (stat.dev != self.identity.device or
-                stat.ino != self.identity.inode or
+            if (@as(u64, @intCast(stat.dev)) != self.identity.device or
+                @as(u64, @intCast(stat.ino)) != self.identity.inode or
                 @as(u64, @intCast(stat.size)) != self.identity.size or
                 timespecToNs(stat.mtime()) != self.identity.mtime_ns)
             {

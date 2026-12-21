@@ -1,0 +1,24 @@
+# Maintainer: Charon Project Contributors
+pkgname=charon-bin
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Terminal HTTP/HTTPS intercepting proxy and resilience testing tool"
+arch=('x86_64' 'aarch64')
+url="https://github.com/frank3lly/Charon"
+license=('MIT')
+depends=('glibc' 'openssl')
+provides=('charon')
+conflicts=('charon')
+options=('!strip')
+source_x86_64=("https://github.com/frank3lly/Charon/releases/download/v${pkgver}/charon-${pkgver}-x86_64-linux.tar.gz")
+source_aarch64=("https://github.com/frank3lly/Charon/releases/download/v${pkgver}/charon-${pkgver}-aarch64-linux.tar.gz")
+sha256sums_x86_64=('UPDATE_FROM_CHECKSUMS_TXT_x86_64-linux')
+sha256sums_aarch64=('UPDATE_FROM_CHECKSUMS_TXT_aarch64-linux')
+
+package() {
+  local archive="charon-${pkgver}-${CARCH}-linux.tar.gz"
+  tar -xzf "${archive}" -C "${srcdir}"
+  install -Dm0755 "${srcdir}/charon-${pkgver}-${CARCH}-linux/charon" "${pkgdir}/usr/bin/charon"
+  install -Dm0644 "${srcdir}/charon-${pkgver}-${CARCH}-linux/charon.1" "${pkgdir}/usr/share/man/man1/charon.1"
+  install -Dm0644 "${srcdir}/charon-${pkgver}-${CARCH}-linux/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

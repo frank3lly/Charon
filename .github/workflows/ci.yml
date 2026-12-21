@@ -40,6 +40,19 @@ jobs:
       - name: Build ReleaseSafe executable
         run: zig build -Doptimize=ReleaseSafe
 
+      - name: Reproducibility check (two identical ReleaseSafe builds)
+        run: |
+          rm -rf zig-out-repro1 zig-out-repro2
+          zig build -Doptimize=ReleaseSafe -p zig-out-repro1
+          zig build -Doptimize=ReleaseSafe -p zig-out-repro2
+          sha256sum zig-out-repro1/bin/charon zig-out-repro2/bin/charon
+          cmp zig-out-repro1/bin/charon zig-out-repro2/bin/charon
+          rm -rf dist-repro1 dist-repro2
+          zig build package -- --out-dir dist-repro1 --target x86_64-linux
+          zig build package -- --out-dir dist-repro2 --target x86_64-linux
+          diff -u dist-repro1/checksums.txt dist-repro2/checksums.txt
+          rm -rf zig-out-repro1 zig-out-repro2 dist-repro1 dist-repro2
+
       - name: Check documentation coverage
         run: zig build check-docs
 

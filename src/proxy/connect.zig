@@ -1,5 +1,6 @@
 const std = @import("std");
 const sys = @import("../net/sys.zig");
+const version_mod = @import("../version.zig");
 const connection = @import("../net/connection.zig");
 const Connection = connection.Connection;
 const upstream = @import("../net/upstream.zig");
@@ -104,7 +105,7 @@ pub const ConnectHandler = struct {
     }
 
     fn send200ConnectionEstablished(conn: *Connection) !void {
-        const resp = "HTTP/1.1 200 Connection Established\r\nProxy-Agent: Charon/0.1.0\r\n\r\n";
+        const resp = "HTTP/1.1 200 Connection Established\r\nProxy-Agent: " ++ version_mod.server_token ++ "\r\n\r\n";
         _ = sys.write(conn.client_fd, resp) catch |err| switch (err) {
             error.WouldBlock => {},
             else => return err,

@@ -51,7 +51,8 @@ pub const PosixKqueueLoop = struct {
             .data = 0,
             .udata = @intCast(wake_token),
         };
-        _ = std.posix.kevent(kq_fd, @constCast(&change), &.{}, null) catch return error.Unexpected;
+        const change_list = [_]std.posix.Kevent{change};
+        _ = std.posix.kevent(kq_fd, &change_list, &.{}, null) catch return error.Unexpected;
         return PosixKqueueLoop{
             .allocator = allocator,
             .kq_fd = kq_fd,

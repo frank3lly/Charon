@@ -1,4 +1,5 @@
 const std = @import("std");
+const version_mod = @import("../version.zig");
 const intercept_mod = @import("mod.zig");
 const Rule = intercept_mod.Rule;
 const validateRules = intercept_mod.validateRules;
@@ -455,7 +456,7 @@ test "Integration: drop produces exact 502 response and zero upstream bytes" {
     const n = try std.posix.read(client_pair[1], &res_buf);
     const expected =
         "HTTP/1.1 502 Bad Gateway\r\n" ++
-        "Server: Charon/0.2.0\r\n" ++
+        "Server: " ++ version_mod.server_token ++ "\r\n" ++
         "Content-Type: text/plain; charset=utf-8\r\n" ++
         "Content-Length: 26\r\n" ++
         "Connection: close\r\n" ++

@@ -1,4 +1,5 @@
 const std = @import("std");
+const version_mod = @import("../version.zig");
 const ExportSnapshot = @import("snapshot.zig").ExportSnapshot;
 const SnapshotEntry = @import("snapshot.zig").SnapshotEntry;
 const jsonl_mod = @import("jsonl.zig");
@@ -55,7 +56,7 @@ fn extractMimeType(ct: []const u8) []const u8 {
 }
 
 pub fn writeHar(snapshot: *const ExportSnapshot, writer: anytype) !void {
-    try writer.writeAll("{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"Charon\",\"version\":\"0.1.0\"},\"entries\":[");
+    try writer.print("{{\"log\":{{\"version\":\"1.2\",\"creator\":{{\"name\":\"Charon\",\"version\":\"{s}\"}},\"entries\":[", .{version_mod.version});
 
     var date_buf: [32]u8 = undefined;
 

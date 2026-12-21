@@ -14,6 +14,16 @@ comptime {
 /// late "unable to update file" install error.
 const required_files = [_][]const u8{
     "docs/charon.1",
+    "docs/install.md",
+    "docs/minisign.pub",
+    "LICENSE",
+    "CHANGELOG.md",
+    "README.md",
+    "tools/package.zig",
+    ".github/workflows/release.yml",
+    "packaging/homebrew/charon.rb",
+    "packaging/aur/PKGBUILD",
+    "packaging/scoop/charon.json",
     "desing-reference/charon-tui-proposal.html",
     "vendor/brotli/include/brotli/decode.h",
     "src/root.zig",
@@ -52,6 +62,8 @@ const CheckFilesStep = struct {
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const strip = b.option(bool, "strip", "Strip debug info from the installed binary") orelse false;
+    const openssl_prefix = b.option([]const u8, "openssl-prefix", "OpenSSL installation prefix for native builds");
 
     // Brotli Static Library (Spec 309 Section 2)
     const brotli_lib = b.addStaticLibrary(.{
@@ -97,15 +109,29 @@ pub fn build(b: *std.Build) void {
     // Charon Library Module (Windows builds use a focused native root with
     // the IOCP/net/config/terminal subset; POSIX-only subsystems are excluded).
     const windows_target = target.result.os.tag == .windows;
+    const native_target = target.result.os.tag == builtin.os.tag and
+        target.result.cpu.arch == builtin.cpu.arch and
+        target.result.abi == builtin.abi;
+    const use_openssl = !windows_target and native_target;
+    const build_options = b.addOptions();
+    build_options.addOption(bool, "tls_stub", !use_openssl);
+    const build_options_mod = build_options.createModule();
+
     const mod = b.addModule("Charon", .{
         .root_source_file = b.path(if (windows_target) "src/windows_root.zig" else "src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .strip = strip,
     });
+    mod.addImport("build_options", build_options_mod);
     mod.addIncludePath(b.path("vendor/brotli/include"));
     mod.linkLibrary(brotli_lib);
-    if (!windows_target) {
+    if (use_openssl) {
+        if (openssl_prefix) |prefix| {
+            mod.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "include" }) });
+            mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib" }) });
+        }
         mod.linkSystemLibrary("ssl", .{});
         mod.linkSystemLibrary("crypto", .{});
     }
@@ -118,6 +144,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .strip = strip,
             .imports = &.{
                 .{ .name = "Charon", .module = mod },
             },
@@ -125,7 +152,10 @@ pub fn build(b: *std.Build) void {
     });
     exe.linkLibC();
     exe.linkLibrary(brotli_lib);
-    if (!windows_target) {
+    if (use_openssl) {
+        if (openssl_prefix) |prefix| {
+            exe.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib" }) });
+        }
         exe.linkSystemLibrary("ssl");
         exe.linkSystemLibrary("crypto");
     }
@@ -233,7 +263,7 @@ pub fn build(b: *std.Build) void {
     });
     shutdown_tests.linkLibC();
     shutdown_tests.linkLibrary(brotli_lib);
-    if (!windows_target) {
+    if (use_openssl) {
         shutdown_tests.linkSystemLibrary("ssl");
         shutdown_tests.linkSystemLibrary("crypto");
     }
@@ -252,7 +282,7 @@ pub fn build(b: *std.Build) void {
     });
     stage300_tests.linkLibC();
     stage300_tests.linkLibrary(brotli_lib);
-    if (!windows_target) {
+    if (use_openssl) {
         stage300_tests.linkSystemLibrary("ssl");
         stage300_tests.linkSystemLibrary("crypto");
     }
@@ -277,7 +307,7 @@ pub fn build(b: *std.Build) void {
     });
     bench_exe.linkLibC();
     bench_exe.linkLibrary(brotli_lib);
-    if (!windows_target) {
+    if (use_openssl) {
         bench_exe.linkSystemLibrary("ssl");
         bench_exe.linkSystemLibrary("crypto");
     }
@@ -300,7 +330,7 @@ pub fn build(b: *std.Build) void {
     });
     bench400_exe.linkLibC();
     bench400_exe.linkLibrary(brotli_lib);
-    if (!windows_target) {
+    if (use_openssl) {
         bench400_exe.linkSystemLibrary("ssl");
         bench400_exe.linkSystemLibrary("crypto");
     }
@@ -337,7 +367,7 @@ pub fn build(b: *std.Build) void {
     });
     scale_test_mod.addIncludePath(b.path("vendor/brotli/include"));
     scale_test_mod.linkLibrary(brotli_lib);
-    if (!windows_target) {
+    if (use_openssl) {
         scale_test_mod.linkSystemLibrary("ssl", .{});
         scale_test_mod.linkSystemLibrary("crypto", .{});
     }
@@ -349,4 +379,21 @@ pub fn build(b: *std.Build) void {
 
     const test_scale_step = b.step("test-scale", "Run 2,000,000-record scale test (Spec 305)");
     test_scale_step.dependOn(&run_scale_tests.step);
+    // Release packaging step (Spec 411): builds all release targets, strips
+    // debug info, writes deterministic tar.gz archives and checksums.txt.
+    const package_exe = b.addExecutable(.{
+        .name = "package",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/package.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    const run_package = b.addRunArtifact(package_exe);
+    run_package.addArg("--zig");
+    run_package.addArg(b.graph.zig_exe);
+    if (b.args) |args| run_package.addArgs(args);
+    const package_step = b.step("package", "Build release artifacts, deterministic archives, and checksums.txt (Spec 411)");
+    package_step.dependOn(&run_package.step);
+
 }

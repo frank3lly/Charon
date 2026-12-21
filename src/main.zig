@@ -40,7 +40,7 @@ fn mainPosix() !void {
 
     if (cli_flags.show_version) {
         const stdout = std.io.getStdOut().writer();
-        stdout.writeAll("charon 0.1.0\n") catch {};
+        stdout.print("charon {s}\n", .{Charon.version.version}) catch {};
         return;
     }
 

@@ -1,6 +1,6 @@
-const builtin = @import("builtin");
+const build_options = @import("build_options");
 
-const impl = if (builtin.os.tag == .windows)
+const impl = if (build_options.tls_stub)
     @import("engine_windows.zig")
 else
     @import("engine_openssl.zig");
