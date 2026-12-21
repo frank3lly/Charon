@@ -1,5 +1,8 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const posix = std.posix;
+const platform = @import("../platform.zig");
+const CliFd = if (builtin.os.tag == .windows) i32 else posix.fd_t;
 const selection_mod = @import("selection.zig");
 pub const SelectionError = selection_mod.SelectionError;
 pub const ClipboardConfig = @import("../config/model.zig").ClipboardConfig;
@@ -47,23 +50,34 @@ pub const OutputQueue = struct {
         self.count += 1;
     }
 
-    /// Flushes queued items to fd nonblockingly.
-    /// Returns true if all queued items were completely written, false if WouldBlock remains.
-    pub fn flush(self: *OutputQueue, fd: posix.fd_t) bool {
-        // Spec 502 (BUG-04): under `zig build test`, fd 1 is the build runner's
-        // IPC pipe, not a terminal. Writing OSC-52/ANSI bytes there corrupts
-        // the protocol and deadlocks the suite. Drop them when piped.
-        if (fd == posix.STDOUT_FILENO and !posix.isatty(posix.STDOUT_FILENO)) {
-            while (self.count > 0) {
-                const idx = self.head;
-                if (self.items[idx]) |item| {
-                    self.allocator.free(item.data);
-                    self.items[idx] = null;
-                }
-                self.head = (self.head + 1) % self.items.len;
-                self.count -= 1;
+    fn clearDropped(self: *OutputQueue) void {
+        while (self.count > 0) {
+            const idx = self.head;
+            if (self.items[idx]) |item| {
+                self.allocator.free(item.data);
+                self.items[idx] = null;
             }
-            return true;
+            self.head = (self.head + 1) % self.items.len;
+            self.count -= 1;
+        }
+    }
+
+    /// Flushes queued items to fd/stdout nonblockingly.
+    /// Returns true if all queued items were completely written, false if WouldBlock remains.
+    pub fn flush(self: *OutputQueue, fd: CliFd) bool {
+        if (comptime builtin.os.tag == .windows) {
+            if (!platform.stdoutIsTty()) {
+                self.clearDropped();
+                return true;
+            }
+        } else {
+            // Spec 502 (BUG-04): under `zig build test`, fd 1 is the build runner's
+            // IPC pipe, not a terminal. Writing OSC-52/ANSI bytes there corrupts the
+            // protocol and deadlocks the suite. Drop them when piped.
+            if (fd == posix.STDOUT_FILENO and !platform.stdoutIsTty()) {
+                self.clearDropped();
+                return true;
+            }
         }
         while (self.count > 0) {
             const idx = self.head;
@@ -74,13 +88,16 @@ pub const OutputQueue = struct {
             };
 
             while (item.written < item.data.len) {
-                const n = posix.write(fd, item.data[item.written..]) catch |err| switch (err) {
+                const write_res = if (comptime builtin.os.tag == .windows)
+                    platform.writeStdout(item.data[item.written..])
+                else
+                    posix.write(fd, item.data[item.written..]);
+                const n = write_res catch |err| switch (err) {
                     error.WouldBlock => {
                         self.items[idx] = item;
                         return false;
                     },
                     else => {
-                        // Drop corrupted item
                         self.allocator.free(item.data);
                         self.items[idx] = null;
                         self.head = (self.head + 1) % self.items.len;
@@ -146,13 +163,13 @@ pub fn yank(
     config: *const ClipboardConfig,
     term_override: ?[]const u8,
     queue: ?*OutputQueue,
-    target_fd: ?posix.fd_t,
+    target_fd: ?CliFd,
 ) SelectionError!YankStatus {
     if (!config.enabled) {
         return error.ClipboardDisabled;
     }
 
-    const term = term_override orelse (std.posix.getenv("TERM") orelse "");
+    const term = term_override orelse (@import("../platform.zig").getenv("TERM") orelse "");
     if (!isTermSupported(term)) {
         return error.ClipboardUnsupported;
     }
@@ -164,21 +181,30 @@ pub fn yank(
     const seq = try encodeOsc52(allocator, bytes);
     errdefer allocator.free(seq);
 
-    const fd = target_fd orelse {
+    const fd_opt = target_fd orelse {
         allocator.free(seq);
         return .immediate;
     };
-
     // Spec 502 (BUG-04): never write OSC-52 bytes into a non-terminal stdout.
     // Report success without writing; a piped Charon has no clipboard path.
-    if (fd == posix.STDOUT_FILENO and !posix.isatty(posix.STDOUT_FILENO)) {
-        allocator.free(seq);
-        return .immediate;
+    if (comptime builtin.os.tag == .windows) {
+        if (!platform.stdoutIsTty()) {
+            allocator.free(seq);
+            return .immediate;
+        }
+    } else {
+        if (fd_opt == posix.STDOUT_FILENO and !platform.stdoutIsTty()) {
+            allocator.free(seq);
+            return .immediate;
+        }
     }
 
     var written: usize = 0;
     while (written < seq.len) {
-        const n = posix.write(fd, seq[written..]) catch |err| switch (err) {
+        const n = (if (comptime builtin.os.tag == .windows)
+            platform.writeStdout(seq[written..])
+        else
+            posix.write(fd_opt, seq[written..])) catch |err| switch (err) {
             error.WouldBlock => {
                 if (queue) |q| {
                     try q.push(.{ .data = seq, .written = written });

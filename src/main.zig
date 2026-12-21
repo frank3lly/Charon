@@ -1,7 +1,15 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Charon = @import("Charon");
 
 pub fn main() !void {
+    if (comptime builtin.os.tag == .windows) {
+        return @import("main_windows.zig").main();
+    }
+    return mainPosix();
+}
+
+fn mainPosix() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();

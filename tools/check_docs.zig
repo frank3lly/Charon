@@ -20,6 +20,7 @@ pub fn main() !void {
         ".SH DESCRIPTION",
         ".SH OPTIONS",
         ".SH WORKSPACES",
+        ".SH WINDOWS",
         ".SH COMMANDS",
         ".SH FUZZER",
         ".SH CONFIGURATION",
@@ -78,7 +79,7 @@ pub fn main() !void {
         }
     }
 
-    // 4. Verify all 21 canonical help topics appear in man page
+    // 4. Verify all 22 canonical help topics appear in man page
     const topics = [_][]const u8{
         "index",
         "proxy",
@@ -100,6 +101,7 @@ pub fn main() !void {
         "clipboard",
         "cookies",
         "keys",
+        "windows",
         "security",
     };
     for (topics) |t| {

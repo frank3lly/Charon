@@ -1,5 +1,4 @@
 const std = @import("std");
-const posix = std.posix;
 const terminal_mod = @import("terminal.zig");
 const view_mod = @import("view.zig");
 const Event = @import("../event/event.zig").Event;
@@ -551,7 +550,7 @@ pub const App = struct {
             &self.config.clipboard,
             null,
             &self.clipboard_output_queue,
-            posix.STDOUT_FILENO,
+            1,
         ) catch |err| switch (err) {
             error.SelectionTooLarge => {
                 self.status_message = "Selection exceeds clipboard limit (102400 bytes)";
@@ -616,7 +615,7 @@ pub const App = struct {
             &self.config.clipboard,
             null,
             &self.clipboard_output_queue,
-            posix.STDOUT_FILENO,
+            1,
         ) catch |err| switch (err) {
             error.SelectionTooLarge => {
                 self.status_message = "Selection exceeds clipboard limit (102400 bytes)";
@@ -662,7 +661,7 @@ pub const App = struct {
             &self.config.clipboard,
             null,
             &self.clipboard_output_queue,
-            posix.STDOUT_FILENO,
+            1,
         ) catch |err| switch (err) {
             error.SelectionTooLarge => return .{ .err = .{ .message = "Selection exceeds clipboard limit (102400 bytes)" } },
             error.ClipboardDisabled => return .{ .err = .{ .message = "Clipboard is disabled" } },
@@ -695,7 +694,7 @@ pub const App = struct {
             &self.config.clipboard,
             null,
             &self.clipboard_output_queue,
-            posix.STDOUT_FILENO,
+            1,
         ) catch |err| switch (err) {
             error.SelectionTooLarge => return .{ .err = .{ .message = "Selection exceeds clipboard limit (102400 bytes)" } },
             error.ClipboardDisabled => return .{ .err = .{ .message = "Clipboard is disabled" } },
@@ -4614,12 +4613,12 @@ pub const App = struct {
         var fbs = std.io.fixedBufferStream(&buffer);
         try self.renderFrame(fbs.writer());
 
-        _ = self.clipboard_output_queue.flush(posix.STDOUT_FILENO);
+        _ = self.clipboard_output_queue.flush(1);
         // Spec 502 (BUG-04): only write the frame to a real terminal. When
         // stdout is a pipe (tests, `zig build test`), composing the frame is
         // harmless but writing it would corrupt the consumer's stream.
-        if (posix.isatty(posix.STDOUT_FILENO)) {
-            _ = try posix.write(posix.STDOUT_FILENO, fbs.getWritten());
+        if (@import("../platform.zig").stdoutIsTty()) {
+            _ = try @import("../platform.zig").writeStdout(fbs.getWritten());
         }
     }
 

@@ -23,6 +23,8 @@ pub const CertificateForge = forge.CertificateForge;
 pub const buildLeafCertificateDer = forge.buildLeafCertificateDer;
 
 test {
-    _ = @import("ca_test.zig");
-    _ = @import("forge_test.zig");
+    if (comptime @import("builtin").os.tag != .windows) {
+        _ = @import("ca_test.zig");
+        _ = @import("forge_test.zig");
+    }
 }

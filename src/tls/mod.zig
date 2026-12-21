@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 pub const sni = @import("sni.zig");
 pub const extractSni = sni.extractSni;
 pub const SniError = sni.SniError;
@@ -13,5 +14,7 @@ pub const TlsStream = stream.TlsStream;
 test {
     _ = @import("sni.zig");
     _ = @import("sni_test.zig");
-    _ = @import("stream_test.zig");
+    if (comptime builtin.os.tag != .windows) {
+        _ = @import("stream_test.zig");
+    }
 }

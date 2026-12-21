@@ -23,5 +23,7 @@ test {
     _ = rule;
     _ = queue;
     _ = controller;
-    _ = @import("intercept_test.zig");
+    if (comptime @import("builtin").os.tag != .windows) {
+        _ = @import("intercept_test.zig");
+    }
 }

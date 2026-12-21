@@ -242,17 +242,19 @@ pub fn validateConfig(config: *const Config, check_fs_files: bool) ?ValidationEr
 
     if (check_fs_files and cert_len > 0 and key_len > 0) {
         // Validate readable regular files without following symlink for final path
-        const cert_stat = std.posix.fstatat(std.posix.AT.FDCWD, config.tls.ca_cert_path, std.posix.AT.SYMLINK_NOFOLLOW) catch {
+        const cert_state = @import("../platform.zig").classifyPath(config.tls.ca_cert_path);
+        if (cert_state == .missing or cert_state == .access_denied) {
             return .{ .key = "tls.ca_cert_path", .message = "Cannot access certificate file" };
-        };
-        if (std.posix.S.ISLNK(cert_stat.mode) or !std.posix.S.ISREG(cert_stat.mode)) {
+        }
+        if (cert_state == .symlink or cert_state == .other) {
             return .{ .key = "tls.ca_cert_path", .message = "Certificate file must be a regular file (symlinks not allowed)" };
         }
 
-        const key_stat = std.posix.fstatat(std.posix.AT.FDCWD, config.tls.ca_key_path, std.posix.AT.SYMLINK_NOFOLLOW) catch {
+        const key_state = @import("../platform.zig").classifyPath(config.tls.ca_key_path);
+        if (key_state == .missing or key_state == .access_denied) {
             return .{ .key = "tls.ca_key_path", .message = "Cannot access key file" };
-        };
-        if (std.posix.S.ISLNK(key_stat.mode) or !std.posix.S.ISREG(key_stat.mode)) {
+        }
+        if (key_state == .symlink or key_state == .other) {
             return .{ .key = "tls.ca_key_path", .message = "Key file must be a regular file (symlinks not allowed)" };
         }
     }

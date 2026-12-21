@@ -1,5 +1,4 @@
 const std = @import("std");
-const posix = std.posix;
 const encoding_mod = @import("encoding.zig");
 pub const ContentCoding = encoding_mod.ContentCoding;
 const decoder_mod = @import("decoder.zig");
@@ -10,47 +9,7 @@ const cache_mod = @import("cache.zig");
 pub const DecodeKey = cache_mod.DecodeKey;
 pub const ExchangeId = cache_mod.ExchangeId;
 
-pub const WakePipe = struct {
-    read_fd: posix.fd_t = -1,
-    write_fd: posix.fd_t = -1,
-
-    pub fn init() !WakePipe {
-        const fds = try posix.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
-        return .{
-            .read_fd = fds[0],
-            .write_fd = fds[1],
-        };
-    }
-
-    pub fn notify(self: *const WakePipe) void {
-        if (self.write_fd < 0) return;
-        const b = [1]u8{1};
-        _ = posix.write(self.write_fd, &b) catch {};
-    }
-
-    pub fn drain(self: *const WakePipe) void {
-        if (self.read_fd < 0) return;
-        var buf: [64]u8 = undefined;
-        while (true) {
-            const n = posix.read(self.read_fd, &buf) catch |err| switch (err) {
-                error.WouldBlock => break,
-                else => break,
-            };
-            if (n == 0) break;
-        }
-    }
-
-    pub fn deinit(self: *WakePipe) void {
-        if (self.read_fd >= 0) {
-            posix.close(self.read_fd);
-            self.read_fd = -1;
-        }
-        if (self.write_fd >= 0) {
-            posix.close(self.write_fd);
-            self.write_fd = -1;
-        }
-    }
-};
+pub const WakePipe = @import("../platform.zig").WakePipe;
 
 pub const DecodeRequest = struct {
     key: DecodeKey,

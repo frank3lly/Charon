@@ -1,7 +1,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const sys = @import("sys.zig");
 
 pub const Token = u64;
+pub const Handle = sys.Sock;
 
 pub const Interest = packed struct {
     read: bool = false,
@@ -42,5 +44,6 @@ pub fn decodeToken(token: Token) struct { kind: ?ResourceKind, generation: u24, 
 pub const EventLoop = switch (builtin.os.tag) {
     .linux => @import("linux_epoll.zig").LinuxEpollLoop,
     .macos, .freebsd, .netbsd, .openbsd, .dragonfly => @import("posix_kqueue.zig").PosixKqueueLoop,
-    else => @compileError("Charon requires epoll or kqueue"),
+    .windows => @import("iocp_loop.zig").IocpLoop,
+    else => @compileError("Charon requires epoll, kqueue, or IOCP"),
 };

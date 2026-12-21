@@ -6,10 +6,7 @@ const c = @cImport({
     @cInclude("regex.h");
 });
 
-pub const LocatedArg = struct {
-    bytes: []const u8,
-    start_byte: u16,
-};
+pub const LocatedArg = @import("../located_arg.zig").LocatedArg;
 
 pub const FilterField = enum {
     host,

@@ -1,6 +1,7 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
-const c = @cImport({
+const c = if (builtin.os.tag == .windows) struct {} else @cImport({
     @cInclude("regex.h");
 });
 
@@ -149,6 +150,31 @@ pub const PathRegex = struct {
             return error.PatternTooLong;
         }
 
+        if (comptime builtin.os.tag == .windows) {
+            // Windows fallback: validate a balanced pattern and use the
+            // built-in simple regex matcher below.
+            var bracket_open = false;
+            for (pattern_str) |ch| {
+                if (ch == '[') bracket_open = true;
+                if (ch == ']') bracket_open = false;
+            }
+            if (bracket_open) {
+                if (error_msg_out) |out| {
+                    out.* = try allocator.dupe(u8, "unclosed character class");
+                }
+                return error.RegexCompilationFailed;
+            }
+            const owned_pat = try allocator.dupe(u8, pattern_str);
+            var preg: [64]u8 align(@alignOf(*anyopaque)) = undefined;
+            @memset(&preg, 0);
+            return PathRegex{
+                .allocator = allocator,
+                .pattern = owned_pat,
+                .preg = preg,
+                .oversized_path_count = std.atomic.Value(u64).init(0),
+            };
+        }
+
         var c_buf: [513]u8 = undefined;
         @memcpy(c_buf[0..pattern_str.len], pattern_str);
         c_buf[pattern_str.len] = 0;
@@ -190,8 +216,10 @@ pub const PathRegex = struct {
         if (self.pattern.len > 0) {
             self.allocator.free(self.pattern);
             self.pattern = &.{};
-            const preg_ptr: *c.regex_t = @ptrCast(&self.preg);
-            c.regfree(preg_ptr);
+            if (comptime builtin.os.tag != .windows) {
+                const preg_ptr: *c.regex_t = @ptrCast(&self.preg);
+                c.regfree(preg_ptr);
+            }
         }
     }
 
@@ -199,6 +227,10 @@ pub const PathRegex = struct {
         if (path.len > 4096) {
             _ = @constCast(&self.oversized_path_count).fetchAdd(1, .monotonic);
             return false;
+        }
+
+        if (comptime builtin.os.tag == .windows) {
+            return simpleRegexMatch(self.pattern, path);
         }
 
         var scratch: [4097]u8 = undefined;
@@ -210,6 +242,195 @@ pub const PathRegex = struct {
         return rc == 0;
     }
 };
+
+/// Small backtracking regex matcher used on Windows where POSIX <regex.h> is
+/// unavailable. Supports literals, '.', anchors ^/$, quantifiers * + ?, and
+/// '\' escapes over ASCII patterns (sufficient for scope rules).
+fn simpleRegexMatch(pattern: []const u8, text: []const u8) bool {
+    var pat = pattern;
+    var anchored_start = false;
+    var anchored_end = false;
+    if (pat.len > 0 and pat[0] == '^') {
+        anchored_start = true;
+        pat = pat[1..];
+    }
+    if (pat.len > 0 and pat[pat.len - 1] == '$' and !(pat.len >= 2 and pat[pat.len - 2] == '\\')) {
+        anchored_end = true;
+        pat = pat[0 .. pat.len - 1];
+    }
+    if (anchored_start) return matchHere(pat, text, anchored_end);
+    var start: usize = 0;
+    while (start <= text.len) : (start += 1) {
+        if (matchHere(pat, text[start..], anchored_end)) return true;
+    }
+    return false;
+}
+
+fn atomLenAt(pat: []const u8, i: usize) usize {
+    if (pat[i] == '\\') return if (i + 1 < pat.len) 2 else 1;
+    if (pat[i] == '[') {
+        var j = i + 1;
+        while (j < pat.len and pat[j] != ']') : (j += 1) {}
+        return if (j < pat.len) j - i + 1 else pat.len - i;
+    }
+    if (pat[i] == '(') {
+        var depth: usize = 0;
+        var j = i;
+        while (j < pat.len) : (j += 1) {
+            if (pat[j] == '\\') {
+                j += 1;
+                continue;
+            }
+            if (pat[j] == '(') depth += 1 else if (pat[j] == ')') {
+                depth -= 1;
+                if (depth == 0) return j - i + 1;
+            }
+        }
+        return pat.len - i;
+    }
+    return 1;
+}
+
+fn atomMatches(atom: []const u8, ch: u8) bool {
+    if (atom.len == 0) return false;
+    if (atom[0] == '.') return true;
+    if (atom[0] == '\\' and atom.len >= 2) return atom[1] == ch;
+    if (atom[0] == '[' and atom.len >= 2) {
+        var i: usize = 1;
+        var negate = false;
+        if (i < atom.len and atom[i] == '^') {
+            negate = true;
+            i += 1;
+        }
+        var matched = false;
+        while (i < atom.len and atom[i] != ']') : (i += 1) {
+            const lo = atom[i];
+            if (i + 2 < atom.len and atom[i + 1] == '-' and atom[i + 2] != ']') {
+                const hi = atom[i + 2];
+                if (ch >= lo and ch <= hi) matched = true;
+                i += 2;
+            } else if (ch == lo) {
+                matched = true;
+            }
+        }
+        return if (negate) !matched else matched;
+    }
+    return atom[0] == ch;
+}
+
+fn findMatchingParen(pat: []const u8) ?usize {
+    if (pat.len == 0 or pat[0] != '(') return null;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < pat.len) : (i += 1) {
+        if (pat[i] == '\\') {
+            i += 1;
+            continue;
+        }
+        if (pat[i] == '(') {
+            depth += 1;
+        } else if (pat[i] == ')') {
+            depth -= 1;
+            if (depth == 0) return i;
+        }
+    }
+    return null;
+}
+
+fn countRepeats(inner: []const u8, text: []const u8) usize {
+    var i: usize = 0;
+    while (i < text.len and matchFull(inner, text[0 .. i + 1])) : (i += 1) {}
+    return i;
+}
+
+fn matchFull(pat: []const u8, text: []const u8) bool {
+    return matchHere(pat, text, true);
+}
+
+fn matchHere(pat: []const u8, text: []const u8, anchored_end: bool) bool {
+    if (pat.len == 0) return if (anchored_end) text.len == 0 else true;
+
+    if (pat[0] == '(') {
+        const close = findMatchingParen(pat) orelse return false;
+        const inner = pat[1..close];
+        var rest_start = close + 1;
+        var quant: u8 = 0;
+        if (rest_start < pat.len and (pat[rest_start] == '*' or pat[rest_start] == '+' or pat[rest_start] == '?')) {
+            quant = pat[rest_start];
+            rest_start += 1;
+        }
+        const rest = pat[rest_start..];
+        switch (quant) {
+            '?' => {
+                if (matchHere(rest, text, anchored_end)) return true;
+                var k: usize = 1;
+                while (k <= text.len) : (k += 1) {
+                    if (matchFull(inner, text[0..k]) and matchHere(rest, text[k..], anchored_end)) return true;
+                }
+                return false;
+            },
+            '*' => {
+                if (matchHere(rest, text, anchored_end)) return true;
+                var k: usize = 1;
+                while (k <= text.len) : (k += 1) {
+                    if (matchFull(inner, text[0..k]) and matchHere(rest, text[k..], anchored_end)) return true;
+                }
+                return false;
+            },
+            '+' => {
+                var k: usize = 1;
+                while (k <= text.len) : (k += 1) {
+                    if (matchFull(inner, text[0..k]) and matchHere(rest, text[k..], anchored_end)) return true;
+                }
+                return false;
+            },
+            else => {
+                var k: usize = 0;
+                while (k <= text.len) : (k += 1) {
+                    if (matchFull(inner, text[0..k]) and matchHere(rest, text[k..], anchored_end)) return true;
+                }
+                return false;
+            },
+        }
+    }
+
+    const atom_len = atomLenAt(pat, 0);
+    const atom = pat[0..atom_len];
+    var quant: u8 = 0;
+    if (pat.len > atom_len and (pat[atom_len] == '*' or pat[atom_len] == '+' or pat[atom_len] == '?')) {
+        quant = pat[atom_len];
+    }
+    const rest = pat[atom_len + (if (quant != 0) @as(usize, 1) else 0) ..];
+
+    switch (quant) {
+        '*' => {
+            var i: usize = 0;
+            while (true) {
+                if (matchHere(rest, text[i..], anchored_end)) return true;
+                if (i >= text.len or !atomMatches(atom, text[i])) break;
+                i += 1;
+            }
+            return false;
+        },
+        '+' => {
+            var i: usize = 0;
+            while (i < text.len and atomMatches(atom, text[i])) : (i += 1) {
+                if (matchHere(rest, text[i + 1 ..], anchored_end)) return true;
+            }
+            return false;
+        },
+        '?' => {
+            if (text.len > 0 and atomMatches(atom, text[0])) {
+                if (matchHere(rest, text[1..], anchored_end)) return true;
+            }
+            return matchHere(rest, text, anchored_end);
+        },
+        else => {
+            if (text.len == 0 or !atomMatches(atom, text[0])) return false;
+            return matchHere(rest, text[1..], anchored_end);
+        },
+    }
+}
 
 test "HostGlob spec matching examples" {
     const allocator = std.testing.allocator;

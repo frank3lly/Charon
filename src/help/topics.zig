@@ -49,6 +49,7 @@ pub const TOPICS = [_]HelpTopic{
         \\- clipboard      OSC 52 terminal clipboard integration and copy actions
         \\- cookies        Cookie jar capture, matching bounds, and auto-attach
         \\- keys           Keyboard navigation, Vim motions, and global shortcuts
+        \\- windows        Native Windows console, IOCP loop, and %APPDATA% paths
         \\- security       Local Root CA authority, certificate forging, and safety
         \\
         \\# Usage
@@ -709,6 +710,46 @@ pub const TOPICS = [_]HelpTopic{
         ,
     },
     .{
+        .name = "windows",
+        .aliases = &.{ "win32", "console" },
+        .title = "Native Windows Support",
+        .summary = "Windows Terminal console, IOCP event loop, and %APPDATA% paths",
+        .body =
+        \\# Windows Native Support
+        \\
+        \\Charon runs natively on Windows 10+ with an IOCP readiness backend,
+        \\SetConsoleCtrlHandler shutdown handling, and a Windows console terminal
+        \\backend (ENABLE_VIRTUAL_TERMINAL_PROCESSING + ReadConsoleInputW).
+        \\
+        \\# Quick Start
+        \\
+        \\1. Install Windows Terminal (recommended) or use a VT-capable console.
+        \\2. Build: zig build (or zig build -Dtarget=x86_64-windows-gnu on Linux).
+        \\3. Run charon.exe --port 8080 and configure your client proxy.
+        \\
+        \\Legacy consoles without virtual terminal support are refused with a
+        \\readable message suggesting Windows Terminal; Charon never emits raw
+        \\escape garbage into a non-VT console.
+        \\
+        \\# Console and Keys
+        \\
+        \\Raw input uses ReadConsoleInputW with ENABLE_WINDOW_INPUT for resize
+        \\events. Ctrl+Enter arrives natively as VK_RETURN with LEFT_CTRL_PRESSED
+        \\and maps to the same ctrl+enter send gesture as POSIX CSI-u parsers.
+        \\
+        \\# Paths
+        \\
+        \\- Config: %APPDATA%\\charon\\config.toml
+        \\- Root CA: %APPDATA%\\charon\\ca\\ (cert.pem, charon.key)
+        \\
+        \\# Shutdown
+        \\
+        \\SetConsoleCtrlHandler handles CTRL_C_EVENT, CTRL_BREAK_EVENT, and
+        \\CTRL_CLOSE_EVENT through the same atomic reason and wake contract as
+        \\POSIX SIGINT/SIGTERM; teardown order is unchanged.
+        ,
+    },
+    .{
         .name = "security",
         .aliases = &.{ "tls", "ca", "certs" },
         .title = "Security Architecture",
@@ -825,6 +866,10 @@ pub const TOPIC_ACTIONS = [_]TopicActions{
     .{
         .topic_name = "keys",
         .actions = &.{.proxy_find},
+    },
+    .{
+        .topic_name = "windows",
+        .actions = &.{},
     },
     .{
         .topic_name = "security",

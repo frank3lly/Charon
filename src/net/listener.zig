@@ -1,4 +1,5 @@
 const std = @import("std");
+const sys = @import("sys.zig");
 const Connection = @import("connection.zig").Connection;
 const ConnectionState = @import("connection.zig").ConnectionState;
 const event_loop_mod = @import("event_loop.zig");
@@ -22,7 +23,7 @@ pub const ListenerConfig = struct {
 pub const TcpListener = struct {
     allocator: std.mem.Allocator,
     config: ListenerConfig,
-    listen_fd: i32,
+    listen_fd: sys.Sock,
     event_loop: ?EventLoop,
     connections: []Connection,
     next_connection_id: u64,
@@ -51,7 +52,7 @@ pub const TcpListener = struct {
         return TcpListener{
             .allocator = allocator,
             .config = config,
-            .listen_fd = -1,
+            .listen_fd = sys.invalid_sock,
             .event_loop = loop,
             .connections = connections,
             .next_connection_id = 1,
@@ -79,22 +80,22 @@ pub const TcpListener = struct {
         }
 
         const addr = try std.net.Address.parseIp4(self.config.bind_address, self.config.port);
-        const sock = try std.posix.socket(
-            std.posix.AF.INET,
-            std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC,
-            std.posix.IPPROTO.TCP,
+        const sock = try sys.socket(
+            @intCast(std.posix.AF.INET),
+            @intCast(std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC),
+            @intCast(std.posix.IPPROTO.TCP),
         );
-        errdefer std.posix.close(sock);
+        errdefer sys.close(sock);
 
-        try std.posix.setsockopt(
+        sys.setsockopt(
             sock,
-            std.posix.SOL.SOCKET,
-            std.posix.SO.REUSEADDR,
+            @intCast(std.posix.SOL.SOCKET),
+            @intCast(std.posix.SO.REUSEADDR),
             &std.mem.toBytes(@as(c_int, 1)),
-        );
+        ) catch {};
 
-        try std.posix.bind(sock, &addr.any, addr.getOsSockLen());
-        try std.posix.listen(sock, self.config.backlog);
+        try sys.bind(sock, &addr.any, addr.getOsSockLen());
+        try sys.listen(sock, self.config.backlog);
 
         const listener_token = makeToken(.listener, 1, 0);
         try self.event_loop.?.add(sock, listener_token, .{ .read = true });
@@ -104,12 +105,12 @@ pub const TcpListener = struct {
     }
 
     pub fn stopListening(self: *TcpListener) void {
-        if (self.listen_fd >= 0) {
+        if (sys.isValid(self.listen_fd)) {
             if (self.event_loop) |*loop| {
                 loop.remove(self.listen_fd) catch {};
             }
-            std.posix.close(self.listen_fd);
-            self.listen_fd = -1;
+            sys.close(self.listen_fd);
+            self.listen_fd = sys.invalid_sock;
         }
     }
 
@@ -169,10 +170,10 @@ pub const TcpListener = struct {
     }
 
     pub fn getListenAddress(self: *const TcpListener) !std.net.Address {
-        if (self.listen_fd < 0) return error.NotListening;
+        if (!sys.isValid(self.listen_fd)) return error.NotListening;
         var addr: std.net.Address = undefined;
         var len: std.posix.socklen_t = @sizeOf(std.net.Address);
-        try std.posix.getsockname(self.listen_fd, &addr.any, &len);
+        try sys.getsockname(self.listen_fd, &addr.any, &len);
         return addr;
     }
 
@@ -196,7 +197,7 @@ pub const TcpListener = struct {
             var client_addr: std.net.Address = undefined;
             var client_addr_len: std.posix.socklen_t = @sizeOf(std.net.Address);
 
-            const client_fd = std.posix.accept(
+            const client_fd = sys.accept(
                 self.listen_fd,
                 &client_addr.any,
                 &client_addr_len,
@@ -214,7 +215,7 @@ pub const TcpListener = struct {
             const slot_index = slot_result.index;
             const conn = slot_result.conn orelse {
                 std.log.warn("Max connections ({d}) reached, dropping incoming connection", .{self.config.max_connections});
-                std.posix.close(client_fd);
+                sys.close(client_fd);
                 break;
             };
 
@@ -222,7 +223,7 @@ pub const TcpListener = struct {
             self.next_connection_id +%= 1;
             conn.client_fd = client_fd;
             conn.client_addr = client_addr;
-            conn.upstream_fd = -1;
+            conn.upstream_fd = sys.invalid_sock;
             conn.upstream_addr = null;
             conn.state = .reading_request;
             conn.buf_len = 0;
@@ -263,7 +264,7 @@ pub const TcpListener = struct {
     }
 
     pub fn park(self: *TcpListener, conn: *Connection) !void {
-        if (self.event_loop != null and conn.client_fd >= 0) {
+        if (self.event_loop != null and sys.isValid(conn.client_fd)) {
             const slot = self.findSlotIndex(conn) orelse return;
             const token = makeToken(.proxy_connection, 1, @intCast(slot));
             try self.event_loop.?.modify(conn.client_fd, token, .{ .read = false, .write = false });
@@ -271,7 +272,7 @@ pub const TcpListener = struct {
     }
 
     pub fn @"resume"(self: *TcpListener, conn: *Connection) !void {
-        if (self.event_loop != null and conn.client_fd >= 0) {
+        if (self.event_loop != null and sys.isValid(conn.client_fd)) {
             const slot = self.findSlotIndex(conn) orelse return;
             const token = makeToken(.proxy_connection, 1, @intCast(slot));
             try self.event_loop.?.modify(conn.client_fd, token, .{ .read = true });
@@ -303,11 +304,11 @@ pub const TcpListener = struct {
             if (conn.state != .reading_request or conn.is_tls) return;
             if (conn.buf_len >= Connection.BUFFER_SIZE) {
                 const response = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                _ = std.posix.write(conn.client_fd, response) catch {};
+                _ = sys.write(conn.client_fd, response) catch {};
                 self.closeConnection(conn);
                 return;
             }
-            const read_bytes = std.posix.recv(conn.client_fd, &conn.buf, std.posix.MSG.PEEK) catch |err| switch (err) {
+            const read_bytes = sys.peek(conn.client_fd, &conn.buf) catch |err| switch (err) {
                 error.WouldBlock => return,
                 else => {
                     self.closeConnection(conn);
@@ -331,12 +332,12 @@ pub const TcpListener = struct {
     }
 
     pub fn closeConnection(self: *TcpListener, conn: *Connection) void {
-        if (conn.client_fd >= 0) {
+        if (sys.isValid(conn.client_fd)) {
             if (self.event_loop) |*loop| {
                 loop.remove(conn.client_fd) catch {};
             }
         }
-        if (conn.upstream_fd >= 0) {
+        if (sys.isValid(conn.upstream_fd)) {
             if (self.event_loop) |*loop| {
                 loop.remove(conn.upstream_fd) catch {};
             }

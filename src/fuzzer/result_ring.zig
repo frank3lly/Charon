@@ -5,47 +5,7 @@ pub const AttackId = plan_mod.AttackId;
 pub const WorkerErrorCode = plan_mod.WorkerErrorCode;
 pub const result_ring_capacity: usize = 1024;
 
-pub const WakePipe = struct {
-    read_fd: std.posix.fd_t = -1,
-    write_fd: std.posix.fd_t = -1,
-
-    pub fn init() !WakePipe {
-        const fds = try std.posix.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
-        return .{
-            .read_fd = fds[0],
-            .write_fd = fds[1],
-        };
-    }
-
-    pub fn notify(self: *const WakePipe) void {
-        if (self.write_fd < 0) return;
-        const b = [1]u8{1};
-        _ = std.posix.write(self.write_fd, &b) catch {};
-    }
-
-    pub fn drain(self: *const WakePipe) void {
-        if (self.read_fd < 0) return;
-        var buf: [64]u8 = undefined;
-        while (true) {
-            const n = std.posix.read(self.read_fd, &buf) catch |err| switch (err) {
-                error.WouldBlock => break,
-                else => break,
-            };
-            if (n == 0) break;
-        }
-    }
-
-    pub fn deinit(self: *WakePipe) void {
-        if (self.read_fd >= 0) {
-            std.posix.close(self.read_fd);
-            self.read_fd = -1;
-        }
-        if (self.write_fd >= 0) {
-            std.posix.close(self.write_fd);
-            self.write_fd = -1;
-        }
-    }
-};
+pub const WakePipe = @import("../platform.zig").WakePipe;
 
 pub const BaselineHttp = struct {
     status: u16,

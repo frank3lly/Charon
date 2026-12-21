@@ -1,4 +1,5 @@
 const std = @import("std");
+const sys = @import("../net/sys.zig");
 const rule_mod = @import("rule.zig");
 pub const Rule = rule_mod.Rule;
 const queue_mod = @import("queue.zig");
@@ -245,7 +246,7 @@ pub const InterceptController = struct {
                         };
                         _ = s.write(drop_response) catch {};
                     } else if (conn.client_fd >= 0) {
-                        _ = std.posix.write(conn.client_fd, drop_response) catch {};
+                        _ = sys.write(conn.client_fd, drop_response) catch {};
                     }
                     listener.closeConnection(conn);
                 }

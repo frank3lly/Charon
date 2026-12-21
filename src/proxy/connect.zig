@@ -1,4 +1,5 @@
 const std = @import("std");
+const sys = @import("../net/sys.zig");
 const connection = @import("../net/connection.zig");
 const Connection = connection.Connection;
 const upstream = @import("../net/upstream.zig");
@@ -104,7 +105,7 @@ pub const ConnectHandler = struct {
 
     fn send200ConnectionEstablished(conn: *Connection) !void {
         const resp = "HTTP/1.1 200 Connection Established\r\nProxy-Agent: Charon/0.1.0\r\n\r\n";
-        _ = std.posix.write(conn.client_fd, resp) catch |err| switch (err) {
+        _ = sys.write(conn.client_fd, resp) catch |err| switch (err) {
             error.WouldBlock => {},
             else => return err,
         };
@@ -129,7 +130,7 @@ pub const ConnectHandler = struct {
     pub fn tryInitServerTls(conn: *Connection, allocator: std.mem.Allocator) !bool {
         if (conn.state != .connect_received) return false;
         if (conn.buf_len == 0) {
-            const peeked = std.posix.recv(conn.client_fd, &conn.buf, std.posix.MSG.PEEK) catch |err| switch (err) {
+            const peeked = sys.peek(conn.client_fd, &conn.buf) catch |err| switch (err) {
                 error.WouldBlock => return false,
                 else => return err,
             };
@@ -239,9 +240,9 @@ pub const ConnectHandler = struct {
         if (host.len == 0) return error.MissingHost;
         const port = conn.target_port;
 
-        if (conn.upstream_fd >= 0) {
-            std.posix.close(conn.upstream_fd);
-            conn.upstream_fd = -1;
+        if (sys.isValid(conn.upstream_fd)) {
+            sys.close(conn.upstream_fd);
+            conn.upstream_fd = sys.invalid_sock;
         }
         if (conn.tls_upstream_ctx) |ctx| {
             tls.TlsEngine.freeContext(ctx);
@@ -256,7 +257,7 @@ pub const ConnectHandler = struct {
             std.log.warn("H2 fallback upstream connect failed to {s}:{d}: {}", .{ host, port, err });
             return err;
         };
-        errdefer std.posix.close(sock);
+        errdefer sys.close(sock);
 
         const ctx = tls.TlsEngine.createClientContextWithAlpn(host, global_upstream_verify, .http1_only) catch |err| {
             std.log.warn("H2 fallback TLS context failed for {s}: {s}", .{ host, @errorName(err) });

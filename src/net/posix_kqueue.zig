@@ -5,6 +5,7 @@ const event_loop_mod = @import("event_loop.zig");
 pub const Token = event_loop_mod.Token;
 pub const Interest = event_loop_mod.Interest;
 pub const ReadyEvent = event_loop_mod.ReadyEvent;
+pub const Handle = event_loop_mod.Handle;
 
 const is_kqueue_target = switch (builtin.os.tag) {
     .macos, .freebsd, .netbsd, .openbsd, .dragonfly => true,
@@ -14,7 +15,10 @@ const is_kqueue_target = switch (builtin.os.tag) {
 pub const PosixKqueueLoop = struct {
     allocator: std.mem.Allocator,
     kq_fd: std.posix.fd_t,
-    registrations: std.AutoHashMap(std.posix.fd_t, KqueueEntry),
+    wake_fd: std.posix.fd_t = -1,
+    wake_write_fd: std.posix.fd_t = -1,
+    wake_token: Token = 0,
+    registrations: std.AutoHashMap(Handle, KqueueEntry),
 
     const KqueueEntry = struct {
         token: Token,
@@ -32,10 +36,29 @@ pub const PosixKqueueLoop = struct {
             }
         }
         const kq_fd = try std.posix.kqueue();
+        errdefer std.posix.close(kq_fd);
+        const wake_fds = try std.posix.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+        errdefer {
+            std.posix.close(wake_fds[0]);
+            std.posix.close(wake_fds[1]);
+        }
+        const wake_token = event_loop_mod.makeToken(.signal_notification, 0, 0);
+        const change = std.posix.Kevent{
+            .ident = @intCast(wake_fds[0]),
+            .filter = -1,
+            .flags = 0x0001,
+            .fflags = 0,
+            .data = 0,
+            .udata = @intCast(wake_token),
+        };
+        _ = std.posix.kevent(kq_fd, @constCast(&change), &.{}, null) catch return error.Unexpected;
         return PosixKqueueLoop{
             .allocator = allocator,
             .kq_fd = kq_fd,
-            .registrations = std.AutoHashMap(std.posix.fd_t, KqueueEntry).init(allocator),
+            .wake_fd = wake_fds[0],
+            .wake_write_fd = wake_fds[1],
+            .wake_token = wake_token,
+            .registrations = std.AutoHashMap(Handle, KqueueEntry).init(allocator),
         };
     }
 
@@ -45,10 +68,25 @@ pub const PosixKqueueLoop = struct {
             std.posix.close(self.kq_fd);
             self.kq_fd = -1;
         }
+        if (self.wake_fd >= 0) {
+            std.posix.close(self.wake_fd);
+            self.wake_fd = -1;
+        }
+        if (self.wake_write_fd >= 0) {
+            std.posix.close(self.wake_write_fd);
+            self.wake_write_fd = -1;
+        }
         self.registrations.deinit();
     }
 
-    pub fn add(self: *PosixKqueueLoop, fd: std.posix.fd_t, token: Token, interest: Interest) !void {
+    pub fn wake(self: *PosixKqueueLoop) void {
+        if (self.wake_write_fd >= 0) {
+            const b = [_]u8{1};
+            _ = std.posix.write(self.wake_write_fd, &b) catch {};
+        }
+    }
+
+    pub fn add(self: *PosixKqueueLoop, fd: Handle, token: Token, interest: Interest) !void {
         if (!is_kqueue_target) return error.Unsupported;
         if (self.registrations.contains(fd)) {
             return error.AlreadyRegistered;
@@ -89,7 +127,7 @@ pub const PosixKqueueLoop = struct {
         });
     }
 
-    pub fn modify(self: *PosixKqueueLoop, fd: std.posix.fd_t, token: Token, interest: Interest) !void {
+    pub fn modify(self: *PosixKqueueLoop, fd: Handle, token: Token, interest: Interest) !void {
         if (!is_kqueue_target) return error.Unsupported;
         const existing = self.registrations.get(fd) orelse return error.NotRegistered;
 
@@ -138,7 +176,7 @@ pub const PosixKqueueLoop = struct {
         });
     }
 
-    pub fn remove(self: *PosixKqueueLoop, fd: std.posix.fd_t) !void {
+    pub fn remove(self: *PosixKqueueLoop, fd: Handle) !void {
         if (!is_kqueue_target) return;
         _ = self.registrations.remove(fd);
 
@@ -201,6 +239,10 @@ pub const PosixKqueueLoop = struct {
         var out_count: usize = 0;
         for (events_buf[0..ready_count]) |ev| {
             const tok: Token = @intCast(ev.udata);
+            if (tok == self.wake_token) {
+                var drain_buf: [64]u8 = undefined;
+                while (std.posix.read(self.wake_fd, &drain_buf)) |_| {} else |_| {}
+            }
             const r = (ev.filter == EVFILT_READ);
             const w = (ev.filter == EVFILT_WRITE);
             const h = (ev.flags & EV_EOF) != 0;

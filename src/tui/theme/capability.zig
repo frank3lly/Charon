@@ -39,7 +39,7 @@ pub fn detectCapabilityWith(getenv: GetEnvFn) ResolvedColorMode {
 }
 
 pub fn detectCapability() ResolvedColorMode {
-    return detectCapabilityWith(std.posix.getenv);
+    return detectCapabilityWith(@import("../../platform.zig").getenv);
 }
 
 pub fn resolveColorModeWith(mode: ColorMode, getenv: GetEnvFn) ResolvedColorMode {
@@ -53,5 +53,5 @@ pub fn resolveColorModeWith(mode: ColorMode, getenv: GetEnvFn) ResolvedColorMode
 }
 
 pub fn resolveColorMode(mode: ColorMode) ResolvedColorMode {
-    return resolveColorModeWith(mode, std.posix.getenv);
+    return resolveColorModeWith(mode, @import("../../platform.zig").getenv);
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const sys = @import("sys.zig");
 
 pub const UpstreamTarget = struct {
     host: []const u8, // e.g. "example.com" or "192.168.1.1"
@@ -104,15 +105,15 @@ pub fn resolveHost(allocator: std.mem.Allocator, hostname: []const u8, port: u16
     return address_list.addrs[0];
 }
 
-pub fn startConnectUpstream(target_addr: std.net.Address) !i32 {
-    const sock = try std.posix.socket(
-        target_addr.any.family,
-        std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC,
-        std.posix.IPPROTO.TCP,
+pub fn startConnectUpstream(target_addr: std.net.Address) !sys.Sock {
+    const sock = try sys.socket(
+        @intCast(target_addr.any.family),
+        @intCast(std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC),
+        @intCast(std.posix.IPPROTO.TCP),
     );
-    errdefer std.posix.close(sock);
+    errdefer sys.close(sock);
 
-    const connect_res = std.posix.connect(sock, &target_addr.any, target_addr.getOsSockLen());
+    const connect_res = sys.connect(sock, &target_addr.any, target_addr.getOsSockLen());
     if (connect_res) |_| {
         return sock;
     } else |err| switch (err) {
@@ -123,6 +124,6 @@ pub fn startConnectUpstream(target_addr: std.net.Address) !i32 {
     }
 }
 
-pub fn checkConnectResult(sock: i32) !void {
-    try std.posix.getsockoptError(sock);
+pub fn checkConnectResult(sock: sys.Sock) !void {
+    try sys.getsockoptError(sock);
 }

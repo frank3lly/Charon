@@ -19,6 +19,11 @@ const required_files = [_][]const u8{
     "src/root.zig",
     "src/main.zig",
     "tools/check_docs.zig",
+    "src/net/iocp_loop.zig",
+    "src/tui/terminal_posix.zig",
+    "src/tui/terminal_windows.zig",
+    "src/windows_root.zig",
+    "src/windows_tests.zig",
     "tests/integration/shutdown.zig",
     "tests/integration/stage300.zig",
 };
@@ -89,17 +94,21 @@ pub fn build(b: *std.Build) void {
     check_files.dependOn(&check_files_step.step);
     b.getInstallStep().dependOn(&check_files_step.step);
 
-    // Charon Library Module
+    // Charon Library Module (Windows builds use a focused native root with
+    // the IOCP/net/config/terminal subset; POSIX-only subsystems are excluded).
+    const windows_target = target.result.os.tag == .windows;
     const mod = b.addModule("Charon", .{
-        .root_source_file = b.path("src/root.zig"),
+        .root_source_file = b.path(if (windows_target) "src/windows_root.zig" else "src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
     mod.addIncludePath(b.path("vendor/brotli/include"));
     mod.linkLibrary(brotli_lib);
-    mod.linkSystemLibrary("ssl", .{});
-    mod.linkSystemLibrary("crypto", .{});
+    if (!windows_target) {
+        mod.linkSystemLibrary("ssl", .{});
+        mod.linkSystemLibrary("crypto", .{});
+    }
 
     // Charon Executable
     const exe = b.addExecutable(.{
@@ -116,8 +125,10 @@ pub fn build(b: *std.Build) void {
     });
     exe.linkLibC();
     exe.linkLibrary(brotli_lib);
-    exe.linkSystemLibrary("ssl");
-    exe.linkSystemLibrary("crypto");
+    if (!windows_target) {
+        exe.linkSystemLibrary("ssl");
+        exe.linkSystemLibrary("crypto");
+    }
 
     b.installArtifact(exe);
 
@@ -180,7 +191,7 @@ pub fn build(b: *std.Build) void {
     const install_logger = b.addInstallFileWithDir(logger_plugin.getEmittedBin(), .lib, "logger.so");
     const plugins_step = b.step("plugins", "Build the example Charon plugin shared library");
     plugins_step.dependOn(&install_logger.step);
-    test_step.dependOn(&install_logger.step);
+    if (!windows_target) test_step.dependOn(&install_logger.step);
 
     const fixture_names = [_][]const u8{
         "fixture_modify",
@@ -205,7 +216,7 @@ pub fn build(b: *std.Build) void {
             .root_module = fixture_mod,
         });
         const install_fixture = b.addInstallFileWithDir(fixture_lib.getEmittedBin(), .lib, fixture_name ++ ".so");
-        test_step.dependOn(&install_fixture.step);
+        if (!windows_target) test_step.dependOn(&install_fixture.step);
     }
 
     // Integration tests (Spec 311 Section 7 and 11)
@@ -222,8 +233,10 @@ pub fn build(b: *std.Build) void {
     });
     shutdown_tests.linkLibC();
     shutdown_tests.linkLibrary(brotli_lib);
-    shutdown_tests.linkSystemLibrary("ssl");
-    shutdown_tests.linkSystemLibrary("crypto");
+    if (!windows_target) {
+        shutdown_tests.linkSystemLibrary("ssl");
+        shutdown_tests.linkSystemLibrary("crypto");
+    }
     const run_shutdown_tests = b.addRunArtifact(shutdown_tests);
 
     const stage300_tests = b.addTest(.{
@@ -239,8 +252,10 @@ pub fn build(b: *std.Build) void {
     });
     stage300_tests.linkLibC();
     stage300_tests.linkLibrary(brotli_lib);
-    stage300_tests.linkSystemLibrary("ssl");
-    stage300_tests.linkSystemLibrary("crypto");
+    if (!windows_target) {
+        stage300_tests.linkSystemLibrary("ssl");
+        stage300_tests.linkSystemLibrary("crypto");
+    }
     const run_stage300_tests = b.addRunArtifact(stage300_tests);
 
     const test_integration_step = b.step("test-integration", "Run integration tests (fixtures, shutdown, acceptance)");
@@ -262,8 +277,10 @@ pub fn build(b: *std.Build) void {
     });
     bench_exe.linkLibC();
     bench_exe.linkLibrary(brotli_lib);
-    bench_exe.linkSystemLibrary("ssl");
-    bench_exe.linkSystemLibrary("crypto");
+    if (!windows_target) {
+        bench_exe.linkSystemLibrary("ssl");
+        bench_exe.linkSystemLibrary("crypto");
+    }
     const run_bench = b.addRunArtifact(bench_exe);
     const bench_step = b.step("bench", "Run Stage-300 benchmarks");
     bench_step.dependOn(&run_bench.step);
@@ -283,8 +300,10 @@ pub fn build(b: *std.Build) void {
     });
     bench400_exe.linkLibC();
     bench400_exe.linkLibrary(brotli_lib);
-    bench400_exe.linkSystemLibrary("ssl");
-    bench400_exe.linkSystemLibrary("crypto");
+    if (!windows_target) {
+        bench400_exe.linkSystemLibrary("ssl");
+        bench400_exe.linkSystemLibrary("crypto");
+    }
     const run_bench400 = b.addRunArtifact(bench400_exe);
     const bench400_step = b.step("bench-400", "Run Stage-400 performance baseline suite (Spec 410)");
     bench400_step.dependOn(&run_bench400.step);
@@ -318,8 +337,10 @@ pub fn build(b: *std.Build) void {
     });
     scale_test_mod.addIncludePath(b.path("vendor/brotli/include"));
     scale_test_mod.linkLibrary(brotli_lib);
-    scale_test_mod.linkSystemLibrary("ssl", .{});
-    scale_test_mod.linkSystemLibrary("crypto", .{});
+    if (!windows_target) {
+        scale_test_mod.linkSystemLibrary("ssl", .{});
+        scale_test_mod.linkSystemLibrary("crypto", .{});
+    }
 
     const scale_tests = b.addTest(.{
         .root_module = scale_test_mod,

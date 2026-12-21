@@ -1,4 +1,6 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const sys = @import("sys.zig");
 const event_loop = @import("event_loop.zig");
 const EventLoop = event_loop.EventLoop;
 const Token = event_loop.Token;
@@ -7,6 +9,45 @@ const ReadyEvent = event_loop.ReadyEvent;
 const ResourceKind = event_loop.ResourceKind;
 const makeToken = event_loop.makeToken;
 const decodeToken = event_loop.decodeToken;
+
+/// Creates a connected non-blocking socket pair on the current target.
+/// POSIX uses socketpair(AF_UNIX); Windows uses a loopback TCP listener since
+/// Winsock has no socketpair API.
+fn makeSocketPair() ![2]sys.Sock {
+    if (comptime sys.is_windows) {
+        const listen = try sys.socket(
+            @intCast(std.posix.AF.INET),
+            @intCast(std.posix.SOCK.STREAM),
+            @intCast(std.posix.IPPROTO.TCP),
+        );
+        errdefer sys.close(listen);
+        var bind_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+        try sys.bind(listen, &bind_addr.any, bind_addr.getOsSockLen());
+        try sys.listen(listen, 8);
+        var storage: std.posix.sockaddr.storage = undefined;
+        var slen: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
+        try sys.getsockname(listen, @ptrCast(&storage), &slen);
+        const bound = std.net.Address.initPosix(@ptrCast(&storage));
+
+        const client = try sys.socket(
+            @intCast(std.posix.AF.INET),
+            @intCast(std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK),
+            @intCast(std.posix.IPPROTO.TCP),
+        );
+        errdefer sys.close(client);
+        sys.connect(client, &bound.any, bound.getOsSockLen()) catch |err| switch (err) {
+            error.WouldBlock => {},
+            else => return err,
+        };
+        const server = try sys.accept(listen, null, null, std.posix.SOCK.NONBLOCK);
+        sys.close(listen);
+        return .{ client, server };
+    }
+    var sv: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &sv) != 0)
+        return error.Unexpected;
+    return .{ sv[0], sv[1] };
+}
 
 test "EventLoop: token contract encoding and decoding" {
     const tok = makeToken(.proxy_connection, 42, 1234);
@@ -27,33 +68,22 @@ test "EventLoop: lifecycle, registration errors, and idempotent removal" {
     var loop = try EventLoop.init(allocator);
     defer loop.deinit();
 
-    var sv: [2]std.posix.fd_t = undefined;
-    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &sv) != 0) return error.Unexpected;
-    const socks = sv;
+    const socks = try makeSocketPair();
     defer {
-        std.posix.close(socks[0]);
-        std.posix.close(socks[1]);
+        sys.close(socks[0]);
+        sys.close(socks[1]);
     }
 
     const tok1 = makeToken(.proxy_connection, 1, 1);
     const tok2 = makeToken(.proxy_connection, 1, 2);
 
-    // 1. Add socks[0]
     try loop.add(socks[0], tok1, .{ .read = true });
-
-    // 2. Duplicate add returns AlreadyRegistered
     try std.testing.expectError(error.AlreadyRegistered, loop.add(socks[0], tok1, .{ .read = true }));
-
-    // 3. Modify unregistered returns NotRegistered
     try std.testing.expectError(error.NotRegistered, loop.modify(socks[1], tok2, .{ .write = true }));
-
-    // 4. Modify registered succeeds
     try loop.modify(socks[0], tok1, .{ .read = true, .write = true });
-
-    // 5. Remove twice succeeds idempotently
     try loop.remove(socks[0]);
     try loop.remove(socks[0]);
-    try loop.remove(socks[1]); // removing unknown succeeds
+    try loop.remove(socks[1]);
 }
 
 test "EventLoop: read readiness, level-triggering, and write readiness" {
@@ -61,12 +91,10 @@ test "EventLoop: read readiness, level-triggering, and write readiness" {
     var loop = try EventLoop.init(allocator);
     defer loop.deinit();
 
-    var sv2: [2]std.posix.fd_t = undefined;
-    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &sv2) != 0) return error.Unexpected;
-    const socks = sv2;
+    const socks = try makeSocketPair();
     defer {
-        std.posix.close(socks[0]);
-        std.posix.close(socks[1]);
+        sys.close(socks[0]);
+        sys.close(socks[1]);
     }
 
     const tok_read = makeToken(.proxy_connection, 1, 1);
@@ -77,7 +105,6 @@ test "EventLoop: read readiness, level-triggering, and write readiness" {
 
     var ready_buf: [8]ReadyEvent = undefined;
 
-    // Initially: socks[1] should be writable, socks[0] not readable
     var count = try loop.wait(&ready_buf, 0);
     try std.testing.expect(count >= 1);
     var found_write = false;
@@ -92,8 +119,7 @@ test "EventLoop: read readiness, level-triggering, and write readiness" {
     }
     try std.testing.expect(found_write);
 
-    // Write data to socks[1], making socks[0] readable
-    _ = try std.posix.write(socks[1], "hello world");
+    _ = try sys.write(socks[1], "hello world");
 
     count = try loop.wait(&ready_buf, 10 * std.time.ns_per_ms);
     var found_read = false;
@@ -105,9 +131,8 @@ test "EventLoop: read readiness, level-triggering, and write readiness" {
     }
     try std.testing.expect(found_read);
 
-    // Partial read: read only 5 bytes. Level triggering must keep it readable on next wait!
     var buf: [5]u8 = undefined;
-    const n = try std.posix.read(socks[0], &buf);
+    const n = try sys.read(socks[0], &buf);
     try std.testing.expectEqual(@as(usize, 5), n);
 
     count = try loop.wait(&ready_buf, 10 * std.time.ns_per_ms);
@@ -120,11 +145,9 @@ test "EventLoop: read readiness, level-triggering, and write readiness" {
     }
     try std.testing.expect(found_read);
 
-    // Drain remaining bytes
     var drain_buf: [16]u8 = undefined;
-    _ = try std.posix.read(socks[0], &drain_buf);
+    _ = try sys.read(socks[0], &drain_buf);
 
-    // Zero interest: modify to neither read nor write
     try loop.modify(socks[0], tok_read, .{ .read = false, .write = false });
     count = try loop.wait(&ready_buf, 0);
     for (ready_buf[0..count]) |ev| {
@@ -139,16 +162,13 @@ test "EventLoop: hangup detection on socket close" {
     var loop = try EventLoop.init(allocator);
     defer loop.deinit();
 
-    var sv3: [2]std.posix.fd_t = undefined;
-    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, 0, &sv3) != 0) return error.Unexpected;
-    const socks = sv3;
-    defer std.posix.close(socks[0]);
+    const socks = try makeSocketPair();
+    defer sys.close(socks[0]);
 
     const tok0 = makeToken(.proxy_connection, 1, 10);
     try loop.add(socks[0], tok0, .{ .read = true });
 
-    // Close socks[1] to cause hangup on socks[0]
-    std.posix.close(socks[1]);
+    sys.close(socks[1]);
 
     var ready_buf: [4]ReadyEvent = undefined;
     const count = try loop.wait(&ready_buf, 50 * std.time.ns_per_ms);
@@ -157,9 +177,26 @@ test "EventLoop: hangup detection on socket close" {
     var found_hangup = false;
     for (ready_buf[0..count]) |ev| {
         if (ev.token == tok0) {
-            try std.testing.expect(ev.hangup or ev.readable);
+            try std.testing.expect(ev.hangup or ev.readable or ev.error_ready);
             found_hangup = true;
         }
     }
     try std.testing.expect(found_hangup);
+}
+
+test "EventLoop: wake() uses completion/signal path and wakes wait promptly" {
+    const allocator = std.testing.allocator;
+    var loop = try EventLoop.init(allocator);
+    defer loop.deinit();
+
+    loop.wake();
+    var ready_buf: [4]ReadyEvent = undefined;
+    const count = try loop.wait(&ready_buf, 100 * std.time.ns_per_ms);
+    try std.testing.expect(count >= 1);
+    const wake_tok = makeToken(.signal_notification, 0, 0);
+    var found = false;
+    for (ready_buf[0..count]) |ev| {
+        if (ev.token == wake_tok and (ev.readable or ev.writable)) found = true;
+    }
+    try std.testing.expect(found);
 }

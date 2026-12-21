@@ -12,6 +12,11 @@ pub fn handleSighup(_: c_int) callconv(.C) void {
 }
 
 pub fn installSignalHandler() void {
+    if (comptime @import("../platform.zig").is_windows) {
+        // Windows has no SIGHUP; reload is triggered via requestReload or
+        // console control events handled by shutdown.zig.
+        return;
+    }
     const act = std.posix.Sigaction{
         .handler = .{ .handler = handleSighup },
         .mask = std.posix.empty_sigset,
@@ -63,19 +68,12 @@ pub fn prepareReload(
 
     // 1. Read config file if present
     if (resolved_path) |path| {
-        const stat = std.posix.fstatat(std.posix.AT.FDCWD, path, std.posix.AT.SYMLINK_NOFOLLOW) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => return .{ .err = "Cannot access config file" },
-        };
-
-        if (stat) |s| {
-            if (std.posix.S.ISLNK(s.mode)) {
-                return .{ .err = "Config file must not be a symlink" };
-            }
-            if (!std.posix.S.ISREG(s.mode)) {
-                return .{ .err = "Config file is not a regular file" };
-            }
-
+        const pstate = @import("../platform.zig").classifyPath(path);
+        switch (pstate) {
+            .missing => {},
+            .access_denied, .other => return .{ .err = "Cannot access config file" },
+            .symlink => return .{ .err = "Config file must not be a symlink" },
+            .file => {
             var file = std.fs.cwd().openFile(path, .{}) catch {
                 candidate.deinit();
                 return .{ .err = "Failed to open config file for reload" };
@@ -113,6 +111,7 @@ pub fn prepareReload(
                     return .{ .err = msg };
                 },
             }
+            },
         }
     }
 

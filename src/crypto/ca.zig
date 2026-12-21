@@ -143,6 +143,14 @@ fn resolveCaDir(allocator: std.mem.Allocator, custom_path: ?[]const u8) ![]const
         return allocator.dupe(u8, p);
     }
 
+    if (comptime @import("../platform.zig").is_windows) {
+        if (std.process.getEnvVarOwned(allocator, "APPDATA")) |appdata| {
+            defer allocator.free(appdata);
+            return std.fs.path.join(allocator, &[_][]const u8{ appdata, "charon", "ca" });
+        } else |_| {}
+        return allocator.dupe(u8, "charon\\ca");
+    }
+
     if (std.process.getEnvVarOwned(allocator, "XDG_CONFIG_HOME")) |xdg| {
         defer allocator.free(xdg);
         return std.fs.path.join(allocator, &[_][]const u8{ xdg, "charon", "ca" });
@@ -170,11 +178,13 @@ fn loadExistingCa(
     defer key_file.close();
 
     // Check and tighten permissions if too open
-    if (key_file.stat()) |st| {
-        if ((st.mode & 0o077) != 0) {
-            key_file.chmod(0o600) catch {};
-        }
-    } else |_| {}
+    if (comptime !@import("../platform.zig").is_windows) {
+        if (key_file.stat()) |st| {
+            if ((st.mode & 0o077) != 0) {
+                if (comptime !@import("../platform.zig").is_windows) key_file.chmod(0o600) catch {};
+            }
+        } else |_| {}
+    }
 
     const key_bytes = key_file.readToEndAlloc(allocator, 1024 * 1024) catch return error.FileReadFailed;
     defer allocator.free(key_bytes);
@@ -245,7 +255,7 @@ fn generateNewCa(
         const cert_file = std.fs.cwd().createFile(cert_path, .{ .mode = 0o600 }) catch return error.FileWriteFailed;
         defer cert_file.close();
         try cert_file.writeAll(cert_pem);
-        cert_file.chmod(0o600) catch {};
+        if (comptime !@import("../platform.zig").is_windows) cert_file.chmod(0o600) catch {};
     }
 
     // 7. Write charon.key with strict 0600 permissions
@@ -253,7 +263,7 @@ fn generateNewCa(
         const key_file = std.fs.cwd().createFile(key_path, .{ .mode = 0o600 }) catch return error.FileWriteFailed;
         defer key_file.close();
         try key_file.writeAll(key_pem);
-        key_file.chmod(0o600) catch {};
+        if (comptime !@import("../platform.zig").is_windows) key_file.chmod(0o600) catch {};
     }
 
     const root_ca = RootCa{

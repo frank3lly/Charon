@@ -126,8 +126,8 @@ pub const ResultSpool = struct {
         baseline_http: ?BaselineHttp,
         capture_envelopes: bool,
     ) ResultError!*ResultSpool {
-        const base_dir = dir_path orelse (std.posix.getenv("TMPDIR") orelse "/tmp");
-        const pid = std.posix.system.getpid();
+        const base_dir = dir_path orelse ((@import("../platform.zig").getenv("TMPDIR") orelse @import("../platform.zig").tmpDirFallback()));
+        const pid = @import("../platform.zig").pid();
 
         const path = std.fmt.allocPrint(
             allocator,

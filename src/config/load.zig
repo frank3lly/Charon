@@ -123,6 +123,15 @@ pub fn parseCliArgs(args: []const []const u8) !CliFlags {
 }
 
 pub fn resolveDefaultConfigPath(allocator: std.mem.Allocator) ?[]u8 {
+    if (comptime @import("../platform.zig").is_windows) {
+        if (@import("../platform.zig").getEnvOwned(allocator, "APPDATA")) |appdata| {
+            defer allocator.free(appdata);
+            if (appdata.len > 0) {
+                return std.fs.path.join(allocator, &[_][]const u8{ appdata, "charon", "config.toml" }) catch null;
+            }
+        } else |_| {}
+        return null;
+    }
     if (std.posix.getenv("XDG_CONFIG_HOME")) |xdg| {
         if (xdg.len > 0 and xdg[0] == '/') {
             return std.fmt.allocPrint(allocator, "{s}/charon/config.toml", .{xdg}) catch null;
@@ -190,19 +199,13 @@ pub fn loadConfiguration(allocator: std.mem.Allocator, flags: CliFlags) !LoadedC
     errdefer config.deinit();
 
     if (resolved_path) |path| {
-        const stat = std.posix.fstatat(std.posix.AT.FDCWD, path, std.posix.AT.SYMLINK_NOFOLLOW) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => return err,
-        };
-
-        if (stat) |s| {
-            if (std.posix.S.ISLNK(s.mode)) {
-                return error.SymlinkNotAllowed;
-            }
-            if (!std.posix.S.ISREG(s.mode)) {
-                return error.ConfigFileNotRegularFile;
-            }
-
+        const pstate = @import("../platform.zig").classifyPath(path);
+        switch (pstate) {
+            .missing => {},
+            .symlink => return error.SymlinkNotAllowed,
+            .other => return error.ConfigFileNotRegularFile,
+            .access_denied => return error.AccessDenied,
+            .file => {
             var file = try std.fs.cwd().openFile(path, .{});
             defer file.close();
 
@@ -221,7 +224,9 @@ pub fn loadConfiguration(allocator: std.mem.Allocator, flags: CliFlags) !LoadedC
                 },
                 .err => return error.TomlParseFailed,
             }
-        } else if (is_explicit) {
+            },
+        }
+        if (pstate == .missing and is_explicit) {
             return error.ExplicitConfigFileNotFound;
         }
     }

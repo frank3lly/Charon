@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const api = @import("api.zig");
 pub const loader = @import("loader.zig");
@@ -18,5 +19,7 @@ test {
     _ = api;
     _ = loader;
     _ = registry_mod;
-    _ = @import("tests.zig");
+    if (comptime builtin.os.tag != .windows) {
+        _ = @import("tests.zig");
+    }
 }

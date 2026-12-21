@@ -75,7 +75,8 @@ pub const ActionId = enum {
     import_confirm,
 };
 
-pub const LocatedArg = @import("../filter/parser.zig").LocatedArg;
+pub const LocatedArg = @import("../located_arg.zig").LocatedArg;
+const AttackState = @import("../attack_state.zig").AttackState;
 
 pub const ActionRequest = struct {
     id: ActionId,
@@ -96,7 +97,7 @@ pub const ActionContext = struct {
     has_captured_request: bool = false,
     repeater_successful_sends: usize = 0,
     repeater_has_dirty_tabs: bool = false,
-    fuzzer_state: @import("../fuzzer/model.zig").AttackState = .draft,
+    fuzzer_state: AttackState = .draft,
     filter_active: bool = false,
     filter_term_count: usize = 0,
     scope_include_count: usize = 0,

@@ -58,3 +58,70 @@ jobs:
       - name: Scan for merge debris
         run: |
           ! git ls-files | grep -E '\.(orig|rej)$'
+
+  windows-cross:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.14.0
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.14.0
+
+      - name: Verify Zig version
+        run: zig version
+
+      - name: Cross-compile Windows target
+        run: zig build -Dtarget=x86_64-windows-gnu --summary all
+
+      - name: Verify Windows artifact
+        run: |
+          file zig-out/bin/charon.exe
+          stat -c 'artifact size: %s bytes' zig-out/bin/charon.exe
+
+  windows-native:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.14.0
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.14.0
+
+      - name: Verify Zig version
+        run: zig version
+
+      - name: Check required files
+        run: zig build check-files
+
+      - name: Build Debug executable
+        run: zig build
+
+      - name: Run unit and headless console tests
+        run: zig build test --summary all
+
+      - name: Console smoke (version and help)
+        run: |
+          ./zig-out/bin/charon.exe --version
+          ./zig-out/bin/charon.exe --help > /dev/null
+
+      - name: Build ReleaseSafe executable
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Package Windows artifact
+        run: Compress-Archive -Path zig-out/bin/charon.exe -DestinationPath charon-x86_64-windows.zip -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: charon-x86_64-windows
+          path: charon-x86_64-windows.zip

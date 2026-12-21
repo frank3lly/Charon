@@ -1,5 +1,9 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const posix = std.posix;
+const windows = std.os.windows;
+const platform = @import("platform.zig");
+const app_mod = if (builtin.os.tag == .windows) @import("tui/app_windows_stub.zig") else @import("tui/app.zig");
 
 pub const ShutdownReason = enum {
     user_quit,
@@ -19,26 +23,23 @@ pub const ShutdownPhase = enum {
     complete,
 };
 
+extern "kernel32" fn SetEvent(hEvent: windows.HANDLE) callconv(.winapi) windows.BOOL;
+extern "kernel32" fn ResetEvent(hEvent: windows.HANDLE) callconv(.winapi) windows.BOOL;
+
+const WakeHandle = if (builtin.os.tag == .windows) windows.HANDLE else posix.fd_t;
+const no_wake_handle: WakeHandle = if (builtin.os.tag == .windows) undefined else -1;
+
 // Global signal state
-var signal_pipe_read: posix.fd_t = -1;
-var signal_pipe_write: posix.fd_t = -1;
+var signal_pipe_read: WakeHandle = no_wake_handle;
+var signal_pipe_write: WakeHandle = no_wake_handle;
+var signal_wake_valid: bool = false;
 const no_shutdown_reason = std.math.maxInt(u8);
 var shutdown_reason_val: std.atomic.Value(u8) = std.atomic.Value(u8).init(no_shutdown_reason);
 var force_shutdown_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 var phase_val: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(ShutdownPhase.running));
 
-pub fn handleSignal(sig: c_int) callconv(.C) void {
-    const reason: u8 = if (sig == posix.SIG.INT)
-        @intFromEnum(ShutdownReason.sigint)
-    else if (sig == posix.SIG.TERM)
-        @intFromEnum(ShutdownReason.sigterm)
-    else
-        @intFromEnum(ShutdownReason.fatal_error);
-
-    shutdown_reason_val.store(reason, .release);
-
-    // Publish the reason before the phase. The coordination thread uses the
-    // requested phase as the acquire-side publication flag.
+fn markRequested(reason: ShutdownReason) void {
+    shutdown_reason_val.store(@intFromEnum(reason), .release);
     if (phase_val.cmpxchgStrong(
         @intFromEnum(ShutdownPhase.running),
         @intFromEnum(ShutdownPhase.requested),
@@ -47,19 +48,83 @@ pub fn handleSignal(sig: c_int) callconv(.C) void {
     ) != null) {
         force_shutdown_flag.store(true, .release);
     }
+}
 
-    if (signal_pipe_write >= 0) {
+fn signalWake() void {
+    if (!signal_wake_valid) return;
+    if (comptime builtin.os.tag == .windows) {
+        _ = SetEvent(signal_pipe_write);
+    } else {
         const b = [_]u8{1};
         _ = posix.write(signal_pipe_write, &b) catch {};
     }
 }
 
+pub fn handleSignal(sig: c_int) callconv(.C) void {
+    if (comptime builtin.os.tag == .windows) {
+        const reason: ShutdownReason = if (sig == 0 or sig == 2) .sigint else .sigterm;
+        markRequested(reason);
+        signalWake();
+        return;
+    }
+    const reason: u8 = if (sig == posix.SIG.INT)
+        @intFromEnum(ShutdownReason.sigint)
+    else if (sig == posix.SIG.TERM)
+        @intFromEnum(ShutdownReason.sigterm)
+    else
+        @intFromEnum(ShutdownReason.fatal_error);
+    shutdown_reason_val.store(reason, .release);
+    if (phase_val.cmpxchgStrong(
+        @intFromEnum(ShutdownPhase.running),
+        @intFromEnum(ShutdownPhase.requested),
+        .release,
+        .acquire,
+    ) != null) {
+        force_shutdown_flag.store(true, .release);
+    }
+    if (signal_wake_valid) {
+        const b = [_]u8{1};
+        _ = posix.write(signal_pipe_write, &b) catch {};
+    }
+}
+
+fn consoleCtrlHandler(ctrl_type: windows.DWORD) callconv(.winapi) windows.BOOL {
+    switch (ctrl_type) {
+        windows.CTRL_C_EVENT => {
+            markRequested(.sigint);
+            signalWake();
+            return 1;
+        },
+        windows.CTRL_BREAK_EVENT => {
+            markRequested(.sigint);
+            signalWake();
+            return 1;
+        },
+        windows.CTRL_CLOSE_EVENT => {
+            markRequested(.sigterm);
+            signalWake();
+            return 1;
+        },
+        else => return 0,
+    }
+}
+
 pub fn installSignalHandlers() !void {
-    if (signal_pipe_write >= 0) return;
+    if (signal_wake_valid) return;
+
+    if (comptime builtin.os.tag == .windows) {
+        const event = windows.kernel32.CreateEventExW(null, null, windows.CREATE_EVENT_MANUAL_RESET, windows.EVENT_ALL_ACCESS) orelse return error.OutOfMemory;
+        signal_pipe_read = event;
+        signal_pipe_write = event;
+        signal_wake_valid = true;
+        _ = windows.kernel32.SetConsoleCtrlHandler(consoleCtrlHandler, 1);
+        return;
+    }
 
     const fds = try posix.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
     signal_pipe_read = fds[0];
     signal_pipe_write = fds[1];
+    signal_wake_valid = true;
 
     var sa: posix.Sigaction = .{
         .handler = .{ .handler = handleSignal },
@@ -71,11 +136,16 @@ pub fn installSignalHandlers() !void {
     posix.sigaction(posix.SIG.TERM, &sa, null);
 }
 
-pub fn getSignalWakeFd() posix.fd_t {
+pub fn getSignalWakeFd() WakeHandle {
     return signal_pipe_read;
 }
 
 pub fn drainSignalPipe() void {
+    if (!signal_wake_valid) return;
+    if (comptime builtin.os.tag == .windows) {
+        _ = ResetEvent(signal_pipe_read);
+        return;
+    }
     if (signal_pipe_read < 0) return;
     var buf: [64]u8 = undefined;
     while (true) {
@@ -107,31 +177,29 @@ pub fn getReason() ?ShutdownReason {
 }
 
 pub fn requestShutdown(reason: ShutdownReason) void {
-    shutdown_reason_val.store(@intFromEnum(reason), .release);
-    if (phase_val.cmpxchgStrong(
-        @intFromEnum(ShutdownPhase.running),
-        @intFromEnum(ShutdownPhase.requested),
-        .release,
-        .acquire,
-    ) != null) {
-        force_shutdown_flag.store(true, .release);
-        return;
-    }
-    if (signal_pipe_write >= 0) {
-        const b = [_]u8{1};
-        _ = posix.write(signal_pipe_write, &b) catch {};
-    }
+    markRequested(reason);
+    if (!signal_wake_valid) return;
+    if (getPhase() == .requested and isForceShutdown()) return;
+    signalWake();
 }
 
 pub fn closeSignalPipe() void {
-    if (signal_pipe_write >= 0) {
-        posix.close(signal_pipe_write);
-        signal_pipe_write = -1;
+    if (!signal_wake_valid) return;
+    if (comptime builtin.os.tag == .windows) {
+        if (signal_wake_valid) {
+            windows.CloseHandle(signal_pipe_read);
+        }
+    } else {
+        if (signal_pipe_write >= 0) {
+            posix.close(signal_pipe_write);
+            signal_pipe_write = no_wake_handle;
+        }
+        if (signal_pipe_read >= 0) {
+            posix.close(signal_pipe_read);
+            signal_pipe_read = no_wake_handle;
+        }
     }
-    if (signal_pipe_read >= 0) {
-        posix.close(signal_pipe_read);
-        signal_pipe_read = -1;
-    }
+    signal_wake_valid = false;
 }
 
 pub fn resetStateForTesting() void {
@@ -142,7 +210,7 @@ pub fn resetStateForTesting() void {
 }
 
 pub const Coordinator = struct {
-    app: ?*@import("tui/app.zig").App = null,
+    app: ?*app_mod.App = null,
     listener: ?*@import("net/listener.zig").TcpListener = null,
     session_store: ?*@import("session/store.zig").SessionStore = null,
     intercept_controller: ?*@import("intercept/controller.zig").InterceptController = null,
@@ -152,7 +220,6 @@ pub const Coordinator = struct {
     loaded_config: ?*@import("config/load.zig").LoadedConfig = null,
     allocator: ?std.mem.Allocator = null,
 
-    // Explicit tracking booleans for partial-initialization safety (Spec 311 Section 7)
     raw_mode_active: bool = false,
     listener_bound: bool = false,
     ca_initialized: bool = false,
@@ -163,18 +230,15 @@ pub const Coordinator = struct {
     event_ring_initialized: bool = false,
 
     pub fn teardown(self: *Coordinator, reason: ShutdownReason) u8 {
-        // Step 1: reject new commands except help/status and render WAIT Shutting down
         setPhase(.requested);
         if (self.app) |a| {
             a.status_message = "WAIT Shutting down";
             _ = a.draw() catch {};
         }
 
-        // Step 2: unregister/close proxy listener; existing proxy connections get up to 2 seconds
         setPhase(.stop_accepting);
         if (self.listener) |l| {
             l.stopListening();
-            // Connection grace: up to 2000ms unless force flag is set
             if (!isForceShutdown()) {
                 const deadline = std.time.milliTimestamp() + 2000;
                 while (std.time.milliTimestamp() < deadline and l.activeConnectionCount() > 0) {
@@ -184,8 +248,6 @@ pub const Coordinator = struct {
             }
         }
 
-        // Step 3: request Fuzzer cancellation, cancel wordlist indexing/sorts/decompression/export,
-        // close their producer queues, and wake every pipe/condition
         setPhase(.stop_producers);
         if (self.app) |a| {
             if (a.fuzzer_controller) |fc| {
@@ -198,13 +260,9 @@ pub const Coordinator = struct {
             }
         }
 
-        // Step 4: close remaining proxy connections after deadline
         if (self.listener) |l| {
             l.closeAllConnections();
         }
-
-        // Step 5: join Fuzzer producer, workers, ResultService, wordlist indexer,
-        // decompressor, exporter, resolver, in that order when present
         setPhase(.join_workers);
         if (self.app) |a| {
             if (a.fuzzer_controller) |fc| {
@@ -212,16 +270,9 @@ pub const Coordinator = struct {
                 a.allocator.destroy(fc);
                 a.fuzzer_controller = null;
             }
-            // App owns the export manager and deinitializes it exactly once.
         }
 
-        // Step 6: drain/deinitialize completion rings and remove ephemeral result/index files
         setPhase(.flush_outputs);
-
-        // Step 7: sync/close durable successful exports; delete only unpublished temp exports
-        // (Handled above in export_manager.deinit() and cancelExport())
-
-        // Step 8: deinitialize app/session/config/theme/help/network resources
         if (self.app_initialized) {
             if (self.app) |a| {
                 a.deinit();
@@ -279,15 +330,12 @@ pub const Coordinator = struct {
             self.loaded_config = null;
         }
 
-        // Step 9: write final ANSI reset, show cursor, leave alternate screen,
-        // and restore original termios through checked best-effort calls
         setPhase(.restore_terminal);
-        if (posix.isatty(posix.STDOUT_FILENO)) {
-            _ = posix.write(posix.STDOUT_FILENO, "\x1b[0m\x1b[?25h\x1b[?1049l") catch {};
+        if (platform.stdoutIsTty()) {
+            _ = platform.writeStdout("\x1b[0m\x1b[?25h\x1b[?1049l") catch {};
         }
         self.raw_mode_active = false;
 
-        // Step 10: close signal pipe and return exit code
         setPhase(.complete);
         closeSignalPipe();
 

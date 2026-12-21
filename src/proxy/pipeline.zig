@@ -2,6 +2,7 @@ const std = @import("std");
 const types = @import("../http/types.zig");
 const upstream = @import("../net/upstream.zig");
 const plugin_mod = @import("../plugin/mod.zig");
+const sys = @import("../net/sys.zig");
 
 pub const UpstreamTarget = upstream.UpstreamTarget;
 pub const Request = types.Request;
@@ -85,8 +86,12 @@ pub fn sendBadGateway(target: anytype, message: []const u8) void {
     ) catch return;
 
     const T = @TypeOf(target);
-    if (T == i32 or T == comptime_int) {
-        _ = std.posix.write(target, response) catch {};
+    if (T == i32 or T == comptime_int or T == sys.Sock) {
+        if (comptime sys.is_windows) {
+            _ = sys.write(@intCast(target), response) catch {};
+        } else {
+            _ = std.posix.write(target, response) catch {};
+        }
     } else {
         if (target.is_tls and target.tls_client_ctx != null) {
             const s = @import("../tls/mod.zig").TlsStream{
@@ -95,7 +100,7 @@ pub fn sendBadGateway(target: anytype, message: []const u8) void {
             };
             _ = s.write(response) catch {};
         } else {
-            _ = std.posix.write(target.client_fd, response) catch {};
+            _ = sys.write(target.client_fd, response) catch {};
         }
     }
 }
@@ -112,8 +117,12 @@ pub fn sendGatewayTimeout(target: anytype) void {
         body;
 
     const T = @TypeOf(target);
-    if (T == i32 or T == comptime_int) {
-        _ = std.posix.write(target, response) catch {};
+    if (T == i32 or T == comptime_int or T == sys.Sock) {
+        if (comptime sys.is_windows) {
+            _ = sys.write(@intCast(target), response) catch {};
+        } else {
+            _ = std.posix.write(target, response) catch {};
+        }
     } else {
         if (target.is_tls and target.tls_client_ctx != null) {
             const s = @import("../tls/mod.zig").TlsStream{
@@ -122,7 +131,7 @@ pub fn sendGatewayTimeout(target: anytype) void {
             };
             _ = s.write(response) catch {};
         } else {
-            _ = std.posix.write(target.client_fd, response) catch {};
+            _ = sys.write(target.client_fd, response) catch {};
         }
     }
 }
@@ -132,11 +141,11 @@ const ReadResult = struct {
     eof: bool = false,
 };
 
-fn discardPeekedBytes(fd: std.posix.fd_t, count: usize) void {
+fn discardPeekedBytes(fd: sys.Sock, count: usize) void {
     var remaining = count;
     var scratch: [2048]u8 = undefined;
     while (remaining > 0) {
-        const n = std.posix.read(fd, scratch[0..@min(remaining, scratch.len)]) catch break;
+        const n = sys.read(fd, scratch[0..@min(remaining, scratch.len)]) catch break;
         if (n == 0) break;
         remaining -= n;
     }
@@ -153,7 +162,7 @@ fn writeUpstream(conn: anytype) !bool {
             else => return err,
         }
     else
-        std.posix.write(conn.upstream_fd, pending) catch |err| switch (err) {
+        sys.write(conn.upstream_fd, pending) catch |err| switch (err) {
             error.WouldBlock => return false,
             else => return err,
         };
@@ -178,7 +187,7 @@ fn readUpstream(conn: anytype) !ReadResult {
             else => return err,
         }
     else
-        std.posix.read(conn.upstream_fd, destination) catch |err| switch (err) {
+        sys.read(conn.upstream_fd, destination) catch |err| switch (err) {
             error.WouldBlock => return .{},
             else => return err,
         };
@@ -201,7 +210,7 @@ fn writeClient(conn: anytype) !bool {
             else => return err,
         }
     else
-        std.posix.write(conn.client_fd, pending) catch |err| switch (err) {
+        sys.write(conn.client_fd, pending) catch |err| switch (err) {
             error.WouldBlock => return false,
             else => return err,
         };
@@ -339,7 +348,7 @@ pub fn processConnection(
     if (conn.state == .tunneling) {
         // Flush retained client-to-upstream bytes before reading more.
         while (conn.tunnel_to_upstream_offset < conn.tunnel_to_upstream_len) {
-            const n = std.posix.write(
+            const n = sys.write(
                 conn.upstream_fd,
                 conn.tunnel_to_upstream[conn.tunnel_to_upstream_offset..conn.tunnel_to_upstream_len],
             ) catch |err| switch (err) {
@@ -359,7 +368,7 @@ pub fn processConnection(
         if (conn.tunnel_to_upstream_offset == conn.tunnel_to_upstream_len) {
             conn.tunnel_to_upstream_offset = 0;
             conn.tunnel_to_upstream_len = 0;
-            const maybe_n: ?usize = std.posix.read(conn.client_fd, &conn.tunnel_to_upstream) catch |err| switch (err) {
+            const maybe_n: ?usize = sys.read(conn.client_fd, &conn.tunnel_to_upstream) catch |err| switch (err) {
                 error.WouldBlock => null,
                 else => {
                     listener.closeConnection(conn);
@@ -378,7 +387,7 @@ pub fn processConnection(
 
         // Flush retained upstream-to-client bytes before reading more.
         while (conn.tunnel_to_client_offset < conn.tunnel_to_client_len) {
-            const n = std.posix.write(
+            const n = sys.write(
                 conn.client_fd,
                 conn.tunnel_to_client[conn.tunnel_to_client_offset..conn.tunnel_to_client_len],
             ) catch |err| switch (err) {
@@ -398,7 +407,7 @@ pub fn processConnection(
         if (conn.tunnel_to_client_offset == conn.tunnel_to_client_len) {
             conn.tunnel_to_client_offset = 0;
             conn.tunnel_to_client_len = 0;
-            const maybe_n: ?usize = std.posix.read(conn.upstream_fd, &conn.tunnel_to_client) catch |err| switch (err) {
+            const maybe_n: ?usize = sys.read(conn.upstream_fd, &conn.tunnel_to_client) catch |err| switch (err) {
                 error.WouldBlock => null,
                 else => {
                     listener.closeConnection(conn);
@@ -416,7 +425,7 @@ pub fn processConnection(
 
         // Give newly read bytes one immediate nonblocking flush attempt.
         if (conn.tunnel_to_upstream_len > 0 and conn.tunnel_to_upstream_offset == 0) {
-            const n = std.posix.write(conn.upstream_fd, conn.tunnel_to_upstream[0..conn.tunnel_to_upstream_len]) catch |err| switch (err) {
+            const n = sys.write(conn.upstream_fd, conn.tunnel_to_upstream[0..conn.tunnel_to_upstream_len]) catch |err| switch (err) {
                 error.WouldBlock => 0,
                 else => {
                     listener.closeConnection(conn);
@@ -426,7 +435,7 @@ pub fn processConnection(
             conn.tunnel_to_upstream_offset = n;
         }
         if (conn.tunnel_to_client_len > 0 and conn.tunnel_to_client_offset == 0) {
-            const n = std.posix.write(conn.client_fd, conn.tunnel_to_client[0..conn.tunnel_to_client_len]) catch |err| switch (err) {
+            const n = sys.write(conn.client_fd, conn.tunnel_to_client[0..conn.tunnel_to_client_len]) catch |err| switch (err) {
                 error.WouldBlock => 0,
                 else => {
                     listener.closeConnection(conn);
@@ -493,7 +502,7 @@ pub fn processConnection(
         // Spec 407: detect plaintext HTTP/2 prior-knowledge preface on an
         // in-scope CONNECT before attempting TLS MITM; tunnel it raw.
         if (conn.buf_len == 0) {
-            const peeked = std.posix.recv(conn.client_fd, &conn.buf, std.posix.MSG.PEEK) catch |err| switch (err) {
+            const peeked = sys.peek(conn.client_fd, &conn.buf) catch |err| switch (err) {
                 error.WouldBlock => return,
                 else => {
                     listener.closeConnection(conn);
@@ -508,7 +517,7 @@ pub fn processConnection(
         }
         if (ConnectHandler.isH2PrefacePrefix(conn.buf[0..conn.buf_len])) {
             if (conn.buf_len < connect_mod.H2_PREFACE.len) {
-                const peeked = std.posix.recv(conn.client_fd, &conn.buf, std.posix.MSG.PEEK) catch |err| switch (err) {
+                const peeked = sys.peek(conn.client_fd, &conn.buf) catch |err| switch (err) {
                     error.WouldBlock => return,
                     else => {
                         listener.closeConnection(conn);
@@ -784,7 +793,7 @@ pub fn processConnection(
             conn.setTargetHost(authority.host, authority.port);
 
             const resp = "HTTP/1.1 200 Connection Established\r\nProxy-Agent: Charon/0.1.0\r\n\r\n";
-            _ = std.posix.write(conn.client_fd, resp) catch |err| switch (err) {
+            _ = sys.write(conn.client_fd, resp) catch |err| switch (err) {
                 error.WouldBlock => {},
                 else => {
                     failConnection(listener, conn, "Failed to write 200 to client");

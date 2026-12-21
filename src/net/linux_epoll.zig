@@ -5,11 +5,15 @@ const event_loop_mod = @import("event_loop.zig");
 pub const Token = event_loop_mod.Token;
 pub const Interest = event_loop_mod.Interest;
 pub const ReadyEvent = event_loop_mod.ReadyEvent;
+pub const Handle = event_loop_mod.Handle;
 
 pub const LinuxEpollLoop = struct {
     allocator: std.mem.Allocator,
     epoll_fd: std.posix.fd_t,
-    registered: std.AutoHashMap(std.posix.fd_t, Token),
+    wake_fd: std.posix.fd_t = -1,
+    wake_write_fd: std.posix.fd_t = -1,
+    wake_token: Token = 0,
+    registered: std.AutoHashMap(Handle, Token),
     epoll_buf: [256]std.os.linux.epoll_event,
 
     pub fn init(allocator: std.mem.Allocator) !LinuxEpollLoop {
@@ -17,10 +21,28 @@ pub const LinuxEpollLoop = struct {
             @compileError("LinuxEpollLoop is only supported on Linux");
         }
         const epoll_fd = try std.posix.epoll_create1(std.os.linux.EPOLL.CLOEXEC);
+        errdefer std.posix.close(epoll_fd);
+        // Wake-equivalent pipe registered with a dedicated signal token so
+        // shutdown/reload can wake wait() promptly (parity with IOCP wake).
+        const wake_fds = try std.posix.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+        errdefer {
+            std.posix.close(wake_fds[0]);
+            std.posix.close(wake_fds[1]);
+        }
+        const wake_token = event_loop_mod.makeToken(.signal_notification, 0, 0);
+        var ev = std.os.linux.epoll_event{
+            .events = std.os.linux.EPOLL.IN,
+            .data = .{ .u64 = wake_token },
+        };
+        const ctl_res = std.posix.system.epoll_ctl(epoll_fd, std.os.linux.EPOLL.CTL_ADD, wake_fds[0], &ev);
+        if (std.posix.errno(ctl_res) != .SUCCESS) return error.Unexpected;
         return LinuxEpollLoop{
             .allocator = allocator,
             .epoll_fd = epoll_fd,
-            .registered = std.AutoHashMap(std.posix.fd_t, Token).init(allocator),
+            .wake_fd = wake_fds[0],
+            .wake_write_fd = wake_fds[1],
+            .wake_token = wake_token,
+            .registered = std.AutoHashMap(Handle, Token).init(allocator),
             .epoll_buf = undefined,
         };
     }
@@ -30,10 +52,25 @@ pub const LinuxEpollLoop = struct {
             std.posix.close(self.epoll_fd);
             self.epoll_fd = -1;
         }
+        if (self.wake_fd >= 0) {
+            std.posix.close(self.wake_fd);
+            self.wake_fd = -1;
+        }
+        if (self.wake_write_fd >= 0) {
+            std.posix.close(self.wake_write_fd);
+            self.wake_write_fd = -1;
+        }
         self.registered.deinit();
     }
 
-    pub fn add(self: *LinuxEpollLoop, fd: std.posix.fd_t, token: Token, interest: Interest) !void {
+    pub fn wake(self: *LinuxEpollLoop) void {
+        if (self.wake_write_fd >= 0) {
+            const b = [_]u8{1};
+            _ = std.posix.write(self.wake_write_fd, &b) catch {};
+        }
+    }
+
+    pub fn add(self: *LinuxEpollLoop, fd: Handle, token: Token, interest: Interest) !void {
         if (self.registered.contains(fd)) {
             return error.AlreadyRegistered;
         }
@@ -63,7 +100,7 @@ pub const LinuxEpollLoop = struct {
         try self.registered.put(fd, token);
     }
 
-    pub fn modify(self: *LinuxEpollLoop, fd: std.posix.fd_t, token: Token, interest: Interest) !void {
+    pub fn modify(self: *LinuxEpollLoop, fd: Handle, token: Token, interest: Interest) !void {
         if (!self.registered.contains(fd)) {
             return error.NotRegistered;
         }
@@ -93,7 +130,7 @@ pub const LinuxEpollLoop = struct {
         try self.registered.put(fd, token);
     }
 
-    pub fn remove(self: *LinuxEpollLoop, fd: std.posix.fd_t) !void {
+    pub fn remove(self: *LinuxEpollLoop, fd: Handle) !void {
         _ = self.registered.remove(fd);
 
         while (true) {
@@ -143,6 +180,10 @@ pub const LinuxEpollLoop = struct {
             const w = (ev.events & std.os.linux.EPOLL.OUT) != 0;
             const h = (ev.events & (std.os.linux.EPOLL.HUP | std.os.linux.EPOLL.RDHUP)) != 0;
             const e = (ev.events & std.os.linux.EPOLL.ERR) != 0;
+            if (tok == self.wake_token) {
+                var drain_buf: [64]u8 = undefined;
+                while (std.posix.read(self.wake_fd, &drain_buf)) |_| {} else |_| {}
+            }
 
             // Coalesce multiple events for same token
             var found = false;

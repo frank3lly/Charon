@@ -1,4 +1,5 @@
 const std = @import("std");
+const sys = @import("sys.zig");
 const Event = @import("../event/event.zig").Event;
 const OwnedRequest = @import("../http/owned_request.zig").OwnedRequest;
 
@@ -36,9 +37,9 @@ pub const Connection = struct {
 
     id: u64,
     state: ConnectionState,
-    client_fd: i32,
+    client_fd: sys.Sock,
     client_addr: std.net.Address,
-    upstream_fd: i32,
+    upstream_fd: sys.Sock,
     upstream_addr: ?std.net.Address,
 
     /// Whether this request / connection is in scope for capture and MITM.
@@ -118,9 +119,9 @@ pub const Connection = struct {
         return .{
             .id = 0,
             .state = .idle,
-            .client_fd = -1,
+            .client_fd = sys.invalid_sock,
             .client_addr = undefined,
-            .upstream_fd = -1,
+            .upstream_fd = sys.invalid_sock,
             .upstream_addr = null,
             .in_scope = true,
             .is_tls = false,
@@ -201,13 +202,13 @@ pub const Connection = struct {
         self.current_event = Event.init();
         self.has_current_event = false;
 
-        if (self.client_fd >= 0) {
-            std.posix.close(self.client_fd);
-            self.client_fd = -1;
+        if (sys.isValid(self.client_fd)) {
+            sys.close(self.client_fd);
+            self.client_fd = sys.invalid_sock;
         }
-        if (self.upstream_fd >= 0) {
-            std.posix.close(self.upstream_fd);
-            self.upstream_fd = -1;
+        if (sys.isValid(self.upstream_fd)) {
+            sys.close(self.upstream_fd);
+            self.upstream_fd = sys.invalid_sock;
         }
         _ = self.arena.reset(.retain_capacity);
         self.state = .idle;
@@ -234,8 +235,8 @@ test "Connection lifecycle and arena reset" {
     defer conn.deinit();
 
     try testing.expectEqual(ConnectionState.idle, conn.state);
-    try testing.expectEqual(@as(i32, -1), conn.client_fd);
-    try testing.expectEqual(@as(i32, -1), conn.upstream_fd);
+    try testing.expectEqual(sys.invalid_sock, conn.client_fd);
+    try testing.expectEqual(sys.invalid_sock, conn.upstream_fd);
     try testing.expectEqual(@as(usize, 0), conn.buf_len);
     try testing.expectEqual(@as(usize, 0), conn.buf_consumed);
 
@@ -257,8 +258,8 @@ test "Connection lifecycle and arena reset" {
     try testing.expectEqual(@as(usize, 0), conn.buf_len);
     try testing.expectEqual(@as(usize, 0), conn.buf_consumed);
     try testing.expectEqual(@as(i128, 0), conn.last_activity_ns);
-    try testing.expectEqual(@as(i32, -1), conn.client_fd);
-    try testing.expectEqual(@as(i32, -1), conn.upstream_fd);
+    try testing.expectEqual(sys.invalid_sock, conn.client_fd);
+    try testing.expectEqual(sys.invalid_sock, conn.upstream_fd);
 
     // Arena should still be usable after reset(.retain_capacity)
     const slice2 = try arena_allocator.alloc(u8, 64);

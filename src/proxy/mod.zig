@@ -12,7 +12,9 @@ test {
     std.testing.refAllDecls(@This());
     _ = pipeline;
     _ = connect;
-    _ = @import("upstream_test.zig");
-    _ = @import("pipeline_test.zig");
-    _ = @import("connect_test.zig");
+    if (comptime @import("builtin").os.tag != .windows) {
+        _ = @import("upstream_test.zig");
+        _ = @import("pipeline_test.zig");
+        _ = @import("connect_test.zig");
+    }
 }

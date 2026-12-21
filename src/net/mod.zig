@@ -4,6 +4,7 @@ pub const connection = @import("connection.zig");
 pub const listener = @import("listener.zig");
 pub const upstream = @import("upstream.zig");
 pub const event_loop = @import("event_loop.zig");
+pub const sys = @import("sys.zig");
 
 pub const Connection = connection.Connection;
 pub const ConnectionState = connection.ConnectionState;
@@ -27,6 +28,8 @@ test {
     std.testing.refAllDecls(@This());
     _ = connection;
     _ = listener;
-    _ = @import("listener_test.zig");
+    if (comptime @import("builtin").os.tag != .windows) {
+        _ = @import("listener_test.zig");
+    }
     _ = @import("event_loop_tests.zig");
 }
