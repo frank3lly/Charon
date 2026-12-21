@@ -222,6 +222,31 @@ caps request and response bodies by the [history] limits, and marks every
 imported exchange with the imported origin. curl import maps -k to the tab's
 upstream-verify override and -L to the tab's follow-redirects toggle; header
 duplicates use the last -H value and Content-Length is recomputed on send.
+.SH KEYBINDINGS
+Keybindings are remapped through [[keybindings]] entries in config.toml:
+.PP
+.nf
+[[keybindings]]
+context = "editor"        # editor | history | results | settings | dock | global
+key = "x"
+action = "delete_char"
+
+[[keybindings]]
+context = "global"
+key = "<C-s>"
+action = "repeater_send"
+.fi
+.PP
+Key syntax accepts single printable characters, angle-bracket chords such as
+<C-x>, <A-x>, <S-Tab>, and <C-Enter>, and two-key sequences such as gg, gt, or
+C-w h. The action "unbound" frees a key in that context. User bindings take
+precedence over context defaults, which take precedence over global defaults;
+unbound keys fall through to the next context. Ambiguous prefixes (for example
+binding g alone while gg is bound), unknown contexts, unknown keys, and unknown
+actions fail at startup or reload with the offending file:line. Reload applies
+remaps transactionally and keeps the previous map on error. The Settings
+Keybindings section lists active bindings and their origin, and :help keys
+lists every action id.
 .SH CONFIGURATION
 Configuration files use TOML syntax. Charon recognizes the following configuration sections:
 .TP

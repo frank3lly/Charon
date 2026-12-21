@@ -317,7 +317,33 @@ pub fn validateConfig(config: *const Config, check_fs_files: bool) ?ValidationEr
         return .{ .key = "display.decompression.cache_bytes", .message = "cache_bytes must be in range 0..268435456" };
     }
 
-    // 21. Cookies config (Spec 404)
+    // 21. Keybindings (Spec 409)
+    if (config.keybindings.len > 128) {
+        return .{ .key = "keybindings", .message = "Too many keybinding entries (maximum 128)" };
+    }
+    {
+        const keybind = @import("../tui/keybind.zig");
+        var map = keybind.Keymap{};
+        for (config.keybindings) |kb| {
+            if (keybind.Context.fromString(kb.context) == null) {
+                return .{ .key = "keybindings", .message = "Unknown keybinding context" };
+            }
+            _ = keybind.parseKeySpec(kb.key) catch {
+                return .{ .key = "keybindings", .message = "Unknown keybinding key token" };
+            };
+            if (keybind.parseActionSpec(kb.action) == null) {
+                return .{ .key = "keybindings", .message = "Unknown keybinding action" };
+            }
+            if (map.addParse(kb.context, kb.key, kb.action, @intCast(kb.key_line))) |msg| {
+                return .{ .key = "keybindings", .message = msg };
+            }
+        }
+        if (keybind.validateMapConflicts(&map)) |issue| {
+            return .{ .key = "keybindings", .message = issue.message };
+        }
+    }
+
+    // 22. Cookies config (Spec 404)
     if (config.cookies.max_cookies < 1 or config.cookies.max_cookies > 1024) {
         return .{ .key = "cookies.max_cookies", .message = "max_cookies must be in range 1..1024" };
     }

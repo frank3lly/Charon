@@ -110,6 +110,46 @@ pub fn main() !void {
         }
     }
 
+    // 4.5. Verify the keys help topic covers every action id in the
+    // keybinding registry (Spec 409): add an action id without a keys-topic
+    // mention and check-docs fails.
+    {
+        const keybind_src = try std.fs.cwd().readFileAlloc(allocator, "src/tui/keybind.zig", max_bytes);
+        defer allocator.free(keybind_src);
+        const topics_src = try std.fs.cwd().readFileAlloc(allocator, "src/help/topics.zig", max_bytes);
+        defer allocator.free(topics_src);
+        const enum_start = std.mem.indexOf(u8, keybind_src, "pub const ActionId = enum {") orelse {
+            std.debug.print("check-docs error: keybind.zig missing ActionId enum\n", .{});
+            std.process.exit(1);
+        };
+        const enum_end = std.mem.indexOfPos(u8, keybind_src, enum_start, "\n};") orelse {
+            std.debug.print("check-docs error: unterminated ActionId enum\n", .{});
+            std.process.exit(1);
+        };
+        var lines = std.mem.splitScalar(u8, keybind_src[enum_start..enum_end], '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0 or std.mem.startsWith(u8, line, "//") or
+                std.mem.startsWith(u8, line, "pub const") or std.mem.startsWith(u8, line, "};")) continue;
+            const comma = std.mem.indexOfScalar(u8, line, ',') orelse continue;
+            var name = std.mem.trim(u8, line[0..comma], " \t");
+            const comment = std.mem.indexOf(u8, name, "//");
+            if (comment) |c| name = std.mem.trim(u8, name[0..c], " \t");
+            if (name.len == 0) continue;
+            for (name) |ch| {
+                if (!(ch >= 'a' and ch <= 'z') and !(ch >= '0' and ch <= '9') and ch != '_') {
+                    name = "";
+                    break;
+                }
+            }
+            if (name.len == 0) continue;
+            if (std.mem.indexOf(u8, topics_src, name) == null) {
+                std.debug.print("check-docs error: keys help topic missing action id '{s}'\n", .{name});
+                std.process.exit(1);
+            }
+        }
+    }
+
     // 5. Verify core registry commands appear
     const commands = [_][]const u8{
         ":help",

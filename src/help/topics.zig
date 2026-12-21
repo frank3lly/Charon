@@ -618,6 +618,29 @@ pub const TOPICS = [_]HelpTopic{
         \\
         \\- /find <q>:   Search within current pane or history table
         \\- n / N:       Jump to next / previous search match
+        \\
+        \\# Remapping
+        \\
+        \\- [[keybindings]] in config.toml maps context/key/action strings
+        \\- Contexts: editor, history, results, settings, dock, global
+        \\- Precedence: user binding > context default > global default
+        \\- action "unbound" frees a key; bad chords fail with file:line
+        \\- Settings > Keybindings lists active bindings and origins
+        \\
+        \\# Action IDs
+        \\
+        \\- move_up, move_down, jump_top, jump_bottom, page_up, page_down, scroll_half_up,
+        \\  scroll_half_down, scroll_page_up, scroll_page_down, cycle_focus, cycle_focus_previous,
+        \\  focus_left, focus_right, focus_up, focus_down, next_workspace, previous_workspace,
+        \\  select_workspace_1, select_workspace_2, select_workspace_3, select_workspace_4,
+        \\  select_workspace_5, select_workspace_6, close_context, quit, open_action_dock,
+        \\  open_command_dock, search_next, search_prev, move_left, move_right, move_word_forward,
+        \\  move_word_backward, move_word_end, move_line_start, move_first_non_whitespace, move_line_end,
+        \\  delete_char, enter_insert, append_insert, insert_line_start, append_line_end,
+        \\  open_line_below, open_line_above, enter_visual_char, enter_visual_line, toggle_intercept,
+        \\  forward_held, drop_held, forward_all, edit_held, next_held, previous_held, open_repeater,
+        \\  repeater_send, new_repeater_tab, close_repeater_tab, toggle_history, next_repeater_instance,
+        \\  previous_repeater_instance, yank, cycle_sort
         ,
     },
     .{

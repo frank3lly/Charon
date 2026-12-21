@@ -4,6 +4,7 @@ const Config = model.Config;
 const InterceptRuleConfig = model.InterceptRuleConfig;
 const CustomThemeConfig = model.CustomThemeConfig;
 const theme_mod = @import("../tui/theme.zig");
+const keybind = @import("../tui/keybind.zig");
 const Role = theme_mod.Role;
 
 pub const TomlError = struct {
@@ -41,6 +42,7 @@ const TableType = enum {
     clipboard,
     display_decompression,
     cookies,
+    keybindings,
 };
 
 pub fn parseToml(allocator: std.mem.Allocator, source: []const u8) ParseResult {
@@ -80,6 +82,8 @@ const Parser = struct {
     current_table: TableType = .none,
     current_rule: ?InterceptRuleConfig = null,
     rules_list: std.ArrayList(InterceptRuleConfig),
+    current_keybinding: ?model.KeybindingConfig = null,
+    keybinding_list: std.ArrayList(model.KeybindingConfig),
     custom_theme_builders: std.ArrayList(CustomThemeBuilder),
     current_custom_theme_idx: usize = 0,
     seen_ui_colors_mask: u32 = 0,
@@ -92,6 +96,8 @@ const Parser = struct {
             .current_table = .none,
             .current_rule = null,
             .rules_list = std.ArrayList(InterceptRuleConfig).init(allocator),
+            .current_keybinding = null,
+            .keybinding_list = std.ArrayList(model.KeybindingConfig).init(allocator),
             .custom_theme_builders = std.ArrayList(CustomThemeBuilder).init(allocator),
             .current_custom_theme_idx = 0,
             .seen_ui_colors_mask = 0,
@@ -103,6 +109,9 @@ const Parser = struct {
         if (self.current_rule) |*cr| cr.deinit(self.allocator);
         for (self.rules_list.items) |*r| r.deinit(self.allocator);
         self.rules_list.deinit();
+        if (self.current_keybinding) |*kb| kb.deinit(self.allocator);
+        for (self.keybinding_list.items) |*kb| kb.deinit(self.allocator);
+        self.keybinding_list.deinit();
         for (self.custom_theme_builders.items) |*b| {
             self.allocator.free(b.name);
             if (b.extends) |ext| self.allocator.free(ext);
@@ -175,25 +184,38 @@ const Parser = struct {
                     const rest_idx = idx + 2 + end_bracket.? + 2;
                     try self.checkNoTrailing(raw_line, rest_idx, line_no);
 
-                    if (!std.mem.eql(u8, header_name, "intercept.rules")) {
-                        return self.fail(line_no, idx + 3, "Unsupported array-of-tables header (only [[intercept.rules]] allowed)");
-                    }
-
                     if (self.current_rule) |cr| {
                         try self.rules_list.append(cr);
                         self.current_rule = null;
                     }
+                    if (self.current_keybinding) |ck| {
+                        try self.keybinding_list.append(ck);
+                        self.current_keybinding = null;
+                    }
 
-                    self.current_table = .intercept_rules;
-                    seen_keys.clearRetainingCapacity();
-
-                    self.current_rule = InterceptRuleConfig{
-                        .enabled = true,
-                        .host = try self.allocator.dupe(u8, "*"),
-                        .path = try self.allocator.dupe(u8, ".*"),
-                        .methods = try self.allocator.alloc([]u8, 0),
-                        .content_types = try self.allocator.alloc([]u8, 0),
-                    };
+                    if (std.mem.eql(u8, header_name, "intercept.rules")) {
+                        self.current_table = .intercept_rules;
+                        seen_keys.clearRetainingCapacity();
+                        self.current_rule = InterceptRuleConfig{
+                            .enabled = true,
+                            .host = try self.allocator.dupe(u8, "*"),
+                            .path = try self.allocator.dupe(u8, ".*"),
+                            .methods = try self.allocator.alloc([]u8, 0),
+                            .content_types = try self.allocator.alloc([]u8, 0),
+                        };
+                    } else if (std.mem.eql(u8, header_name, "keybindings")) {
+                        self.current_table = .keybindings;
+                        seen_keys.clearRetainingCapacity();
+                        self.current_keybinding = model.KeybindingConfig{
+                            .context = try self.allocator.dupe(u8, ""),
+                            .key = try self.allocator.dupe(u8, ""),
+                            .action = try self.allocator.dupe(u8, ""),
+                            .line = line_no,
+                            .key_line = line_no,
+                        };
+                    } else {
+                        return self.fail(line_no, idx + 3, "Unsupported array-of-tables header (only [[intercept.rules]] and [[keybindings]] allowed)");
+                    }
                     continue;
                 } else {
                     // [table]
@@ -213,6 +235,10 @@ const Parser = struct {
                     if (self.current_rule) |cr| {
                         try self.rules_list.append(cr);
                         self.current_rule = null;
+                    }
+                    if (self.current_keybinding) |ck| {
+                        try self.keybinding_list.append(ck);
+                        self.current_keybinding = null;
                     }
 
                     seen_keys.clearRetainingCapacity();
@@ -303,6 +329,29 @@ const Parser = struct {
         if (self.current_rule) |cr| {
             try self.rules_list.append(cr);
             self.current_rule = null;
+        }
+        if (self.current_keybinding) |ck| {
+            try self.keybinding_list.append(ck);
+            self.current_keybinding = null;
+        }
+
+        for (self.keybinding_list.items) |kb| {
+            if (kb.context.len == 0 or kb.key.len == 0 or kb.action.len == 0) {
+                return self.fail(if (kb.line > 0) kb.line else 1, 1, "Incomplete [[keybindings]] entry");
+            }
+        }
+        if (self.keybinding_list.items.len > 0) {
+            var kmap = keybind.Keymap{};
+            for (self.keybinding_list.items) |kb| {
+                if (kmap.addParse(kb.context, kb.key, kb.action, @intCast(kb.key_line))) |msg| {
+                    return self.fail(if (kb.key_line > 0) kb.key_line else 1, 1, msg);
+                }
+            }
+            if (keybind.validateMapConflicts(&kmap)) |issue| {
+                return self.fail(if (issue.line > 0) issue.line else 1, 1, issue.message);
+            }
+            self.allocator.free(self.config.keybindings);
+            self.config.keybindings = try self.keybinding_list.toOwnedSlice();
         }
 
         if (self.rules_list.items.len > 0) {
@@ -624,6 +673,37 @@ const Parser = struct {
                     self.config.cookies.max_value_bytes = try self.parseU32(line, val_idx, line_no);
                 } else {
                     return self.fail(line_no, 1, "Unknown key in [cookies]");
+                }
+            },
+            .keybindings => {
+                const kb = if (self.current_keybinding) |*k| k else return self.fail(line_no, 1, "Missing keybinding context");
+                if (std.mem.eql(u8, key, "context")) {
+                    const s = try self.parseString(line, val_idx, line_no);
+                    if (keybind.Context.fromString(s) == null) {
+                        self.allocator.free(s);
+                        return self.fail(line_no, 1, "Unknown keybinding context");
+                    }
+                    self.allocator.free(kb.context);
+                    kb.context = s;
+                } else if (std.mem.eql(u8, key, "key")) {
+                    const s = try self.parseString(line, val_idx, line_no);
+                    _ = keybind.parseKeySpec(s) catch {
+                        self.allocator.free(s);
+                        return self.fail(line_no, 1, "Unknown keybinding key token");
+                    };
+                    self.allocator.free(kb.key);
+                    kb.key = s;
+                    kb.key_line = line_no;
+                } else if (std.mem.eql(u8, key, "action")) {
+                    const s = try self.parseString(line, val_idx, line_no);
+                    if (keybind.parseActionSpec(s) == null) {
+                        self.allocator.free(s);
+                        return self.fail(line_no, 1, "Unknown keybinding action");
+                    }
+                    self.allocator.free(kb.action);
+                    kb.action = s;
+                } else {
+                    return self.fail(line_no, 1, "Unknown key in [[keybindings]]");
                 }
             },
             .display_decompression => {

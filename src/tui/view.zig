@@ -25,6 +25,7 @@ const theme = @import("theme.zig");
 const Theme = theme.Theme;
 const vim = @import("vim.zig");
 const cells = @import("cells.zig");
+const keybind = @import("keybind.zig");
 const repeater_diff = @import("views/repeater_diff.zig");
 const DiffPair = @import("../repeater/model.zig").RepeaterTab.DiffPair;
 
@@ -127,6 +128,7 @@ pub fn renderFrame(
         null,
         null,
         null,
+        null,
         false,
         null,
     );
@@ -168,6 +170,7 @@ pub fn renderFullFrame(
     response_header_badge: ?[]const u8,
     response_display_override: ?[]const u8,
     scope: ?*const @import("../scope/mod.zig").Scope,
+    keymap: ?*const @import("keybind.zig").Keymap,
     action_context: ?@import("action.zig").ActionContext,
     help_overlay: ?HelpOverlayDisplay,
     /// Spec 507: Docs workspace state. `docs_view` is set when the Docs tab
@@ -265,7 +268,7 @@ pub fn renderFullFrame(
             try renderPlaceholderWorkspace(writer, workspace_rect, active_tab);
         }
     } else if (active_tab == .settings) {
-        try renderSettingsWorkspace(writer, workspace_rect, scope, is_compact);
+        try renderSettingsWorkspace(writer, workspace_rect, scope, keymap, is_compact);
     } else if (active_tab != .proxy) {
         try renderPlaceholderWorkspace(writer, workspace_rect, active_tab);
     } else if (is_compact) {
@@ -958,6 +961,7 @@ fn renderSettingsWorkspace(
     writer: anytype,
     rect: Rect,
     scope: ?*const @import("../scope/mod.zig").Scope,
+    keymap: ?*const @import("keybind.zig").Keymap,
     is_compact: bool,
 ) !void {
     const nav_width: u16 = if (is_compact or rect.width < 50) 0 else 22;
@@ -971,6 +975,10 @@ fn renderSettingsWorkspace(
         "Keybindings",
         "Storage",
     };
+
+    const inc_rows_est: usize = if (scope) |sc| (if (sc.includes.len == 0) 1 else sc.includes.len) else 1;
+    const exc_rows_est: usize = if (scope) |sc| (if (sc.excludes.len == 0) 1 else sc.excludes.len) else 0;
+    const scope_end_est: usize = 4 + inc_rows_est + 1 + exc_rows_est + 1;
 
     var y: u16 = 0;
     while (y < rect.height) : (y += 1) {
@@ -1066,6 +1074,49 @@ fn renderSettingsWorkspace(
                         Theme.RESET ++ Theme.SURFACE,
                     });
                     printed_cols = 5 + r.pattern_source.len + 2 + origin_str.len;
+                }
+            }
+        }
+
+        if (keymap != null and y >= scope_end_est) {
+            const km = keymap.?;
+            const kb_row: usize = @as(usize, y) - scope_end_est;
+            if (kb_row == 0) {
+                try writer.writeAll(Theme.FG_ACCENT ++ Theme.BOLD ++ " KEYBINDINGS");
+                printed_cols = 12;
+            } else if (kb_row == 1) {
+                try writer.writeAll(Theme.FG_MUTED ++ " origin: [config] overrides [default]");
+                printed_cols = 36;
+            } else {
+                const line_idx = kb_row - 2;
+                if (line_idx < km.len) {
+                    const e = &km.entries[line_idx];
+                    var key_buf: [48]u8 = undefined;
+                    const key_str = keybind.formatKeySpec(e.spec, &key_buf);
+                    var line_buf: [160]u8 = undefined;
+                    const line = std.fmt.bufPrint(&line_buf, "   {s}: {s} -> {s}  [config]", .{
+                        e.context.label(),
+                        key_str,
+                        e.action.label(),
+                    }) catch "   keybinding";
+                    try writer.writeAll(Theme.FG_TEXT);
+                    const n = try cells.writeClipped(writer, line, content_width);
+                    printed_cols = n;
+                } else {
+                    const d_idx = line_idx - km.len;
+                    const defaults = keybind.defaultBindings();
+                    if (d_idx < defaults.len) {
+                        const d = defaults[d_idx];
+                        var line_buf: [160]u8 = undefined;
+                        const line = std.fmt.bufPrint(&line_buf, "   {s}: {s} -> {s}  [default]", .{
+                            d.context.label(),
+                            d.key,
+                            d.action.label(),
+                        }) catch "   keybinding";
+                        try writer.writeAll(Theme.FG_MUTED);
+                        const n = try cells.writeClipped(writer, line, content_width);
+                        printed_cols = n;
+                    }
                 }
             }
         }

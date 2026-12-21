@@ -452,6 +452,7 @@ test "Command dock: suggestions compose in-frame and the dock is never erased" {
         null,
         null,
         null,
+        null,
         false,
         null,
     );
@@ -1287,4 +1288,88 @@ test "Spec 405: :import har flow, events, busy refusal, cap confirmation, malfor
     try std.testing.expect(found_c);
     try std.testing.expect(app.status_message != null);
     try std.testing.expect(std.mem.indexOf(u8, app.status_message.?, "Imported 1 exchanges") != null);
+}
+
+test "Spec 409: keybinding overlay remaps x per context, send gestures, yank, dock isolation" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+
+    const KB = @import("../config/model.zig").KeybindingConfig;
+    const bindings = [_]KB{
+        .{ .context = @constCast("history"), .key = @constCast("x"), .action = @constCast("delete_char"), .key_line = 2 },
+        .{ .context = @constCast("editor"), .key = @constCast("x"), .action = @constCast("unbound"), .key_line = 6 },
+        .{ .context = @constCast("global"), .key = @constCast("<C-s>"), .action = @constCast("unbound"), .key_line = 10 },
+        .{ .context = @constCast("global"), .key = @constCast("<C-Enter>"), .action = @constCast("yank"), .key_line = 14 },
+    };
+    try std.testing.expect(app.applyKeybindingConfig(&bindings));
+
+    app.setActiveTab(.repeater);
+    const mgr = app.repeater_manager.?;
+    const tab = mgr.getSelectedTab().?;
+
+    // Editor context: x is unbound and falls through to the history default
+    // (toggle_intercept); it no longer deletes characters.
+    app.focus_ring.set(.request);
+    app.status_message = null;
+    app.handleKey(.{ .key = .char, .ch = 'x' });
+    const after_editor = try tab.editor.document.buffer.toOwnedSlice(allocator);
+    defer allocator.free(after_editor);
+    try std.testing.expectEqualStrings("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", after_editor);
+    try std.testing.expect(app.status_message != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.status_message.?, "Interceptor not initialized") != null);
+
+    // History context: x is remapped to delete_char (a no-op outside an
+    // editor) instead of toggling interception.
+    app.focus_ring.set(.history);
+    app.status_message = null;
+    app.handleKey(.{ .key = .char, .ch = 'x' });
+    const after_history = try tab.editor.document.buffer.toOwnedSlice(allocator);
+    defer allocator.free(after_history);
+    try std.testing.expectEqualStrings(after_editor, after_history);
+    try std.testing.expect(app.status_message == null);
+
+    // Send gesture remaps: <C-s> unbound does nothing; <C-Enter> yanks.
+    app.focus_ring.set(.request);
+    app.handleKey(.{ .key = .char, .ch = 's', .modifiers = .{ .ctrl = true } });
+    try std.testing.expectEqual(@as(usize, 0), tab.history.items.len);
+    app.status_message = null;
+    app.handleKey(.{ .key = .enter, .modifiers = .{ .ctrl = true } });
+    try std.testing.expectEqual(@as(usize, 0), tab.history.items.len);
+    try std.testing.expect(app.status_message != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.status_message.?, "Yank") != null or
+        std.mem.indexOf(u8, app.status_message.?, "Clipboard") != null);
+
+    // Dock is never affected by the keybinding overlay.
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    try std.testing.expectEqual(@import("vim.zig").Mode.command, app.mode);
+    app.handleKey(.{ .key = .char, .ch = 'x' });
+    try std.testing.expectEqualStrings(":x", app.dock.getText());
+    app.handleKey(.{ .key = .escape });
+    try std.testing.expectEqual(@import("vim.zig").Mode.normal, app.mode);
+
+    // Settings Keybindings section lists overlay entries with origin.
+    app.setActiveTab(.settings);
+    app.terminal.cols = 120;
+    app.terminal.rows = 40;
+    const frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(frame);
+    const plain = try stripAnsiAlloc(allocator, frame);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "KEYBINDINGS") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "history: x -> delete_char  [config]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "[default]") != null);
+
+    // Invalid reload keeps the previous working keymap.
+    const bad = [_]KB{
+        .{ .context = @constCast("history"), .key = @constCast("x"), .action = @constCast("bogus_action"), .key_line = 3 },
+    };
+    try std.testing.expect(!app.applyKeybindingConfig(&bad));
+    try std.testing.expect(std.mem.indexOf(u8, app.status_message.?, "Unknown keybinding action") != null);
+    // Previous map still works: history x is delete_char, not intercept.
+    app.setActiveTab(.repeater);
+    app.focus_ring.set(.history);
+    app.status_message = null;
+    app.handleKey(.{ .key = .char, .ch = 'x' });
+    try std.testing.expect(app.status_message == null);
 }

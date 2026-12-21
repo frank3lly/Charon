@@ -13,6 +13,7 @@ const Tab = tab_bar.Tab;
 const action_bar = @import("action_bar.zig");
 const ActionItem = action_bar.ActionItem;
 const command_dock = @import("command_dock.zig");
+const keybind = @import("keybind.zig");
 const CommandDock = command_dock.CommandDock;
 const search = @import("search.zig");
 const SearchState = search.SearchState;
@@ -53,6 +54,8 @@ pub const App = struct {
     },
     mode: vim.Mode = .normal,
     key_accum: vim.KeyAccumulator = .{},
+    keymap: keybind.Keymap = .{},
+    kb_accum: keybind.Accumulator = .{},
     /// Pending 'g' chord inside an editor (gg = jump to buffer top).
     editor_g_pending: bool = false,
     /// Spec 507: on-demand Docs workspace state. ':docs' opens it as tab 6;
@@ -145,6 +148,19 @@ pub const App = struct {
         self.cookie_jar.configure(cookieConfigFrom(cfg));
     }
 
+    /// Spec 409: transactional runtime keybinding reload. Invalid entries
+    /// leave the previous working map intact and surface the diagnostic.
+    pub fn applyKeybindingConfig(self: *App, entries: []const @import("../config/model.zig").KeybindingConfig) bool {
+        var candidate = keybind.Keymap{};
+        if (keybind.buildKeymapFromConfig(&candidate, entries)) |msg| {
+            self.status_message = msg;
+            return false;
+        }
+        self.keymap = candidate;
+        self.kb_accum.reset();
+        return true;
+    }
+
     pub fn init(allocator: std.mem.Allocator, port: u16) !App {
         var fuzzer_ctrl: ?*@import("../fuzzer/controller.zig").FuzzerController = null;
         if (allocator.create(@import("../fuzzer/controller.zig").FuzzerController)) |fc| {
@@ -183,6 +199,9 @@ pub const App = struct {
         errdefer if (rep_mgr) |m| m.deinit();
         if (rep_mgr) |m| m.cookie_jar = cookie_jar;
 
+        var initial_keymap = keybind.Keymap{};
+        _ = keybind.buildKeymapFromConfig(&initial_keymap, cfg.keybindings);
+
         return .{
             .allocator = allocator,
             .terminal = try Terminal.init(),
@@ -201,6 +220,8 @@ pub const App = struct {
             },
             .mode = .normal,
             .key_accum = .{},
+            .keymap = initial_keymap,
+            .kb_accum = .{},
             .dock = CommandDock.init(),
             .search_state = SearchState.init(allocator),
             .intercept_controller = null,
@@ -1395,6 +1416,7 @@ pub const App = struct {
                 self.scope.deinit();
                 self.scope = @import("../scope/mod.zig").Scope.initFromConfig(self.allocator, self.config.scope) catch @import("../scope/mod.zig").Scope.init(self.allocator);
                 self.decompression_cache.setCapacity(self.config.decompression.cache_bytes);
+                _ = self.applyKeybindingConfig(self.config.keybindings);
                 self.status_message = "Configuration reloaded";
             },
             .err => |msg| {
@@ -2915,6 +2937,217 @@ pub const App = struct {
         }
     }
 
+    fn currentKeybindContext(self: *App) keybind.Context {
+        if (self.mode == .action or self.mode == .command or self.mode == .search) return .dock;
+        if (self.active_tab == .settings) return .settings;
+        if (self.getNormalEditorTarget() != null) return .editor;
+        if (self.active_tab == .fuzzer) {
+            if (self.fuzzer_controller) |ctrl| {
+                if (ctrl.model.active_pane == .results) return .results;
+            }
+        }
+        return .history;
+    }
+
+    fn isLegacySendKey(key: KeyEvent) bool {
+        if (key.key == .enter and (key.modifiers.ctrl or key.modifiers.alt)) return true;
+        if (key.modifiers.ctrl and key.key == .char and (key.ch == 's' or key.ch == 'S')) return true;
+        return false;
+    }
+
+    fn handleKeybindSendOverride(self: *App, key: KeyEvent) bool {
+        if (self.keymap.len == 0) return false;
+        if (!isLegacySendKey(key)) return false;
+        const tok = keybind.tokenFromEvent(key) orelse return false;
+        const spec = keybind.KeySpec{ .tokens = .{ tok, .{} }, .len = 1 };
+        switch (self.keymap.resolve(.global, spec)) {
+            .action => |a| {
+                self.dispatchKeybindAction(.global, a);
+                return true;
+            },
+            .unbound => return true,
+            else => return false,
+        }
+    }
+
+    fn handleKeybindNormal(self: *App, key: KeyEvent) bool {
+        if (self.keymap.len == 0) return false;
+        if (self.mode != .normal and self.mode != .intercept) return false;
+        const tok = keybind.tokenFromEvent(key) orelse return false;
+        const now_ms = std.time.milliTimestamp();
+        self.kb_accum.push(tok, now_ms);
+        const ctx = self.currentKeybindContext();
+        const seq = self.kb_accum.spec();
+        switch (self.keymap.resolve(ctx, seq)) {
+            .pending => return true,
+            .action => |a| {
+                self.kb_accum.reset();
+                self.dispatchKeybindAction(ctx, a);
+                return true;
+            },
+            .unbound => {
+                self.kb_accum.reset();
+                return true;
+            },
+            .none => {
+                const had_multi = self.kb_accum.len > 1;
+                self.kb_accum.reset();
+                if (had_multi) {
+                    self.kb_accum.push(tok, now_ms);
+                    switch (self.keymap.resolve(ctx, self.kb_accum.spec())) {
+                        .pending => return true,
+                        .action => |a| {
+                            self.kb_accum.reset();
+                            self.dispatchKeybindAction(ctx, a);
+                            return true;
+                        },
+                        .unbound => {
+                            self.kb_accum.reset();
+                            return true;
+                        },
+                        .none => {
+                            self.kb_accum.reset();
+                            return false;
+                        },
+                    }
+                }
+                return false;
+            },
+        }
+    }
+
+    fn keybindToVim(id: keybind.ActionId) ?vim.Action {
+        return switch (id) {
+            .move_up => .move_up,
+            .move_down => .move_down,
+            .jump_top => .jump_top,
+            .jump_bottom => .jump_bottom,
+            .page_up, .scroll_page_up => .scroll_page_up,
+            .page_down, .scroll_page_down => .scroll_page_down,
+            .scroll_half_up => .scroll_half_up,
+            .scroll_half_down => .scroll_half_down,
+            .cycle_focus => .cycle_focus,
+            .cycle_focus_previous => .cycle_focus_previous,
+            .focus_left => .focus_left,
+            .focus_right => .focus_right,
+            .focus_up => .focus_up,
+            .focus_down => .focus_down,
+            .next_workspace => .next_workspace,
+            .previous_workspace => .previous_workspace,
+            .select_workspace_1 => .{ .select_workspace = 1 },
+            .select_workspace_2 => .{ .select_workspace = 2 },
+            .select_workspace_3 => .{ .select_workspace = 3 },
+            .select_workspace_4 => .{ .select_workspace = 4 },
+            .select_workspace_5 => .{ .select_workspace = 5 },
+            .select_workspace_6 => .{ .select_workspace = 6 },
+            .close_context => .close_context,
+            .quit => .quit,
+            .open_action_dock => .open_action_dock,
+            .open_command_dock => .open_command_dock,
+            .search_next => .search_next,
+            .search_prev => .search_prev,
+            .move_word_forward => .move_word_forward,
+            .move_word_backward => .move_word_backward,
+            .move_line_start => .move_line_start,
+            .move_first_non_whitespace => .move_first_non_whitespace,
+            .move_line_end => .move_line_end,
+            .enter_visual_char => .enter_visual_char,
+            .enter_visual_line => .enter_visual_line,
+            .toggle_intercept => .toggle_intercept,
+            .forward_held => .forward_held,
+            .drop_held => .drop_held,
+            .forward_all => .forward_all,
+            .edit_held => .edit_held,
+            .next_held => .next_held,
+            .previous_held => .previous_held,
+            .open_repeater => .open_repeater,
+            .repeater_send => .repeater_send,
+            .new_repeater_tab => .new_repeater_tab,
+            .close_repeater_tab => .close_repeater_tab,
+            .toggle_history => .toggle_history,
+            .next_repeater_instance => .next_repeater_instance,
+            .previous_repeater_instance => .previous_repeater_instance,
+            .yank => .yank_document,
+            else => null,
+        };
+    }
+
+    fn applyEditorKeybindAction(self: *App, ed: *@import("editor/mod.zig").Editor, id: keybind.ActionId) bool {
+        const vp_h: usize = if (self.terminal.rows > 6) self.terminal.rows - 6 else 1;
+        const vp_w: usize = if (self.terminal.cols > 4) self.terminal.cols - 4 else 1;
+        switch (id) {
+            .move_left => _ = ed.applyAction(.move_left, vp_h, vp_w) catch false,
+            .move_right => _ = ed.applyAction(.move_right, vp_h, vp_w) catch false,
+            .move_up => _ = ed.applyAction(.move_up, vp_h, vp_w) catch false,
+            .move_down => _ = ed.applyAction(.move_down, vp_h, vp_w) catch false,
+            .move_word_forward => _ = ed.applyAction(.move_word_forward, vp_h, vp_w) catch false,
+            .move_word_backward => _ = ed.applyAction(.move_word_backward, vp_h, vp_w) catch false,
+            .move_word_end => _ = ed.applyAction(.move_word_end, vp_h, vp_w) catch false,
+            .move_line_start => _ = ed.applyAction(.move_home, vp_h, vp_w) catch false,
+            .move_first_non_whitespace => _ = ed.applyAction(.move_first_non_whitespace, vp_h, vp_w) catch false,
+            .move_line_end => _ = ed.applyAction(.move_end, vp_h, vp_w) catch false,
+            .jump_top => _ = ed.applyAction(.move_top, vp_h, vp_w) catch false,
+            .jump_bottom => _ = ed.applyAction(.move_bottom, vp_h, vp_w) catch false,
+            .delete_char => {
+                _ = ed.applyAction(.delete, vp_h, vp_w) catch false;
+                ed.dirty = true;
+            },
+            .enter_insert => {
+                self.mode = .insert;
+                self.status_message = null;
+            },
+            .append_insert => {
+                _ = ed.applyAction(.move_right, vp_h, vp_w) catch false;
+                self.mode = .insert;
+                self.status_message = null;
+            },
+            .insert_line_start => {
+                _ = ed.applyAction(.move_first_non_whitespace, vp_h, vp_w) catch false;
+                self.mode = .insert;
+                self.status_message = null;
+            },
+            .append_line_end => {
+                _ = ed.applyAction(.move_end, vp_h, vp_w) catch false;
+                self.mode = .insert;
+                self.status_message = null;
+            },
+            .open_line_below => {
+                _ = ed.applyAction(.move_end, vp_h, vp_w) catch false;
+                _ = ed.applyAction(.{ .insert_codepoint = '\n' }, vp_h, vp_w) catch false;
+                ed.dirty = true;
+                self.mode = .insert;
+                self.status_message = null;
+            },
+            .open_line_above => {
+                _ = ed.applyAction(.move_home, vp_h, vp_w) catch false;
+                _ = ed.applyAction(.{ .insert_codepoint = '\n' }, vp_h, vp_w) catch false;
+                _ = ed.applyAction(.move_up, vp_h, vp_w) catch false;
+                ed.dirty = true;
+                self.mode = .insert;
+                self.status_message = null;
+            },
+            else => return false,
+        }
+        return true;
+    }
+
+    fn dispatchKeybindAction(self: *App, ctx: keybind.Context, id: keybind.ActionId) void {
+        if (ctx == .editor) {
+            if (self.getNormalEditorTarget()) |ed| {
+                if (self.applyEditorKeybindAction(ed, id)) return;
+            }
+        }
+        switch (id) {
+            .delete_char, .enter_insert, .append_insert, .insert_line_start, .append_line_end, .open_line_below, .open_line_above, .move_left, .move_right, .move_word_end => return,
+            .cycle_sort => {
+                if (self.fuzzer_controller) |ctrl| ctrl.cycleSort();
+                return;
+            },
+            else => {},
+        }
+        if (keybindToVim(id)) |va| self.performVimAction(va);
+    }
+
     pub fn dispatchAction(self: *App, action: vim.Action) void {
         const act_id: ?@import("command.zig").ActionId = switch (action) {
             .toggle_intercept => .intercept_toggle,
@@ -3342,6 +3575,16 @@ pub const App = struct {
             return;
         }
 
+        // Spec 409: user keybinding overlay (only active when [[keybindings]]
+        // entries exist; an empty config keeps the legacy path byte-identical).
+        if (self.keymap.len > 0) {
+            if (self.mode == .normal or self.mode == .intercept) {
+                if (self.handleKeybindNormal(key)) return;
+            } else if (self.handleKeybindSendOverride(key)) {
+                return;
+            }
+        }
+
         // Send gestures from any mode in Repeater (Spec 505 §5): Ctrl+Enter via
         // enhanced keyboard protocols, Alt+Enter (ESC CR), and Ctrl-S as the
         // documented legacy fallback.
@@ -3753,7 +3996,10 @@ pub const App = struct {
         // Routing in Normal mode via Vim FSM
         const now_ms = std.time.milliTimestamp();
         const action = vim.handleKey(self.mode, key, &self.key_accum, now_ms);
+        self.performVimAction(action);
+    }
 
+    fn performVimAction(self: *App, action: vim.Action) void {
         switch (action) {
             .yank_document => {
                 if (self.getActiveTextPane()) |pane| {
@@ -4432,6 +4678,7 @@ pub const App = struct {
             resp_badge,
             resp_override,
             &self.scope,
+            &self.keymap,
             self.getActionContext(),
             help_display,
             docs_display,

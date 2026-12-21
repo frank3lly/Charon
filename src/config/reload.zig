@@ -107,9 +107,10 @@ pub fn prepareReload(
                     candidate.deinit();
                     candidate = c;
                 },
-                .err => {
+                .err => |e| {
                     candidate.deinit();
-                    return .{ .err = "TOML syntax error in reload file" };
+                    const msg = std.fmt.allocPrint(allocator, "TOML error at {d}:{d}: {s}", .{ e.line, e.col, e.message }) catch "TOML syntax error in reload file";
+                    return .{ .err = msg };
                 },
             }
         }

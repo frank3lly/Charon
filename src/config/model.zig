@@ -316,6 +316,33 @@ pub const DecompressionConfig = struct {
     }
 };
 
+pub const KeybindingConfig = struct {
+    context: []u8,
+    key: []u8,
+    action: []u8,
+    /// Source line of the entry header / key assignment for diagnostics.
+    line: usize = 0,
+    key_line: usize = 0,
+
+    pub fn clone(self: *const KeybindingConfig, allocator: std.mem.Allocator) !KeybindingConfig {
+        const c = try allocator.dupe(u8, self.context);
+        errdefer allocator.free(c);
+        const k = try allocator.dupe(u8, self.key);
+        errdefer allocator.free(k);
+        const a = try allocator.dupe(u8, self.action);
+        return .{ .context = c, .key = k, .action = a, .line = self.line, .key_line = self.key_line };
+    }
+
+    pub fn deinit(self: *KeybindingConfig, allocator: std.mem.Allocator) void {
+        allocator.free(self.context);
+        allocator.free(self.key);
+        allocator.free(self.action);
+        self.context = &.{};
+        self.key = &.{};
+        self.action = &.{};
+    }
+};
+
 pub const CookiesConfig = struct {
     enabled: bool = true,
     max_cookies: u16 = 1024,
@@ -331,6 +358,20 @@ pub const CookiesConfig = struct {
     }
 };
 
+fn cloneKeybindings(allocator: std.mem.Allocator, entries: []const KeybindingConfig) ![]KeybindingConfig {
+    const out = try allocator.alloc(KeybindingConfig, entries.len);
+    var inited: usize = 0;
+    errdefer {
+        for (out[0..inited]) |*k| k.deinit(allocator);
+        allocator.free(out);
+    }
+    for (entries, 0..) |*e, i| {
+        out[i] = try e.clone(allocator);
+        inited += 1;
+    }
+    return out;
+}
+
 pub const Config = struct {
     allocator: std.mem.Allocator,
     proxy: ProxyConfig,
@@ -345,6 +386,7 @@ pub const Config = struct {
     clipboard: ClipboardConfig,
     decompression: DecompressionConfig = .{},
     cookies: CookiesConfig = .{},
+    keybindings: []KeybindingConfig = &.{},
 
     pub fn initDefault(allocator: std.mem.Allocator) !Config {
         const host = try allocator.dupe(u8, "127.0.0.1");
@@ -429,6 +471,7 @@ pub const Config = struct {
             },
             .decompression = .{},
             .cookies = .{},
+            .keybindings = try allocator.alloc(KeybindingConfig, 0),
         };
     }
 
@@ -447,6 +490,7 @@ pub const Config = struct {
             .clipboard = try self.clipboard.clone(allocator),
             .decompression = self.decompression.clone(),
             .cookies = self.cookies.clone(),
+            .keybindings = try cloneKeybindings(allocator, self.keybindings),
         };
     }
 
@@ -460,5 +504,8 @@ pub const Config = struct {
         self.clipboard.deinit(self.allocator);
         self.decompression.deinit(self.allocator);
         self.cookies.deinit(self.allocator);
+        for (self.keybindings) |*k| k.deinit(self.allocator);
+        self.allocator.free(self.keybindings);
+        self.keybindings = &.{};
     }
 };
