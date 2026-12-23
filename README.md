@@ -136,8 +136,6 @@ signing, smoke labels, and `gh release create`.
 | [`docs/install.md`](docs/install.md) | Install, verify, and trust-store CA walkthroughs |
 | [`docs/plugins.md`](docs/plugins.md) | Plugin ABI, trust model, example, review checklist |
 | [`CHANGELOG.md`](CHANGELOG.md) | Keep a Changelog release history |
-| [`specs/400_advanced_ecosystem/`](specs/400_advanced_ecosystem/400_advanced_ecosystem.md) | Stage 400 specifications + statuses |
-| [`specs/500_correction/`](specs/500_correction/500_correction.md) | Recovery plan and verification history |
 
 ## License
 

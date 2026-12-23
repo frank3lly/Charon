@@ -79,8 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Known limitations
 
-- Agent mode (Stage 600 control protocol/headless runtime) is specified in
-  `specs/600_agent_mode/` but is not part of this release.
+- Agent mode (Stage 600 control protocol/headless runtime) is planned but is not
+  part of this release.
 - Stage 500 design-fidelity items tracked in the private status dashboard
   remain: theme switching and `[ui.colors]` wiring, Dashboard/Settings depth,
   async DNS in the proxy loop, and the remaining transport size limit beyond
