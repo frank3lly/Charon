@@ -115,8 +115,4 @@ scratch/
 *.rej.*
 
 # Local-only working docs (kept on the machine, not in the repo)
-specs/commands.md
-specs/human.md
-specs/backlog.md
-specs/PRD.md
-specs/STATUS.md
+specs/
