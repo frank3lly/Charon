@@ -29,6 +29,7 @@ const keybind = @import("keybind.zig");
 const version_mod = @import("../version.zig");
 const repeater_diff = @import("views/repeater_diff.zig");
 const DiffPair = @import("../repeater/model.zig").RepeaterTab.DiffPair;
+const InterceptController = @import("../intercept/controller.zig").InterceptController;
 
 pub const ANSI = struct {
     pub const RESET = Theme.RESET;
@@ -132,6 +133,7 @@ pub fn renderFrame(
         null,
         false,
         null,
+        null,
     );
 }
 
@@ -179,6 +181,7 @@ pub fn renderFullFrame(
     docs_view: ?HelpOverlayDisplay,
     docs_open: bool,
     dock_cursor_col: ?usize,
+    intercept_controller: ?*const InterceptController,
 ) !void {
     // Hide cursor during render, then move to top-left
     try writer.writeAll("\x1b[?25l" ++ ANSI.CURSOR_HOME);
@@ -282,6 +285,7 @@ pub fn renderFullFrame(
             selected_idx,
             active_editor,
             response_header_badge,
+            intercept_controller,
         );
     } else {
         try renderFullProxyWorkspace(
@@ -293,6 +297,7 @@ pub fn renderFullFrame(
             selected_idx,
             active_editor,
             response_header_badge,
+            intercept_controller,
         );
     }
 
@@ -554,6 +559,26 @@ fn renderEditorLine(
     return printed_line;
 }
 
+fn formatHeldState(buf: []u8, remaining_ns: ?i128) []const u8 {
+    if (remaining_ns) |rem| {
+        const sec: i128 = std.time.ns_per_s;
+        const rem_sec: u64 = if (rem > 0)
+            @intCast(@divTrunc(rem + sec - 1, sec))
+        else
+            0;
+        if (rem_sec <= 10) {
+            return std.fmt.bufPrint(buf, "HELD {d}s", .{rem_sec}) catch "HELD";
+        }
+    }
+    return "HELD";
+}
+
+fn writeSurfaceBlank(writer: anytype, width: usize) !void {
+    try writer.writeAll(Theme.SURFACE);
+    try cells.spaces(writer, width);
+    try writer.writeAll(Theme.RESET);
+}
+
 /// Renders full 36/64 split Proxy workspace
 fn renderFullProxyWorkspace(
     writer: anytype,
@@ -564,7 +589,10 @@ fn renderFullProxyWorkspace(
     selected_idx: usize,
     active_editor: ?*const @import("editor/mod.zig").Editor,
     response_header_badge: ?[]const u8,
+    intercept_controller: ?*const InterceptController,
 ) !void {
+    _ = events;
+    _ = selected_idx;
     var split_cols: [2]Rect = undefined;
     computeLayout(workspace_rect, .{
         .direction = .vertical,
@@ -594,88 +622,107 @@ fn renderFullProxyWorkspace(
     const w_right = if (workspace_rect.width > w_left + 1) workspace_rect.width - w_left - 1 else 0;
     const h_top = panes[1].rect.height;
 
-    const selected_event: ?*const Event = if (events.len > 0 and selected_idx < events.len)
-        &events[selected_idx]
-    else
-        null;
+    const held_count: usize = if (intercept_controller) |ctrl| ctrl.heldCount() else 0;
+    const held_enabled: bool = if (intercept_controller) |ctrl| ctrl.enabled else false;
+    const selected_held_idx: ?usize = if (held_count > 0) blk: {
+        const raw_sel: usize = if (intercept_controller) |ctrl| ctrl.selected_queue_index else 0;
+        break :blk @min(raw_sel, held_count - 1);
+    } else null;
+    const now_ns = std.time.nanoTimestamp();
+    const selected_held: ?InterceptController.HeldRequestView = blk: {
+        const ctrl = intercept_controller orelse break :blk null;
+        const idx = selected_held_idx orelse break :blk null;
+        break :blk ctrl.heldAtAt(idx, now_ns);
+    };
+    const host_width = w_left -| 29;
 
     var y: u16 = 0;
     while (y < workspace_rect.height) : (y += 1) {
-        // --- Left Pane (History) ---
+        // --- Left Pane (Intercept Queue) ---
         if (y == 0) {
-            // History Header
             try writer.writeAll(Theme.SURFACE_RAISED);
             const focus_badge = if (panes[0].focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
             const focus_len: usize = if (panes[0].focused) 2 else 0;
 
-            var title_buf: [64]u8 = undefined;
-            const title_str = std.fmt.bufPrint(&title_buf, " 1 HISTORY  {s}{d} events{s}", .{
+            var title_buf: [96]u8 = undefined;
+            const title_str = std.fmt.bufPrint(&title_buf, " 1 INTERCEPT  {s}{d} held{s}", .{
                 Theme.FG_MUTED,
-                events.len,
+                held_count,
                 Theme.RESET ++ Theme.SURFACE_RAISED,
-            }) catch " 1 HISTORY";
+            }) catch " 1 INTERCEPT";
 
             try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD);
             try writer.writeAll(title_str);
 
-            const printed_left = 12 + std.fmt.count("{d}", .{events.len}) + 7;
+            var count_buf: [24]u8 = undefined;
+            const count_str = std.fmt.bufPrint(&count_buf, "{d}", .{held_count}) catch "0";
+            const printed_left = 14 + count_str.len + 5;
             if (w_left > printed_left + focus_len) {
                 const pad = w_left - printed_left - focus_len;
                 for (0..pad) |_| try writer.writeByte(' ');
             }
             try writer.writeAll(focus_badge);
-        } else if (y == 1) {
-            // History Table Header
-            try writer.writeAll(Theme.SURFACE ++ Theme.FG_MUTED);
-            const col_header = "   #   │ Method  │ Host                 │ Status ";
-            try cells.writePadded(writer, col_header, w_left);
-        } else {
-            // History Data Rows
-            const hist_row_idx = (y - 2) + panes[0].scroll_offset;
-            if (hist_row_idx < events.len) {
-                const ev = &events[hist_row_idx];
-                const is_selected = (hist_row_idx == selected_idx);
-                const row_bg = if (is_selected) Theme.SELECTION_BG else Theme.SURFACE;
-                const m_color = methodColor(ev.getMethod());
-                const s_color = ANSI.statusColor(ev.status);
-
-                var stat_buf: [8]u8 = undefined;
-                const stat_str = if (ev.status) |s|
-                    std.fmt.bufPrint(&stat_buf, "{d}", .{s}) catch "---"
-                else
-                    "---";
-
-                try writer.writeAll(row_bg);
-                try writer.print(" {s}{d:<5}{s}│ {s}", .{
-                    Theme.FG_TEXT,
-                    ev.id,
-                    Theme.RESET ++ row_bg,
-                    m_color,
-                });
-                try cells.writePadded(writer, ev.getMethod(), 7);
-                try writer.writeAll(Theme.RESET ++ row_bg ++ " │ " ++ Theme.FG_TEXT);
-                const host_width = w_left -| 27;
-                var host_buf: [192]u8 = undefined;
-                const badge_str = ev.h2BadgeLabel();
-                const host_text = if (badge_str.len > 0)
-                    (std.fmt.bufPrint(&host_buf, "{s} {s}", .{ badge_str, ev.getHost() }) catch ev.getHost())
-                else
-                    ev.getHost();
-                try cells.writePadded(writer, host_text, host_width);
+        } else if (held_count == 0) {
+            const msg: ?[]const u8 = if (!held_enabled) switch (y) {
+                1 => "  Interception is off.",
+                2 => "  Requests pass through without stopping.",
+                3 => "  Press /intercept to hold matching requests here.",
+                else => null,
+            } else if (y == 1)
+                "  Interception is on — waiting for the first matching request."
+            else
+                null;
+            if (msg) |m| {
+                try writer.writeAll(Theme.SURFACE ++ Theme.FG_MUTED);
+                const used = try cells.writeClipped(writer, m, w_left);
                 try writer.writeAll(Theme.RESET);
-                try writer.writeAll(row_bg);
-                try writer.writeAll(" │ ");
-                try writer.writeAll(s_color);
-                try cells.writePadded(writer, stat_str, 6);
-                try writer.writeAll(Theme.RESET ++ row_bg);
+                if (w_left > used) try cells.spaces(writer, w_left - used);
+            } else {
+                try writeSurfaceBlank(writer, w_left);
+            }
+        } else if (y == 1) {
+            // Queue table header, aligned with the held row geometry.
+            try writer.writeAll(Theme.SURFACE ++ Theme.FG_MUTED);
+            try writer.writeAll("   #  │ METHOD  │ HOST");
+            if (host_width > 3) try cells.spaces(writer, host_width - 3);
+            try writer.writeAll("│ STATE");
+            const printed_hdr = 26 + host_width;
+            if (w_left > printed_hdr) try cells.spaces(writer, w_left - printed_hdr);
+            try writer.writeAll(Theme.RESET);
+        } else {
+            const row_idx = @as(usize, y - 2) + panes[0].scroll_offset;
+            if (row_idx < held_count) {
+                if (intercept_controller) |ctrl| {
+                    if (ctrl.heldAtAt(row_idx, now_ns)) |held| {
+                        const is_selected = (selected_held_idx != null and row_idx == selected_held_idx.?);
+                        const row_bg = if (is_selected) Theme.SELECTION_BG else Theme.SURFACE;
+                        const m_color = methodColor(held.method);
+                        var state_buf: [24]u8 = undefined;
+                        const state_label = formatHeldState(&state_buf, held.remaining_ns);
 
-                const printed = 27 + host_width;
-                if (w_left > printed) {
-                    for (0..(w_left - printed)) |_| try writer.writeByte(' ');
+                        try writer.writeAll(row_bg);
+                        try writer.print(" {s}{d:<5}{s}│ {s}", .{
+                            Theme.FG_TEXT,
+                            row_idx + 1,
+                            Theme.RESET ++ row_bg,
+                            m_color,
+                        });
+                        try cells.writePadded(writer, held.method, 7);
+                        try writer.writeAll(Theme.RESET ++ row_bg ++ " │ " ++ Theme.FG_TEXT);
+                        try cells.writePadded(writer, held.host, host_width);
+                        try writer.writeAll(Theme.RESET ++ row_bg ++ " │ " ++ Theme.FG_WARNING);
+                        try cells.writePadded(writer, state_label, 8);
+                        try writer.writeAll(Theme.RESET ++ row_bg);
+                        const printed = 29 + host_width;
+                        if (w_left > printed) try cells.spaces(writer, w_left - printed);
+                    } else {
+                        try writeSurfaceBlank(writer, w_left);
+                    }
+                } else {
+                    try writeSurfaceBlank(writer, w_left);
                 }
             } else {
-                try writer.writeAll(Theme.SURFACE);
-                for (0..w_left) |_| try writer.writeByte(' ');
+                try writeSurfaceBlank(writer, w_left);
             }
         }
 
@@ -693,7 +740,7 @@ fn renderFullProxyWorkspace(
                 const focus_badge = if (panes[1].focused) Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED else "";
                 const focus_len: usize = if (panes[1].focused) 2 else 0;
 
-                const edit_state = if (active_editor != null)
+                const edit_state = if (active_editor != null and selected_held != null)
                     (if (active_editor.?.dirty) "Editable · Modified " else "Editable · Raw ")
                 else
                     "Raw ";
@@ -717,36 +764,40 @@ fn renderFullProxyWorkspace(
                 const req_line = y - 1;
                 var printed_line: usize = 0;
 
-                if (active_editor) |ed| {
-                    printed_line = try renderEditorLine(writer, ed, req_line, w_right);
-                } else if (selected_event) |ev| {
-                    if (req_line == 0) {
-                        const m_color = methodColor(ev.getMethod());
+                if (selected_held) |held| {
+                    if (active_editor) |ed| {
+                        printed_line = try renderEditorLine(writer, ed, req_line, w_right);
+                    } else if (req_line == 0) {
+                        const m_color = methodColor(held.method);
                         try writer.print(" {s}{s}{s} {s}", .{
                             m_color,
-                            ev.getMethod(),
+                            held.method,
                             Theme.RESET ++ Theme.SURFACE,
                             Theme.FG_TEXT_STRONG,
                         });
-                        const prefix_width = 1 + cells.width(ev.getMethod()) + 1;
+                        const prefix_width = 1 + cells.width(held.method) + 1;
                         const suffix = " HTTP/1.1";
                         const path_width = w_right -| prefix_width -| suffix.len;
-                        const used_path = try cells.writeClipped(writer, ev.getPath(), path_width);
+                        const used_path = try cells.writeClipped(writer, held.path, path_width);
                         try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
-                        if (w_right >= prefix_width + used_path + suffix.len) try writer.writeAll(suffix);
-                        printed_line = prefix_width + used_path + suffix.len;
+                        if (w_right >= prefix_width + used_path + suffix.len) {
+                            try writer.writeAll(suffix);
+                            printed_line = prefix_width + used_path + suffix.len;
+                        } else {
+                            printed_line = prefix_width + used_path;
+                        }
                     } else if (req_line == 1) {
                         try writer.print(" {s}Host:{s} ", .{ Theme.FG_SYNTAX_KEY, Theme.RESET ++ Theme.SURFACE ++ Theme.FG_TEXT });
-                        const host_width = w_right -| 7;
-                        const used_host = try cells.writeClipped(writer, ev.getHost(), host_width);
+                        const host_w = w_right -| 7;
+                        const used_host = try cells.writeClipped(writer, held.host, host_w);
                         printed_line = 7 + used_host;
                     } else if (req_line == 2) {
                         const ua = " User-Agent: " ++ version_mod.user_agent_token;
                         try writer.print(" {s}User-Agent:{s} {s}", .{ Theme.FG_SYNTAX_KEY, Theme.RESET ++ Theme.SURFACE ++ Theme.FG_TEXT, version_mod.user_agent_token });
                         printed_line = ua.len;
-                    } else if (req_line == 3 and ev.req_body_len > 0) {
-                        try writer.print(" {s}Content-Length:{s} {d}", .{ Theme.FG_SYNTAX_KEY, Theme.RESET ++ Theme.SURFACE ++ Theme.FG_TEXT, ev.req_body_len });
-                        printed_line = 17 + std.fmt.count("{d}", .{ev.req_body_len});
+                    } else if (req_line == 3 and held.req_body_len > 0) {
+                        try writer.print(" {s}Content-Length:{s} {d}", .{ Theme.FG_SYNTAX_KEY, Theme.RESET ++ Theme.SURFACE ++ Theme.FG_TEXT, held.req_body_len });
+                        printed_line = 17 + std.fmt.count("{d}", .{held.req_body_len});
                     }
                 }
 
@@ -785,20 +836,11 @@ fn renderFullProxyWorkspace(
                 const res_line = y - h_top - 1;
                 var printed_line: usize = 0;
 
-                if (selected_event) |ev| {
-                    if (res_line == 0) {
-                        const s_color = ANSI.statusColor(ev.status);
-                        var stat_buf: [8]u8 = undefined;
-                        const stat_str = if (ev.status) |s|
-                            std.fmt.bufPrint(&stat_buf, "{d}", .{s}) catch "---"
-                        else
-                            "---";
-                        try writer.print(" HTTP/1.1 {s}{s}{s}", .{ s_color, stat_str, Theme.RESET ++ Theme.SURFACE });
-                        printed_line = 10 + stat_str.len;
-                    } else if (res_line == 1 and ev.res_body_len > 0) {
-                        try writer.print(" {s}Content-Length:{s} {d}", .{ Theme.FG_SYNTAX_KEY, Theme.RESET ++ Theme.SURFACE ++ Theme.FG_TEXT, ev.res_body_len });
-                        printed_line = 17 + std.fmt.count("{d}", .{ev.res_body_len});
-                    }
+                if (selected_held != null and res_line == 0) {
+                    const msg = "  Held — no response yet. /forward to send it upstream.";
+                    try writer.writeAll(Theme.FG_MUTED);
+                    printed_line = try cells.writeClipped(writer, msg, w_right);
+                    try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
                 }
 
                 if (w_right > printed_line) {
@@ -821,7 +863,10 @@ fn renderCompactProxyWorkspace(
     selected_idx: usize,
     active_editor: ?*const @import("editor/mod.zig").Editor,
     response_header_badge: ?[]const u8,
+    intercept_controller: ?*const InterceptController,
 ) !void {
+    _ = events;
+    _ = selected_idx;
     const active_pane = focus_ring.active();
     panes[0].rect = workspace_rect;
     panes[0].focused = (active_pane == .history);
@@ -836,63 +881,99 @@ fn renderCompactProxyWorkspace(
     panes[2].visible = (active_pane == .response);
 
     const w = workspace_rect.width;
-    const selected_event: ?*const Event = if (events.len > 0 and selected_idx < events.len)
-        &events[selected_idx]
-    else
-        null;
+    const held_count: usize = if (intercept_controller) |ctrl| ctrl.heldCount() else 0;
+    const held_enabled: bool = if (intercept_controller) |ctrl| ctrl.enabled else false;
+    const selected_held_idx: ?usize = if (held_count > 0) blk: {
+        const raw_sel: usize = if (intercept_controller) |ctrl| ctrl.selected_queue_index else 0;
+        break :blk @min(raw_sel, held_count - 1);
+    } else null;
+    const now_ns = std.time.nanoTimestamp();
+    const selected_held: ?InterceptController.HeldRequestView = blk: {
+        const ctrl = intercept_controller orelse break :blk null;
+        const idx = selected_held_idx orelse break :blk null;
+        break :blk ctrl.heldAtAt(idx, now_ns);
+    };
 
     var y: u16 = 0;
     while (y < workspace_rect.height) : (y += 1) {
         if (active_pane == .history) {
             if (y == 0) {
                 try writer.writeAll(Theme.SURFACE_RAISED);
-                try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 1 HISTORY " ++ Theme.RESET ++ Theme.SURFACE_RAISED);
-                var ev_count_buf: [32]u8 = undefined;
-                const count_str = std.fmt.bufPrint(&ev_count_buf, "{d} events ", .{events.len}) catch "";
+                try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD ++ " 1 INTERCEPT  " ++ Theme.RESET ++ Theme.SURFACE_RAISED);
+                var count_buf: [24]u8 = undefined;
+                const count_str = std.fmt.bufPrint(&count_buf, "{d}", .{held_count}) catch "0";
+                var held_buf: [32]u8 = undefined;
+                const held_text = std.fmt.bufPrint(&held_buf, "{s} held ", .{count_str}) catch "0 held ";
                 try writer.writeAll(Theme.FG_MUTED);
-                try writer.writeAll(count_str);
+                try writer.writeAll(held_text);
                 try writer.writeAll(Theme.RESET ++ Theme.SURFACE_RAISED);
                 const focus_badge = Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ "▸ " ++ Theme.RESET ++ Theme.SURFACE_RAISED;
-                const printed = 11 + count_str.len;
+                const printed = 14 + held_text.len;
                 if (w > printed + 2) {
                     for (0..(w - printed - 2)) |_| try writer.writeByte(' ');
                 }
                 try writer.writeAll(focus_badge);
+            } else if (held_count == 0) {
+                const msg: ?[]const u8 = if (!held_enabled) switch (y) {
+                    1 => "  Interception is off.",
+                    2 => "  Requests pass through without stopping.",
+                    3 => "  Press /intercept to hold matching requests here.",
+                    else => null,
+                } else if (y == 1)
+                    "  Interception is on — waiting for the first matching request."
+                else
+                    null;
+                if (msg) |m| {
+                    try writer.writeAll(Theme.SURFACE ++ Theme.FG_MUTED);
+                    const used = try cells.writeClipped(writer, m, w);
+                    try writer.writeAll(Theme.RESET);
+                    if (w > used) try cells.spaces(writer, w - used);
+                } else {
+                    try writeSurfaceBlank(writer, w);
+                }
             } else if (y == 1) {
                 try writer.writeAll(Theme.SURFACE ++ Theme.FG_MUTED);
-                const hdr = "   #   │ Method  │ Host                           │ Status ";
+                const hdr = "   #   │ METHOD  │ HOST                           │ STATE  ";
                 try cells.writePadded(writer, hdr, w);
+                try writer.writeAll(Theme.RESET);
             } else {
-                const hist_idx = (y - 2) + panes[0].scroll_offset;
-                if (hist_idx < events.len) {
-                    const ev = &events[hist_idx];
-                    const is_sel = (hist_idx == selected_idx);
-                    const row_bg = if (is_sel) Theme.SELECTION_BG else Theme.SURFACE;
-                    try writer.writeAll(row_bg);
-                    var stat_buf: [8]u8 = undefined;
-                    const stat_str = if (ev.status) |s| std.fmt.bufPrint(&stat_buf, "{d}", .{s}) catch "---" else "---";
-                    try writer.print(" {d:<5} │ ", .{ev.id});
-                    try cells.writePadded(writer, ev.getMethod(), 7);
-                    try writer.writeAll(" │ ");
-                    var host_buf: [192]u8 = undefined;
-                    const badge_str = ev.h2BadgeLabel();
-                    const host_text = if (badge_str.len > 0)
-                        (std.fmt.bufPrint(&host_buf, "{s} {s}", .{ badge_str, ev.getHost() }) catch ev.getHost())
-                    else
-                        ev.getHost();
-                    try cells.writePadded(writer, host_text, 30);
-                    try writer.writeAll(" │ ");
-                    try cells.writePadded(writer, stat_str, 6);
-                    const printed = 1 + 5 + 3 + 7 + 3 + 30 + 3 + 6;
-                    if (w > printed) for (0..(w - printed)) |_| try writer.writeByte(' ');
+                const row_idx = @as(usize, y - 2) + panes[0].scroll_offset;
+                if (row_idx < held_count) {
+                    if (intercept_controller) |ctrl| {
+                        if (ctrl.heldAtAt(row_idx, now_ns)) |held| {
+                            const is_sel = (selected_held_idx != null and row_idx == selected_held_idx.?);
+                            const row_bg = if (is_sel) Theme.SELECTION_BG else Theme.SURFACE;
+                            const m_color = methodColor(held.method);
+                            var state_buf: [24]u8 = undefined;
+                            const state_label = formatHeldState(&state_buf, held.remaining_ns);
+                            try writer.writeAll(row_bg);
+                            try writer.print(" {s}{d:<5}{s} │ ", .{
+                                Theme.FG_TEXT,
+                                row_idx + 1,
+                                Theme.RESET ++ row_bg,
+                            });
+                            try writer.writeAll(m_color);
+                            try cells.writePadded(writer, held.method, 7);
+                            try writer.writeAll(Theme.RESET ++ row_bg ++ " │ " ++ Theme.FG_TEXT);
+                            try cells.writePadded(writer, held.host, 30);
+                            try writer.writeAll(Theme.RESET ++ row_bg ++ " │ " ++ Theme.FG_WARNING);
+                            try cells.writePadded(writer, state_label, 8);
+                            try writer.writeAll(Theme.RESET ++ row_bg);
+                            const printed = 1 + 5 + 3 + 7 + 3 + 30 + 3 + 8;
+                            if (w > printed) try cells.spaces(writer, w - printed);
+                        } else {
+                            try writeSurfaceBlank(writer, w);
+                        }
+                    } else {
+                        try writeSurfaceBlank(writer, w);
+                    }
                 } else {
-                    try writer.writeAll(Theme.SURFACE);
-                    for (0..w) |_| try writer.writeByte(' ');
+                    try writeSurfaceBlank(writer, w);
                 }
             }
         } else if (active_pane == .request) {
             if (y == 0) {
-                const edit_state = if (active_editor != null)
+                const edit_state = if (active_editor != null and selected_held != null)
                     (if (active_editor.?.dirty) "Editable · Modified " else "Editable · Raw ")
                 else
                     "Raw ";
@@ -913,24 +994,34 @@ fn renderCompactProxyWorkspace(
                 try writer.writeAll(Theme.SURFACE);
                 const line = y - 1;
                 var printed: usize = 0;
-                if (active_editor) |ed| {
-                    printed = try renderEditorLine(writer, ed, line, w);
-                } else if (selected_event) |ev| {
-                    if (line == 0) {
+                if (selected_held) |held| {
+                    if (active_editor) |ed| {
+                        printed = try renderEditorLine(writer, ed, line, w);
+                    } else if (line == 0) {
                         try writer.writeByte(' ');
-                        try cells.writePadded(writer, ev.getMethod(), @min(16, w -| 1));
-                        printed = 1 + @min(16, w -| 1);
+                        const mw = @min(16, w -| 1);
+                        try writer.writeAll(methodColor(held.method));
+                        try cells.writePadded(writer, held.method, mw);
+                        try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
+                        printed = 1 + mw;
                         if (w > printed) {
                             try writer.writeByte(' ');
                             printed += 1;
-                            printed += try cells.writeClipped(writer, ev.getPath(), w - printed);
+                            printed += try cells.writeClipped(writer, held.path, w - printed);
                         }
                     } else if (line == 1) {
-                        try writer.writeAll(" Host: ");
-                        printed = 7 + try cells.writeClipped(writer, ev.getHost(), w -| 7);
+                        try writer.writeAll(Theme.FG_SYNTAX_KEY ++ " Host: " ++ Theme.RESET ++ Theme.SURFACE ++ Theme.FG_TEXT);
+                        printed = 7 + try cells.writeClipped(writer, held.host, w -| 7);
                     } else if (line == 2) {
-                        try writer.writeAll(" " ++ "User-Agent: " ++ version_mod.user_agent_token);
+                        try writer.writeAll(Theme.FG_SYNTAX_KEY ++ " User-Agent: " ++ Theme.RESET ++ Theme.SURFACE ++ Theme.FG_TEXT ++ version_mod.user_agent_token);
                         printed = " User-Agent: ".len + version_mod.user_agent_token.len;
+                    } else if (line == 3 and held.req_body_len > 0) {
+                        var cl_buf: [64]u8 = undefined;
+                        const cl = std.fmt.bufPrint(&cl_buf, " Content-Length: {d}", .{held.req_body_len}) catch " Content-Length: 0";
+                        try writer.writeAll(Theme.FG_SYNTAX_KEY);
+                        try writer.writeAll(cl);
+                        try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
+                        printed = cl.len;
                     }
                 }
                 if (w > printed) for (0..(w - printed)) |_| try writer.writeByte(' ');
@@ -957,16 +1048,11 @@ fn renderCompactProxyWorkspace(
                 try writer.writeAll(Theme.SURFACE);
                 const line = y - 1;
                 var printed: usize = 0;
-                if (selected_event) |ev| {
-                    if (line == 0) {
-                        var stat_buf: [8]u8 = undefined;
-                        const stat_str = if (ev.status) |s| std.fmt.bufPrint(&stat_buf, "{d}", .{s}) catch "---" else "---";
-                        try writer.print(" HTTP/1.1 {s}", .{stat_str});
-                        printed = 10 + stat_str.len;
-                    } else if (line == 1 and ev.res_body_len > 0) {
-                        try writer.print(" Content-Length: {d}", .{ev.res_body_len});
-                        printed = 17 + std.fmt.count("{d}", .{ev.res_body_len});
-                    }
+                if (selected_held != null and line == 0) {
+                    const msg = "  Held — no response yet. /forward to send it upstream.";
+                    try writer.writeAll(Theme.FG_MUTED);
+                    printed = try cells.writeClipped(writer, msg, w);
+                    try writer.writeAll(Theme.RESET ++ Theme.SURFACE);
                 }
                 if (w > printed) for (0..(w - printed)) |_| try writer.writeByte(' ');
             }
@@ -975,6 +1061,7 @@ fn renderCompactProxyWorkspace(
         try writer.writeAll(Theme.RESET ++ "\r\n");
     }
 }
+
 fn renderSettingsWorkspace(
     writer: anytype,
     rect: Rect,

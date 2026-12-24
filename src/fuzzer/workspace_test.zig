@@ -150,6 +150,7 @@ test "AC3: Undersized rendering threshold checks" {
         null,
         false,
         null,
+        null,
     );
 
     const out = fbs.getWritten();
@@ -292,16 +293,21 @@ test "AC6: Proxy 'f' key context dispatch vs held request" {
     try app.events.append(ev);
     app.selected_index = 0;
 
-    // Case A: No held request -> 'f' opens Fuzzer
+    var ic = try @import("../intercept/controller.zig").InterceptController.init(testing.allocator, .{});
+    defer ic.deinit();
+    app.intercept_controller = &ic;
+
+    // Case A: the queue list's `f` is forward-or-report only. With no held
+    // request it reports "No intercepted request" and never opens the Fuzzer;
+    // the events-era remap was removed from the queue view.
     app.active_tab = .proxy;
     app.dispatchAction(.forward_held);
-    try testing.expectEqual(@as(@import("../tui/tab_bar.zig").Tab, .fuzzer), app.active_tab);
+    try testing.expectEqual(@as(@import("../tui/tab_bar.zig").Tab, .proxy), app.active_tab);
+    try testing.expectEqualStrings("No intercepted request", app.status_message.?);
 
     // Case B: Intercept held request exists -> 'f' forwards held, stays in proxy
     app.active_tab = .proxy;
     app.focus_ring.set(.request);
-    var ic = try @import("../intercept/controller.zig").InterceptController.init(testing.allocator, .{});
-    defer ic.deinit();
     const owned_req = try @import("../http/owned_request.zig").OwnedRequest.init(testing.allocator, 1, 1, .http, "test.local", 80, raw_req);
     _ = ic.queue.push(.{
         .request = owned_req,
@@ -310,7 +316,6 @@ test "AC6: Proxy 'f' key context dispatch vs held request" {
         .deadline_ns = null,
         .original_event = @import("../event/event.zig").Event.init(),
     });
-    app.intercept_controller = &ic;
 
     app.dispatchAction(.forward_held);
     // Did NOT transition to Fuzzer; remained on proxy

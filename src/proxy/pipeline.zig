@@ -1039,6 +1039,7 @@ pub fn processConnection(
                 .ok => {},
                 .evicted => |evicted| {
                     ctrl.resolveEntry(evicted, .overflow, listener, session_store, event_ring);
+                    ctrl.clampSelection();
                 },
             }
 

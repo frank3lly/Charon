@@ -294,9 +294,7 @@ pub const InterceptController = struct {
         event_ring: anytype,
     ) bool {
         if (self.queue.len == 0) return false;
-        if (self.selected_queue_index >= self.queue.len) {
-            self.selected_queue_index = 0;
-        }
+        self.clampSelection();
 
         const held_ptr = self.queue.peek(self.selected_queue_index) orelse return false;
         const exchange_id = held_ptr.request.exchange_id;
@@ -304,9 +302,7 @@ pub const InterceptController = struct {
 
         self.resolveEntryWithPrepared(entry, prepared, .forward, listener, session_store, event_ring);
 
-        if (self.selected_queue_index >= self.queue.len and self.queue.len > 0) {
-            self.selected_queue_index = self.queue.len - 1;
-        }
+        self.clampSelection();
         return true;
     }
 
@@ -317,9 +313,7 @@ pub const InterceptController = struct {
         event_ring: anytype,
     ) bool {
         if (self.queue.len == 0) return false;
-        if (self.selected_queue_index >= self.queue.len) {
-            self.selected_queue_index = 0;
-        }
+        self.clampSelection();
 
         const held_ptr = self.queue.peek(self.selected_queue_index) orelse return false;
         const exchange_id = held_ptr.request.exchange_id;
@@ -327,9 +321,7 @@ pub const InterceptController = struct {
 
         self.resolveEntry(entry, .drop, listener, session_store, event_ring);
 
-        if (self.selected_queue_index >= self.queue.len and self.queue.len > 0) {
-            self.selected_queue_index = self.queue.len - 1;
-        }
+        self.clampSelection();
         return true;
     }
 
@@ -385,15 +377,13 @@ pub const InterceptController = struct {
             break;
         }
 
-        if (self.selected_queue_index >= self.queue.len and self.queue.len > 0) {
-            self.selected_queue_index = self.queue.len - 1;
-        }
+        self.clampSelection();
         return count;
     }
 
     pub fn getRemainingTimeoutSeconds(self: *const InterceptController, now_ns: i128) ?u64 {
         if (self.queue.len == 0) return null;
-        const idx = if (self.selected_queue_index < self.queue.len) self.selected_queue_index else 0;
+        const idx = @min(self.selected_queue_index, self.queue.len - 1);
         const entry = self.queue.peek(idx) orelse return null;
         const dl = entry.deadline_ns orelse return null;
         if (dl > now_ns) {
@@ -403,4 +393,96 @@ pub const InterceptController = struct {
             return 0;
         }
     }
+
+    /// Read-only view of one held queue entry for TUI rendering.
+    pub const HeldRequestView = struct {
+        exchange_id: u64,
+        method: []const u8,
+        host: []const u8,
+        path: []const u8,
+        req_body_len: u64,
+        remaining_ns: ?i128,
+    };
+
+    pub fn heldCount(self: *const InterceptController) usize {
+        return self.queue.len;
+    }
+
+    pub fn heldAt(self: *const InterceptController, index: usize) ?HeldRequestView {
+        return self.heldAtAt(index, std.time.nanoTimestamp());
+    }
+
+    pub fn heldAtAt(self: *const InterceptController, index: usize, now_ns: i128) ?HeldRequestView {
+        const entry = self.queue.peek(index) orelse return null;
+        const remaining: ?i128 = if (entry.deadline_ns) |dl| dl - now_ns else null;
+        return .{
+            .exchange_id = entry.request.exchange_id,
+            .method = entry.original_event.getMethod(),
+            .host = entry.original_event.getHost(),
+            .path = entry.original_event.getPath(),
+            .req_body_len = entry.original_event.req_body_len,
+            .remaining_ns = remaining,
+        };
+    }
+
+    /// Remove the held request owned by a client connection that went away,
+    /// reporting the failed exchange through the normal resolution path.
+    pub fn removeDisconnectedByConnectionId(
+        self: *InterceptController,
+        connection_id: u64,
+        listener: anytype,
+        session_store: ?*SessionStore,
+        event_ring: anytype,
+    ) bool {
+        var removed_any = false;
+        while (true) {
+            var exchange_id: ?u64 = null;
+            var i: usize = 0;
+            while (i < self.queue.len) : (i += 1) {
+                const entry = self.queue.peek(i) orelse break;
+                if (entry.request.connection_id == connection_id) {
+                    exchange_id = entry.request.exchange_id;
+                    break;
+                }
+            }
+            const ex_id = exchange_id orelse break;
+            const entry = self.queue.removeByExchangeId(ex_id) orelse break;
+            self.resolveEntry(entry, .disconnect, listener, session_store, event_ring);
+            removed_any = true;
+        }
+        if (removed_any) self.clampSelection();
+        return removed_any;
+    }
+
+    /// Keeps the selected queue position inside the live queue after any shrink.
+    pub fn clampSelection(self: *InterceptController) void {
+        if (self.queue.len == 0) {
+            self.selected_queue_index = 0;
+        } else if (self.selected_queue_index >= self.queue.len) {
+            self.selected_queue_index = self.queue.len - 1;
+        }
+    }
 };
+
+/// Connects the listener's peer-disconnect hook to the intercept queue.
+pub fn DisconnectBridge(comptime EventRing: type) type {
+    return struct {
+        const Self = @This();
+
+        controller: *InterceptController,
+        listener: *@import("../net/listener.zig").TcpListener,
+        session_store: ?*SessionStore,
+        event_ring: *EventRing,
+
+        pub fn onDisconnect(ctx: ?*anyopaque, connection_id: u64) void {
+            const raw = ctx orelse return;
+            const self: *Self = @ptrCast(@alignCast(raw));
+            _ = self.controller.removeDisconnectedByConnectionId(
+                connection_id,
+                self.listener,
+                self.session_store,
+                self.event_ring,
+            );
+        }
+    };
+}

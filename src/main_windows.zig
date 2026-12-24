@@ -95,6 +95,16 @@ pub fn main() !void {
     coord.listener_bound = true;
     try listener.start();
 
+    const HeldDisconnect = Charon.intercept.DisconnectBridge(RB);
+    var held_disconnect = HeldDisconnect{
+        .controller = &intercept_controller,
+        .listener = &listener,
+        .session_store = &session_store,
+        .event_ring = event_ring,
+    };
+    listener.held_disconnect_cb = &HeldDisconnect.onDisconnect;
+    listener.held_disconnect_ctx = &held_disconnect;
+
     var terminal = try Charon.tui.terminal.Terminal.init();
     terminal.enableRawMode() catch |err| {
         std.log.err("Console setup failed: {s}", .{@errorName(err)});

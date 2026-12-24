@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const sys = @import("sys.zig");
 const Connection = @import("connection.zig").Connection;
 const ConnectionState = @import("connection.zig").ConnectionState;
@@ -29,6 +30,9 @@ pub const TcpListener = struct {
     next_connection_id: u64,
     running: bool,
     ready_buf: [256]ReadyEvent = undefined,
+    /// Invoked when a parked intercepted client disappears before resolution.
+    held_disconnect_cb: ?*const fn (ctx: ?*anyopaque, connection_id: u64) void = null,
+    held_disconnect_ctx: ?*anyopaque = null,
 
     pub fn init(allocator: std.mem.Allocator, config: ListenerConfig) !TcpListener {
         const connections = try allocator.alloc(Connection, config.max_connections);
@@ -267,7 +271,13 @@ pub const TcpListener = struct {
         if (self.event_loop != null and sys.isValid(conn.client_fd)) {
             const slot = self.findSlotIndex(conn) orelse return;
             const token = makeToken(.proxy_connection, 1, @intCast(slot));
-            try self.event_loop.?.modify(conn.client_fd, token, .{ .read = false, .write = false });
+            // kqueue only reports EOF while EVFILT_READ is enabled. epoll
+            // keeps delivering HUP/RDHUP/ERR with read interest disabled.
+            const watch_eof = switch (builtin.os.tag) {
+                .macos, .freebsd, .netbsd, .openbsd, .dragonfly => true,
+                else => false,
+            };
+            try self.event_loop.?.modify(conn.client_fd, token, .{ .read = watch_eof, .write = false });
         }
     }
 
@@ -296,6 +306,28 @@ pub const TcpListener = struct {
     }
 
     fn handleConnectionEvent(self: *TcpListener, conn: *Connection, ev: ReadyEvent) void {
+        // A parked intercept connection is not being read, but a peer close
+        // must still release its held request from the queue.
+        if (conn.state == .intercepted_request) {
+            var disconnected = ev.hangup or ev.error_ready;
+            if (ev.readable and !disconnected) {
+                var probe: [1]u8 = undefined;
+                const probe_res = sys.peek(conn.client_fd, &probe);
+                if (probe_res) |n| {
+                    if (n == 0) disconnected = true;
+                } else |err| switch (err) {
+                    error.WouldBlock => {},
+                    else => disconnected = true,
+                }
+            }
+            if (disconnected) {
+                if (self.held_disconnect_cb) |cb| cb(self.held_disconnect_ctx, conn.id);
+                conn.state = .closing;
+                self.closeConnection(conn);
+            }
+            return;
+        }
+
         // Process readable data BEFORE checking hangup/error flags.
         // When a peer sends final bytes and closes, both readable and hangup may be set.
         if (ev.readable) {

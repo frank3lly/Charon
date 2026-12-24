@@ -129,6 +129,16 @@ fn mainPosix() !void {
     coord.listener_bound = true;
     try listener.start();
 
+    const HeldDisconnect = Charon.intercept.DisconnectBridge(RB);
+    var held_disconnect = HeldDisconnect{
+        .controller = &intercept_controller,
+        .listener = &listener,
+        .session_store = &session_store,
+        .event_ring = event_ring,
+    };
+    listener.held_disconnect_cb = &HeldDisconnect.onDisconnect;
+    listener.held_disconnect_ctx = &held_disconnect;
+
     // 6. Initialize TUI
     var tui_app = try Charon.tui.App.init(allocator, loaded.config.proxy.port);
     try tui_app.terminal.enableRawMode();
@@ -257,6 +267,9 @@ fn mainPosix() !void {
                         listener = new_listener;
                         coord.listener = &listener;
                         tui_app.listener = &listener;
+                        held_disconnect.listener = &listener;
+                        listener.held_disconnect_cb = &HeldDisconnect.onDisconnect;
+                        listener.held_disconnect_ctx = &held_disconnect;
                         tui_app.port = c.config.proxy.port;
                     }
 

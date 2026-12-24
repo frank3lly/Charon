@@ -171,7 +171,9 @@ test "View renderFrame writes valid ANSI without panic" {
     try std.testing.expect(written.len > 0);
     try std.testing.expect(std.mem.indexOf(u8, written, "CHARON") != null);
     try std.testing.expect(std.mem.indexOf(u8, written, "8080") != null);
-    try std.testing.expect(std.mem.indexOf(u8, written, "example.com") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "1 INTERCEPT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "Interception is off.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "example.com") == null);
 }
 
 test "renderer emits exact compact and full terminal dimensions" {
@@ -455,6 +457,7 @@ test "Command dock: suggestions compose in-frame and the dock is never erased" {
         null,
         false,
         null,
+        null,
     );
 
     const frame = fbs.getWritten();
@@ -521,6 +524,645 @@ test "Command dock: editing resets the suggestion highlight" {
     app.handleKey(.{ .key = .char, .ch = 'e' });
     try std.testing.expectEqualStrings(":se", app.dock.getText());
     try std.testing.expect(app.dock.selected_suggestion == null);
+}
+
+// =============================================================================
+// 701 helpers: real intercept controller + listener + ring fixture
+// =============================================================================
+
+const held_test_controller = @import("../intercept/controller.zig");
+const held_test_queue = @import("../intercept/queue.zig");
+const held_test_owned = @import("../http/owned_request.zig");
+const held_test_listener = @import("../net/listener.zig");
+const held_test_ring = @import("../event/ring_buffer.zig");
+
+const HeldQueueTestEnv = struct {
+    const Self = @This();
+    const Ring = held_test_ring.RingBuffer(1024);
+
+    allocator: std.mem.Allocator,
+    ctrl: held_test_controller.InterceptController,
+    listener: held_test_listener.TcpListener,
+    ring: *Ring,
+    app: App,
+    clients: std.ArrayList(std.net.Stream),
+
+    fn init(allocator: std.mem.Allocator, options: held_test_controller.InterceptController.Options) !*Self {
+        const self = try allocator.create(Self);
+        errdefer allocator.destroy(self);
+        self.allocator = allocator;
+        self.ctrl = try held_test_controller.InterceptController.init(allocator, options);
+        errdefer self.ctrl.deinit();
+        self.listener = try held_test_listener.TcpListener.init(allocator, .{
+            .bind_address = "127.0.0.1",
+            .port = 0,
+            .max_connections = 8,
+        });
+        errdefer self.listener.deinit();
+        try self.listener.start();
+        self.ring = try Ring.init(allocator);
+        errdefer self.ring.deinit();
+        self.app = try App.init(allocator, 8080);
+        errdefer self.app.deinit();
+        self.clients = std.ArrayList(std.net.Stream).init(allocator);
+        errdefer self.clients.deinit();
+
+        self.app.intercept_controller = &self.ctrl;
+        self.app.listener = &self.listener;
+        self.app.event_ring = self.ring;
+        self.app.terminal.cols = 120;
+        self.app.terminal.rows = 40;
+        return self;
+    }
+
+    fn deinit(self: *Self) void {
+        for (self.clients.items) |client| client.close();
+        self.clients.deinit();
+        self.app.deinit();
+        self.ctrl.deinit();
+        self.listener.deinit();
+        self.ring.deinit();
+        self.allocator.destroy(self);
+    }
+
+    fn connectClient(self: *Self) !u64 {
+        const addr = try self.listener.getListenAddress();
+        const client = try std.net.tcpConnectToAddress(addr);
+        self.clients.append(client) catch |err| {
+            client.close();
+            return err;
+        };
+        const expected_id = self.listener.next_connection_id;
+        var tries: usize = 0;
+        while (tries < 100) : (tries += 1) {
+            _ = try self.listener.tick(10);
+            if (self.listener.findConnectionById(expected_id)) |conn| {
+                conn.state = .intercepted_request;
+                self.listener.park(conn) catch {};
+                return expected_id;
+            }
+        }
+        return error.AcceptTimeout;
+    }
+
+    fn closeLastClient(self: *Self) void {
+        if (self.clients.items.len == 0) return;
+        const client = self.clients.orderedRemove(self.clients.items.len - 1);
+        client.close();
+    }
+
+    fn holdWithDeadline(
+        self: *Self,
+        exchange_id: u64,
+        connection_id: u64,
+        method: []const u8,
+        host: []const u8,
+        path: []const u8,
+        deadline_ns: ?i128,
+    ) !void {
+        var raw_buf: [512]u8 = undefined;
+        const raw = try std.fmt.bufPrint(&raw_buf, "{s} {s} HTTP/1.1\r\nHost: {s}\r\n\r\n", .{
+            method,
+            path,
+            host,
+        });
+        var req = try held_test_owned.OwnedRequest.init(self.allocator, exchange_id, connection_id, .http, host, 80, raw);
+        errdefer req.deinit();
+
+        var ev = Event.init();
+        ev.id = exchange_id;
+        ev.setMethod(method);
+        ev.setHost(host);
+        ev.setPath(path);
+        ev.state = .intercepted;
+        try self.app.upsertEvent(ev);
+
+        const push_res = self.ctrl.queue.push(.{
+            .request = req,
+            .rule_index = null,
+            .enqueued_ns = 0,
+            .deadline_ns = deadline_ns,
+            .original_event = ev,
+        });
+        switch (push_res) {
+            .ok => {},
+            .evicted => |evicted| {
+                // Mirror the pipeline overflow path.
+                self.ctrl.resolveEntry(evicted, .overflow, &self.listener, null, self.ring);
+                self.ctrl.clampSelection();
+            },
+        }
+    }
+
+    fn hold(
+        self: *Self,
+        exchange_id: u64,
+        connection_id: u64,
+        method: []const u8,
+        host: []const u8,
+        path: []const u8,
+    ) !void {
+        try self.holdWithDeadline(exchange_id, connection_id, method, host, path, null);
+    }
+
+    fn drainRing(self: *Self) !void {
+        var buf: [32]Event = undefined;
+        const n = self.ring.read(&buf);
+        for (buf[0..n]) |ev| {
+            try self.app.upsertEvent(ev);
+        }
+    }
+};
+
+fn renderEnvPlainSize(
+    env: *HeldQueueTestEnv,
+    allocator: std.mem.Allocator,
+    cols: u16,
+    rows: u16,
+) ![]u8 {
+    env.app.terminal.cols = cols;
+    env.app.terminal.rows = rows;
+    const frame = try renderAppFrameAlloc(&env.app, allocator);
+    defer allocator.free(frame);
+    return stripAnsiAlloc(allocator, frame);
+}
+
+fn renderEnvPlain(env: *HeldQueueTestEnv, allocator: std.mem.Allocator) ![]u8 {
+    // Wide enough for the 36% left pane to fit the longest empty-state line
+    // verbatim (the exact strings are the contract).
+    return renderEnvPlainSize(env, allocator, 200, 40);
+}
+
+// 701 §6.1 (1): completed traffic never appears in the intercept queue pane.
+test "701: passthrough traffic never lists in the intercept queue" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = false,
+        .queue_capacity = 8,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    const hosts = [_][]const u8{ "one.test", "two.test", "three.test" };
+    for (hosts, 0..) |host, i| {
+        var ev = Event.init();
+        ev.id = 700 + i;
+        ev.setMethod("GET");
+        ev.setHost(host);
+        ev.setPath("/pass");
+        ev.status = 200;
+        ev.state = .passthrough;
+        try env.app.upsertEvent(ev);
+    }
+
+    const plain = try renderEnvPlain(env, allocator);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "1 INTERCEPT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "0 held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Interception is off.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Requests pass through without stopping.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Press /intercept to hold matching requests here.") != null);
+    for (hosts) |host| {
+        try std.testing.expect(std.mem.indexOf(u8, plain, host) == null);
+    }
+}
+
+// 701 §6.1 (2): queued requests render FIFO with held count and state.
+test "701: held rows render from the queue in FIFO order" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 8,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    try env.hold(101, 9999, "GET", "alpha.test", "/one");
+    try env.hold(102, 9999, "POST", "beta.test", "/two");
+
+    const plain = try renderEnvPlain(env, allocator);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "2 held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "GET") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "POST") != null);
+    const alpha_pos = std.mem.indexOf(u8, plain, "alpha.test") orelse return error.TestUnexpectedResult;
+    const beta_pos = std.mem.indexOf(u8, plain, "beta.test") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(alpha_pos < beta_pos);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "HELD") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "HELD 9s") == null);
+}
+
+test "701: held state shows a seconds countdown near the deadline" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    const now = std.time.nanoTimestamp();
+    try env.holdWithDeadline(111, 9999, "GET", "soon.test", "/soon", now + 9 * std.time.ns_per_s);
+
+    const plain = try renderEnvPlain(env, allocator);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "HELD 9s") != null);
+}
+
+// 701 §6.1 (3): forwarding removes the selected row, event history remains.
+test "701: forward removes the row from the queue" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    const conn_id = try env.connectClient();
+    try env.hold(201, conn_id, "GET", "forwarded.test", "/fwd");
+    try env.hold(202, 9999, "GET", "remaining.test", "/stay");
+
+    const before = try renderEnvPlain(env, allocator);
+    defer allocator.free(before);
+    try std.testing.expect(std.mem.indexOf(u8, before, "forwarded.test") != null);
+
+    const res = env.app.executeAction(.{ .id = .intercept_forward });
+    try std.testing.expect(res == .ok);
+    try env.drainRing();
+
+    try std.testing.expectEqual(@as(usize, 1), env.ctrl.queue.len);
+    const after = try renderEnvPlain(env, allocator);
+    defer allocator.free(after);
+    try std.testing.expect(std.mem.indexOf(u8, after, "1 held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, after, "forwarded.test") == null);
+    try std.testing.expect(std.mem.indexOf(u8, after, "remaining.test") != null);
+
+    const EventState = @import("../event/event.zig").EventState;
+    var found = false;
+    for (env.app.events.items) |ev| {
+        if (ev.id == 201) {
+            found = true;
+            try std.testing.expectEqual(EventState.forwarded, ev.state);
+        }
+    }
+    try std.testing.expect(found);
+}
+
+// 701 §6.1 (4): forward-all empties the queue while interception stays on.
+test "701: forward-all empties the held queue" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 8,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    try env.hold(301, 9999, "GET", "fa1.test", "/a");
+    try env.hold(302, 9999, "GET", "fa2.test", "/b");
+    try env.hold(303, 9999, "POST", "fa3.test", "/c");
+
+    const res = env.app.executeAction(.{ .id = .intercept_forward_all });
+    try std.testing.expect(res == .ok);
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.queue.len);
+    try std.testing.expect(env.ctrl.enabled);
+
+    const plain = try renderEnvPlain(env, allocator);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "0 held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Interception is on — waiting for the first matching request.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Interception is off.") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "fa1.test") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "fa2.test") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "fa3.test") == null);
+}
+
+// 701 §6.1 (5): dropping a held request never re-lists it.
+test "701: drop removes the row from the queue" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    try env.hold(401, 9999, "GET", "dropped.test", "/drop");
+    try env.hold(402, 9999, "GET", "kept.test", "/keep");
+
+    const res = env.app.executeAction(.{ .id = .intercept_drop });
+    try std.testing.expect(res == .ok);
+    try env.drainRing();
+    try std.testing.expectEqual(@as(usize, 1), env.ctrl.queue.len);
+
+    const EventState = @import("../event/event.zig").EventState;
+    var dropped_state: ?EventState = null;
+    for (env.app.events.items) |ev| {
+        if (ev.id == 401) dropped_state = ev.state;
+    }
+    try std.testing.expectEqual(EventState.dropped, dropped_state.?);
+
+    const plain = try renderEnvPlain(env, allocator);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "dropped.test") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "kept.test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "1 held") != null);
+}
+
+// 701 §6.1 (6): toggling interception off drains the queue and shows off state.
+test "701: toggle-off drains the queue into the off empty state" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    try env.hold(501, 9999, "GET", "toggle1.test", "/a");
+    try env.hold(502, 9999, "GET", "toggle2.test", "/b");
+
+    const res = env.app.executeAction(.{ .id = .intercept_toggle });
+    try std.testing.expect(res == .ok);
+    try std.testing.expect(!env.ctrl.enabled);
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.queue.len);
+
+    const plain = try renderEnvPlain(env, allocator);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "0 held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Interception is off.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Requests pass through without stopping.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Press /intercept to hold matching requests here.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "toggle1.test") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "toggle2.test") == null);
+}
+
+// 701 §6.1 (7): timeout sweep removes the expired row.
+test "701: timeout sweep removes the held row" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    const conn_id = try env.connectClient();
+    try env.holdWithDeadline(601, conn_id, "GET", "expired.test", "/timeout", 1_000);
+    const before = try renderEnvPlain(env, allocator);
+    defer allocator.free(before);
+    try std.testing.expect(std.mem.indexOf(u8, before, "expired.test") != null);
+
+    const swept = env.ctrl.sweepExpired(2_000, &env.listener, null, env.ring);
+    try std.testing.expectEqual(@as(usize, 1), swept);
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.queue.len);
+    try env.drainRing();
+
+    const EventState = @import("../event/event.zig").EventState;
+    var state: ?EventState = null;
+    for (env.app.events.items) |ev| {
+        if (ev.id == 601) state = ev.state;
+    }
+    try std.testing.expectEqual(EventState.timed_out, state.?);
+
+    const after = try renderEnvPlain(env, allocator);
+    defer allocator.free(after);
+    try std.testing.expect(std.mem.indexOf(u8, after, "0 held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, after, "Interception is on — waiting for the first matching request.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, after, "expired.test") == null);
+}
+
+// 701 §6.1 (8): queue overflow auto-resolves the oldest row.
+test "701: overflow eviction removes the oldest row" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 2,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    try env.hold(701, 9999, "GET", "oldest.test", "/1");
+    try env.hold(702, 9999, "GET", "middle.test", "/2");
+    try env.hold(703, 9999, "GET", "newest.test", "/3");
+
+    try std.testing.expectEqual(@as(usize, 2), env.ctrl.queue.len);
+    try std.testing.expectEqual(@as(u64, 702), env.ctrl.queue.peek(0).?.request.exchange_id);
+    try std.testing.expectEqual(@as(u64, 703), env.ctrl.queue.peek(1).?.request.exchange_id);
+
+    const plain = try renderEnvPlain(env, allocator);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "2 held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "oldest.test") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "middle.test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "newest.test") != null);
+}
+
+// 701 §6.1 (9): shrinking the queue clamps the selected index.
+test "701: selection clamps when the queue shrinks" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 8,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    try env.hold(801, 9999, "GET", "clamp1.test", "/1");
+    try env.hold(802, 9999, "GET", "clamp2.test", "/2");
+    try env.hold(803, 9999, "GET", "clamp3.test", "/3");
+    env.ctrl.selected_queue_index = 2;
+
+    const res_all = env.app.executeAction(.{ .id = .intercept_forward_all });
+    try std.testing.expect(res_all == .ok);
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.queue.len);
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.selected_queue_index);
+
+    try env.hold(811, 9999, "GET", "clamp4.test", "/4");
+    try env.hold(812, 9999, "GET", "clamp5.test", "/5");
+    env.ctrl.selected_queue_index = 1; // newest of two
+
+    const res_fwd = env.app.executeAction(.{ .id = .intercept_forward });
+    try std.testing.expect(res_fwd == .ok);
+    try std.testing.expectEqual(@as(usize, 1), env.ctrl.queue.len);
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.selected_queue_index);
+    try std.testing.expectEqual(@as(u64, 811), env.ctrl.queue.peek(0).?.request.exchange_id);
+
+    const plain = try renderEnvPlain(env, allocator);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "1 held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "clamp4.test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "clamp5.test") == null);
+}
+
+// 701 §6.1 (10): f/d/a on an empty queue report the error, never open Fuzzer.
+test "701: empty queue f d a report no intercepted request" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    var store = try @import("../session/store.zig").SessionStore.init(allocator, .{});
+    defer store.deinit();
+    env.app.session_store = &store;
+    const ex_id = try store.insertRequest(null, 1, .http, "history.test", 80, "GET / HTTP/1.1\r\nHost: history.test\r\n\r\n");
+    var captured = Event.init();
+    captured.id = ex_id;
+    captured.setMethod("GET");
+    captured.setHost("history.test");
+    captured.setPath("/");
+    captured.status = 200;
+    try env.app.upsertEvent(captured);
+
+    env.app.focus_ring.set(.history);
+    env.app.handleKey(.{ .key = .char, .ch = 'f' });
+    try std.testing.expectEqual(@import("tab_bar.zig").Tab.proxy, env.app.active_tab);
+    try std.testing.expectEqualStrings("No intercepted request", env.app.status_message.?);
+
+    env.app.handleKey(.{ .key = .char, .ch = 'd' });
+    try std.testing.expectEqualStrings("No intercepted request", env.app.status_message.?);
+
+    env.app.handleKey(.{ .key = .char, .ch = 'a' });
+    try std.testing.expectEqualStrings("No intercepted request", env.app.status_message.?);
+    try std.testing.expectEqual(@import("tab_bar.zig").Tab.proxy, env.app.active_tab);
+}
+
+// 701 §6.1 (11): the response pane shows the explicit held empty state.
+test "701: response pane shows held empty state without synthetic bytes" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+    try env.hold(901, 9999, "GET", "pending.test", "/wait");
+
+    const full = try renderEnvPlain(env, allocator);
+    defer allocator.free(full);
+    try std.testing.expect(std.mem.indexOf(u8, full, "3 RESPONSE") != null);
+    try std.testing.expect(std.mem.indexOf(u8, full, "Held — no response yet. /forward to send it upstream.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, full, "HTTP/1.1 200") == null);
+    try std.testing.expect(std.mem.indexOf(u8, full, "HTTP/1.1 502") == null);
+
+    env.app.focus_ring.set(.response);
+    const compact = try renderEnvPlainSize(env, allocator, 80, 24);
+    defer allocator.free(compact);
+    try std.testing.expect(std.mem.indexOf(u8, compact, "3 RESPONSE") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compact, "Held — no response yet. /forward to send it upstream.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compact, "HTTP/1.1") == null);
+}
+
+// 701 §3.5/§3.6: queue keys, wrap-around selection, Enter, compact rendering.
+test "701: queue keys and compact layout follow the held queue" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 8,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+    try env.hold(1001, 9999, "GET", "first.test", "/first");
+    try env.hold(1002, 9999, "POST", "second.test", "/second");
+
+    env.app.focus_ring.set(.history);
+    env.app.handleKey(.{ .key = .char, .ch = 'j' });
+    try std.testing.expectEqual(@as(usize, 1), env.ctrl.selected_queue_index);
+    env.app.handleKey(.{ .key = .char, .ch = 'j' });
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.selected_queue_index);
+    env.app.handleKey(.{ .key = .char, .ch = 'k' });
+    try std.testing.expectEqual(@as(usize, 1), env.ctrl.selected_queue_index);
+    env.app.handleKey(.{ .key = .char, .ch = 'n' });
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.selected_queue_index);
+    env.app.handleKey(.{ .key = .char, .ch = 'p' });
+    try std.testing.expectEqual(@as(usize, 1), env.ctrl.selected_queue_index);
+    env.app.handleKey(.{ .key = .char, .ch = 'g' });
+    env.app.handleKey(.{ .key = .char, .ch = 'g' });
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.selected_queue_index);
+    env.app.handleKey(.{ .key = .char, .ch = 'G' });
+    try std.testing.expectEqual(@as(usize, 1), env.ctrl.selected_queue_index);
+
+    // Compact queue list: same count/header/empty-state contract.
+    const list = try renderEnvPlainSize(env, allocator, 80, 24);
+    defer allocator.free(list);
+    try std.testing.expect(std.mem.indexOf(u8, list, "1 INTERCEPT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list, "2 held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list, "first.test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list, "second.test") != null);
+
+    // Enter focuses the Request pane; compact request follows the selection.
+    env.app.handleKey(.{ .key = .enter });
+    try std.testing.expectEqual(@import("pane.zig").PaneType.request, env.app.focus_ring.active());
+    const req_plain = try renderEnvPlainSize(env, allocator, 80, 24);
+    defer allocator.free(req_plain);
+    try std.testing.expect(std.mem.indexOf(u8, req_plain, "second.test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req_plain, "/second") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req_plain, "first.test") == null);
+
+    // Compact empty state matches the full layout strings.
+    env.ctrl.selected_queue_index = 0;
+    const sentinel = env.ctrl.queue.removeByExchangeId(1001).?;
+    var removed_a = sentinel;
+    removed_a.deinit();
+    const removed_b = env.ctrl.queue.removeByExchangeId(1002).?;
+    var mut_b = removed_b;
+    mut_b.deinit();
+    env.app.focus_ring.set(.history);
+    const empty = try renderEnvPlainSize(env, allocator, 80, 24);
+    defer allocator.free(empty);
+    try std.testing.expect(std.mem.indexOf(u8, empty, "0 held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, empty, "Interception is on — waiting for the first matching request.") != null);
+}
+
+// 701 §3.3: a client disconnect releases the held entry from the queue.
+test "701: client disconnect removes the held row" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    const Bridge = held_test_controller.DisconnectBridge(HeldQueueTestEnv.Ring);
+    var bridge = Bridge{
+        .controller = &env.ctrl,
+        .listener = &env.listener,
+        .session_store = null,
+        .event_ring = env.ring,
+    };
+    env.listener.held_disconnect_cb = &Bridge.onDisconnect;
+    env.listener.held_disconnect_ctx = &bridge;
+
+    const conn_id = try env.connectClient();
+    try env.hold(1101, conn_id, "GET", "disconnect.test", "/gone");
+    const before = try renderEnvPlain(env, allocator);
+    defer allocator.free(before);
+    try std.testing.expect(std.mem.indexOf(u8, before, "disconnect.test") != null);
+
+    env.closeLastClient();
+    var tries: usize = 0;
+    while (tries < 100 and env.ctrl.queue.len > 0) : (tries += 1) {
+        _ = try env.listener.tick(10);
+    }
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.queue.len);
+    try env.drainRing();
+
+    const EventState = @import("../event/event.zig").EventState;
+    var state: ?EventState = null;
+    for (env.app.events.items) |ev| {
+        if (ev.id == 1101) state = ev.state;
+    }
+    try std.testing.expectEqual(EventState.failed, state.?);
+
+    const after = try renderEnvPlain(env, allocator);
+    defer allocator.free(after);
+    try std.testing.expect(std.mem.indexOf(u8, after, "0 held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, after, "disconnect.test") == null);
 }
 
 // Spec 506 §3/§6 (BUG-13/28): toggling interception off must clear the held
@@ -1464,7 +2106,9 @@ test "Spec 407: telemetry and history show negotiated TLS/ALPN truth and H2 badg
     try std.testing.expect(std.mem.indexOf(u8, plain, "TLS 1.2 h2") != null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "TLS 1.3") == null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "H2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, plain, "H2 example.com") != null);
+    // The Proxy list renders only the intercept queue, so captured traffic
+    // stays out of the pane; TLS/ALPN/H2 truth remains in telemetry.
+    try std.testing.expect(std.mem.indexOf(u8, plain, "example.com") == null);
 
     // H2-only error badge is textual as well.
     app.events.clearRetainingCapacity();
