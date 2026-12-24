@@ -62,8 +62,10 @@ instructions:
 
 ## Features
 
-- **Proxy** workspace with bounded exchange capture, request/response panes,
-  scope include/exclude rules, view-only filters, and live interception gate.
+- **Proxy** workspace with an intercept queue as the default list, `/history`
+  for bounded exchange capture, selection-bound `/edit [reset]` request editing,
+  request/response panes, scope include/exclude rules, view-only filters, and
+  the live interception gate.
 - **Repeater** with tabbed manual replay, Vim editor motions, Ctrl+Enter send,
   response history, and side-by-side Myers response diffing.
 - **Fuzzer** with Sniper, Battering Ram, Pitchfork, and Cluster Bomb attacks,

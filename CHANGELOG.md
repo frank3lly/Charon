@@ -5,6 +5,32 @@ All notable changes to Charon are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Proxy `/history` toggles the left pane between the intercept queue and the
+  captured traffic history list; Repeater `/history` keeps its existing
+  send-history behavior.
+- Proxy `/edit [reset]` introduces a selection-bound editor lifecycle: `/edit`
+  enters Insert on the selected held request, Esc moves Insert -> Review ->
+  List with the editor content readable and edits preserved, and `/edit reset`
+  discards edits and restores the original request bytes.
+
+### Changed
+
+- The Proxy list now shows only requests currently held by the intercept queue
+  by default; completed traffic no longer accumulates there. Rows disappear in
+  the same tick on forward, forward-all, drop, timeout, overflow, disconnect,
+  and `/intercept` toggle-off.
+- Queue-list `f` forwards the selected held request or reports
+  `No intercepted request`; cloning to the Fuzzer now lives in Proxy history
+  mode. Proxy history `r` clones the selected completed exchange to the
+  Repeater, and a newly held request pops the Proxy list back to the queue.
+- Held editors are released with their request on every resolution path, and
+  Esc from a held request returns to the queue list with
+  `Back to the intercept queue`.
+
 ## [1.0.0] - 2026-12-20
 
 ### Added

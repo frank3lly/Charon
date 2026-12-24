@@ -156,7 +156,7 @@ buffer when an editor exists. The editor lifecycle is:
 .nf
 Edit     (Insert): /edit, e, i        editor focused; Esc -> Review
 Review   (Normal): Esc from Edit      Request pane read-only; Esc -> List;
-                                      i/e//edit -> Edit
+                                      i, e, or /edit -> Edit
 List     (Normal): Esc from Review    queue list focused; Enter/e/i -> Review/Edit
 Resolved:         /forward, /drop,    editor deinitialized with the request
                   /forward-all, timeout, overflow, disconnect,
