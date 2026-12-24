@@ -56,7 +56,9 @@ Charon organizes workflows into five primary workspaces accessible via number ke
 System overview, active proxy telemetry, connection throughput, and attack monitors.
 .TP
 .B 2: Proxy
-Live traffic history table, request viewer/editor, and response inspector. Supports real-time streaming interception.
+Intercept queue, request viewer/editor, and response inspector. Supports
+real-time streaming interception. The left pane lists only held requests by
+default; \(aq/history\(aq toggles it to the captured traffic history list.
 .TP
 .B 3: Repeater
 Isolated manual request replay environment with tabbed instances and response diff viewing.
@@ -138,6 +140,11 @@ Switch to the Fuzzer workspace.
 .TP
 .BI "/find " query
 Search for matching strings across visible events and document buffers.
+.TP
+.B "/history"
+Toggle the Proxy left pane between the intercept queue and the captured
+traffic history list. On the Repeater workspace, \(aq/history\(aq keeps its
+existing behavior of toggling that tab\(aqs send history.
 .TP
 .BI "/filter " expression
 Filter proxy history entries based on criteria.

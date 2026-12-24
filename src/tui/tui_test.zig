@@ -458,6 +458,7 @@ test "Command dock: suggestions compose in-frame and the dock is never erased" {
         false,
         null,
         null,
+        false,
     );
 
     const frame = fbs.getWritten();
@@ -634,8 +635,15 @@ const HeldQueueTestEnv = struct {
         ev.setMethod(method);
         ev.setHost(host);
         ev.setPath(path);
-        ev.state = .intercepted;
+        ev.state = .passthrough;
         try self.app.upsertEvent(ev);
+
+        if (self.app.session_store) |store| {
+            if (store.get(exchange_id) == null) {
+                _ = try store.insertRequest(exchange_id, connection_id, .http, host, 80, raw);
+            }
+        }
+        ev.state = .intercepted;
 
         const push_res = self.ctrl.queue.push(.{
             .request = req,
@@ -652,6 +660,7 @@ const HeldQueueTestEnv = struct {
                 self.ctrl.clampSelection();
             },
         }
+        try self.app.upsertEvent(ev);
     }
 
     fn hold(
@@ -674,17 +683,54 @@ const HeldQueueTestEnv = struct {
     }
 };
 
+fn renderAppPlainSize(
+    app: *App,
+    allocator: std.mem.Allocator,
+    cols: u16,
+    rows: u16,
+) ![]u8 {
+    app.terminal.cols = cols;
+    app.terminal.rows = rows;
+    const frame = try renderAppFrameAlloc(app, allocator);
+    defer allocator.free(frame);
+    return stripAnsiAlloc(allocator, frame);
+}
+
 fn renderEnvPlainSize(
     env: *HeldQueueTestEnv,
     allocator: std.mem.Allocator,
     cols: u16,
     rows: u16,
 ) ![]u8 {
-    env.app.terminal.cols = cols;
-    env.app.terminal.rows = rows;
-    const frame = try renderAppFrameAlloc(&env.app, allocator);
-    defer allocator.free(frame);
-    return stripAnsiAlloc(allocator, frame);
+    return renderAppPlainSize(&env.app, allocator, cols, rows);
+}
+
+fn addCompletedExchange(
+    app: *App,
+    store: *@import("../session/store.zig").SessionStore,
+    id: u64,
+    method: []const u8,
+    host: []const u8,
+    path: []const u8,
+    status: u16,
+    body_len: u64,
+) !void {
+    var req_buf: [512]u8 = undefined;
+    const req_raw = try std.fmt.bufPrint(&req_buf, "{s} {s} HTTP/1.1\r\nHost: {s}\r\n\r\n", .{ method, path, host });
+    _ = try store.insertRequest(id, 1, .http, host, 80, req_raw);
+    var resp_buf: [256]u8 = undefined;
+    const resp_raw = try std.fmt.bufPrint(&resp_buf, "HTTP/1.1 {d} OK\r\nContent-Length: {d}\r\n\r\n", .{ status, body_len });
+    try store.complete(id, resp_raw, status, body_len, 1);
+
+    var ev = Event.init();
+    ev.id = id;
+    ev.setMethod(method);
+    ev.setHost(host);
+    ev.setPath(path);
+    ev.status = status;
+    ev.res_body_len = body_len;
+    ev.state = .forwarded;
+    try app.upsertEvent(ev);
 }
 
 fn renderEnvPlain(env: *HeldQueueTestEnv, allocator: std.mem.Allocator) ![]u8 {
@@ -1163,6 +1209,302 @@ test "701: client disconnect removes the held row" {
     defer allocator.free(after);
     try std.testing.expect(std.mem.indexOf(u8, after, "0 held") != null);
     try std.testing.expect(std.mem.indexOf(u8, after, "disconnect.test") == null);
+}
+
+// =============================================================================
+// 702: Proxy capture history behind /history
+// =============================================================================
+
+test "702: /history toggles Proxy list mode and survives tab switches" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    var store = try @import("../session/store.zig").SessionStore.init(allocator, .{});
+    defer store.deinit();
+    app.session_store = &store;
+
+    try std.testing.expectEqual(@import("app.zig").ProxyListMode.queue, app.proxy_list_mode);
+    try addCompletedExchange(&app, &store, 301, "GET", "alpha.test", "/a", 200, 5);
+    try addCompletedExchange(&app, &store, 302, "POST", "beta.test", "/b", 401, 7);
+
+    // Default queue list does not list captured exchanges.
+    const queue_plain = try renderAppPlainSize(&app, allocator, 160, 40);
+    defer allocator.free(queue_plain);
+    try std.testing.expect(std.mem.indexOf(u8, queue_plain, "1 INTERCEPT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, queue_plain, "alpha.test") == null);
+
+    // /history through the dock flips to history with a status naming it.
+    app.handleKey(.{ .key = .char, .ch = '/' });
+    for ("history") |ch| app.handleKey(.{ .key = .char, .ch = ch });
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expectEqual(@import("app.zig").ProxyListMode.history, app.proxy_list_mode);
+    try std.testing.expectEqualStrings("Proxy history — 2 events", app.status_message.?);
+
+    const hist_plain = try renderAppPlainSize(&app, allocator, 160, 40);
+    defer allocator.free(hist_plain);
+    try std.testing.expect(std.mem.indexOf(u8, hist_plain, "1 HISTORY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hist_plain, "2 events") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hist_plain, "alpha.test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hist_plain, "beta.test") != null);
+
+    const compact_hist = try renderAppPlainSize(&app, allocator, 80, 24);
+    defer allocator.free(compact_hist);
+    try std.testing.expect(std.mem.indexOf(u8, compact_hist, "1 HISTORY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compact_hist, "2 events") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compact_hist, "alpha.test") != null);
+
+    // Mode persists across workspace switches.
+    app.setActiveTab(.repeater);
+    app.setActiveTab(.proxy);
+    try std.testing.expectEqual(@import("app.zig").ProxyListMode.history, app.proxy_list_mode);
+
+    // /history toggles back to the queue and reports the held count.
+    app.handleKey(.{ .key = .char, .ch = '/' });
+    for ("history") |ch| app.handleKey(.{ .key = .char, .ch = ch });
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expectEqual(@import("app.zig").ProxyListMode.queue, app.proxy_list_mode);
+    try std.testing.expectEqualStrings("Intercept queue — 0 held", app.status_message.?);
+}
+
+test "702: completed traffic appears only after /history" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 8,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+    var store = try @import("../session/store.zig").SessionStore.init(allocator, .{});
+    defer store.deinit();
+    env.app.session_store = &store;
+
+    const c1 = try env.connectClient();
+    const c2 = try env.connectClient();
+    try env.hold(701, c1, "GET", "done1.test", "/one");
+    try env.hold(702, c2, "POST", "done2.test", "/two");
+
+    const queued = try renderEnvPlain(env, allocator);
+    defer allocator.free(queued);
+    try std.testing.expect(std.mem.indexOf(u8, queued, "2 held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, queued, "done1.test") != null);
+
+    try std.testing.expect(env.app.executeAction(.{ .id = .intercept_forward }) == .ok);
+    try std.testing.expect(env.app.executeAction(.{ .id = .intercept_forward }) == .ok);
+    try env.drainRing();
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.queue.len);
+
+    const empty = try renderEnvPlain(env, allocator);
+    defer allocator.free(empty);
+    try std.testing.expect(std.mem.indexOf(u8, empty, "0 held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, empty, "Interception is on — waiting for the first matching request.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, empty, "done1.test") == null);
+    try std.testing.expect(std.mem.indexOf(u8, empty, "done2.test") == null);
+
+    const res = env.app.executeAction(.{ .id = .proxy_history });
+    try std.testing.expect(res == .ok);
+    const hist = try renderEnvPlain(env, allocator);
+    defer allocator.free(hist);
+    try std.testing.expect(std.mem.indexOf(u8, hist, "1 HISTORY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hist, "2 events") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hist, "done1.test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hist, "done2.test") != null);
+}
+
+test "702: history selection drives the detail panes" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    var store = try @import("../session/store.zig").SessionStore.init(allocator, .{});
+    defer store.deinit();
+    app.session_store = &store;
+
+    try addCompletedExchange(&app, &store, 401, "GET", "alpha.test", "/alpha", 200, 5);
+    try addCompletedExchange(&app, &store, 402, "POST", "beta.test", "/beta", 401, 9);
+    app.proxy_list_mode = .history;
+    app.selected_index = 0;
+    app.reloadProxySelectedExchange();
+
+    const plain = try renderAppPlainSize(&app, allocator, 160, 40);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "/alpha") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Host: alpha.test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "HTTP/1.1 200") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "HTTP/1.1 401") == null);
+
+    app.handleKey(.{ .key = .char, .ch = 'j' });
+    try std.testing.expectEqual(@as(usize, 1), app.selected_index);
+    const plain2 = try renderAppPlainSize(&app, allocator, 160, 40);
+    defer allocator.free(plain2);
+    try std.testing.expect(std.mem.indexOf(u8, plain2, "/beta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain2, "Host: beta.test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain2, "HTTP/1.1 401") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain2, "HTTP/1.1 200") == null);
+}
+
+test "702: f clones in history mode and reports empty queue in queue mode" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = false,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+    var store = try @import("../session/store.zig").SessionStore.init(allocator, .{});
+    defer store.deinit();
+    env.app.session_store = &store;
+
+    try addCompletedExchange(&env.app, &store, 501, "GET", "fuzz.test", "/fuzz", 200, 3);
+    env.app.proxy_list_mode = .history;
+    env.app.focus_ring.set(.history);
+    env.app.handleKey(.{ .key = .char, .ch = 'f' });
+    try std.testing.expectEqual(@import("tab_bar.zig").Tab.fuzzer, env.app.active_tab);
+    try std.testing.expectEqual(@as(?u64, 501), env.app.fuzzer_controller.?.model.source_exchange_id);
+    try std.testing.expectEqualStrings("Cloned to Fuzzer", env.app.status_message.?);
+
+    // Queue-mode f with an empty queue must never open the Fuzzer.
+    env.app.setActiveTab(.proxy);
+    env.app.proxy_list_mode = .queue;
+    env.app.focus_ring.set(.history);
+    env.app.status_message = null;
+    env.app.handleKey(.{ .key = .char, .ch = 'f' });
+    try std.testing.expectEqual(@import("tab_bar.zig").Tab.proxy, env.app.active_tab);
+    try std.testing.expectEqualStrings("No intercepted request", env.app.status_message.?);
+}
+
+test "702: r clones the selected history exchange to Repeater" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = false,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+    var store = try @import("../session/store.zig").SessionStore.init(allocator, .{});
+    defer store.deinit();
+    env.app.session_store = &store;
+
+    try addCompletedExchange(&env.app, &store, 601, "GET", "replay.test", "/rep", 201, 4);
+    env.app.proxy_list_mode = .history;
+    env.app.focus_ring.set(.history);
+    env.app.handleKey(.{ .key = .char, .ch = 'r' });
+
+    try std.testing.expectEqual(@import("tab_bar.zig").Tab.repeater, env.app.active_tab);
+    const mgr = env.app.repeater_manager.?;
+    try std.testing.expectEqual(@as(usize, 2), mgr.tabs.items.len);
+    const tab = mgr.getSelectedTab().?;
+    try std.testing.expectEqual(@as(?u64, 601), tab.source_exchange_id);
+    const bytes = try tab.editor.document.buffer.toOwnedSlice(allocator);
+    defer allocator.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "/rep") != null);
+}
+
+test "702: new held request auto-returns history view to the queue" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 8,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    env.app.proxy_list_mode = .history;
+    try env.hold(711, 9999, "GET", "first.pop.test", "/first");
+    try std.testing.expectEqual(@import("app.zig").ProxyListMode.queue, env.app.proxy_list_mode);
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.selected_queue_index);
+
+    env.app.proxy_list_mode = .history;
+    try env.hold(712, 9999, "GET", "second.pop.test", "/second");
+    try std.testing.expectEqual(@import("app.zig").ProxyListMode.queue, env.app.proxy_list_mode);
+    try std.testing.expectEqual(@as(usize, 1), env.ctrl.selected_queue_index);
+
+    // Holding while another workspace is active sets the mode without stealing focus.
+    env.app.proxy_list_mode = .history;
+    env.app.setActiveTab(.repeater);
+    try env.hold(713, 9999, "GET", "third.pop.test", "/third");
+    try std.testing.expectEqual(@import("tab_bar.zig").Tab.repeater, env.app.active_tab);
+    try std.testing.expectEqual(@import("app.zig").ProxyListMode.queue, env.app.proxy_list_mode);
+    try std.testing.expectEqual(@as(usize, 2), env.ctrl.selected_queue_index);
+
+    env.app.setActiveTab(.proxy);
+    const plain = try renderEnvPlain(env, allocator);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "3 held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "first.pop.test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "third.pop.test") != null);
+}
+
+test "702: :clear empties history only and leaves the held queue intact" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+    var store = try @import("../session/store.zig").SessionStore.init(allocator, .{});
+    defer store.deinit();
+    env.app.session_store = &store;
+
+    try addCompletedExchange(&env.app, &store, 801, "GET", "clear.test", "/clear", 200, 2);
+    env.app.proxy_list_mode = .history;
+    const before = try renderEnvPlain(env, allocator);
+    defer allocator.free(before);
+    try std.testing.expect(std.mem.indexOf(u8, before, "1 events") != null);
+    try std.testing.expect(std.mem.indexOf(u8, before, "clear.test") != null);
+
+    env.app.handleKey(.{ .key = .char, .ch = ':' });
+    for ("clear") |ch| env.app.handleKey(.{ .key = .char, .ch = ch });
+    env.app.handleKey(.{ .key = .enter });
+    try std.testing.expect(env.app.confirmation_modal != null);
+    env.app.handleKey(.{ .key = .char, .ch = 'y' });
+    try std.testing.expectEqual(@as(usize, 0), env.app.events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), store.len);
+    try std.testing.expectEqual(@import("app.zig").ProxyListMode.history, env.app.proxy_list_mode);
+
+    const cleared = try renderEnvPlain(env, allocator);
+    defer allocator.free(cleared);
+    try std.testing.expect(std.mem.indexOf(u8, cleared, "1 HISTORY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cleared, "0 events") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cleared, "No captured traffic yet.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cleared, "clear.test") == null);
+
+    // Queue mode keeps live held requests even when :clear empties history.
+    env.app.proxy_list_mode = .queue;
+    try env.hold(802, 9999, "GET", "live.queue.test", "/live");
+    try std.testing.expectEqual(@as(usize, 1), env.ctrl.queue.len);
+    env.app.handleKey(.{ .key = .char, .ch = ':' });
+    for ("clear") |ch| env.app.handleKey(.{ .key = .char, .ch = ch });
+    env.app.handleKey(.{ .key = .enter });
+    env.app.handleKey(.{ .key = .char, .ch = 'y' });
+    try std.testing.expectEqual(@as(usize, 0), env.app.events.items.len);
+    try std.testing.expectEqual(@as(usize, 1), env.ctrl.queue.len);
+    const live = try renderEnvPlain(env, allocator);
+    defer allocator.free(live);
+    try std.testing.expect(std.mem.indexOf(u8, live, "1 held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, live, "live.queue.test") != null);
+}
+
+test "702: /intercept toggle keeps history mode" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    try std.testing.expect(env.app.executeAction(.{ .id = .proxy_history }) == .ok);
+    try std.testing.expectEqual(@import("app.zig").ProxyListMode.history, env.app.proxy_list_mode);
+    try std.testing.expect(env.app.executeAction(.{ .id = .intercept_toggle }) == .ok);
+    try std.testing.expect(!env.ctrl.enabled);
+    try std.testing.expectEqual(@import("app.zig").ProxyListMode.history, env.app.proxy_list_mode);
+
+    const plain = try renderEnvPlain(env, allocator);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "1 HISTORY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "0 events") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "No captured traffic yet.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "1 INTERCEPT") == null);
 }
 
 // Spec 506 §3/§6 (BUG-13/28): toggling interception off must clear the held
@@ -2106,9 +2448,18 @@ test "Spec 407: telemetry and history show negotiated TLS/ALPN truth and H2 badg
     try std.testing.expect(std.mem.indexOf(u8, plain, "TLS 1.2 h2") != null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "TLS 1.3") == null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "H2") != null);
-    // The Proxy list renders only the intercept queue, so captured traffic
-    // stays out of the pane; TLS/ALPN/H2 truth remains in telemetry.
+    // The default Proxy list renders only the intercept queue, so captured
+    // traffic stays out of the pane; TLS/ALPN/H2 truth remains in telemetry.
     try std.testing.expect(std.mem.indexOf(u8, plain, "example.com") == null);
+
+    // Capture history is reachable through /history, with the H2 badge.
+    app.proxy_list_mode = .history;
+    const frame_hist = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(frame_hist);
+    const plain_hist = try stripAnsiAlloc(allocator, frame_hist);
+    defer allocator.free(plain_hist);
+    try std.testing.expect(std.mem.indexOf(u8, plain_hist, "1 HISTORY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain_hist, "H2 example.com") != null);
 
     // H2-only error badge is textual as well.
     app.events.clearRetainingCapacity();

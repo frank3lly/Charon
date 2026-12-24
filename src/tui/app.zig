@@ -34,6 +34,10 @@ pub const HelpOverlay = struct {
     previous_pane: @import("pane.zig").PaneType = .history,
 };
 
+/// Proxy left pane list mode: held requests by default, captured traffic on
+/// demand via /history.
+pub const ProxyListMode = enum { queue, history };
+
 pub const App = struct {
     allocator: std.mem.Allocator,
     terminal: Terminal,
@@ -45,6 +49,7 @@ pub const App = struct {
     is_listening: bool = true,
 
     active_tab: Tab = .proxy,
+    proxy_list_mode: ProxyListMode = .queue,
     focus_ring: FocusRing = .{},
     panes: [3]Pane = .{
         .{ .pane_type = .history, .focused = true },
@@ -232,6 +237,7 @@ pub const App = struct {
             .port = port,
             .is_listening = true,
             .active_tab = .proxy,
+            .proxy_list_mode = .queue,
             .focus_ring = .{},
             .panes = .{
                 .{ .pane_type = .history, .focused = true },
@@ -365,13 +371,12 @@ pub const App = struct {
             }
             return null;
         }
-        if (self.intercept_controller) |ctrl| {
-            if (ctrl.queue.len > 0) {
-                const idx = @min(ctrl.selected_queue_index, ctrl.queue.len - 1);
-                if (ctrl.queue.peek(idx)) |held| {
-                    return self.held_editors.getPtr(held.request.exchange_id);
-                }
-            }
+        if (self.active_tab == .proxy and self.proxy_list_mode == .queue) {
+            const ctrl = self.intercept_controller orelse return null;
+            if (ctrl.queue.len == 0) return null;
+            const idx = @min(ctrl.selected_queue_index, ctrl.queue.len - 1);
+            const held = ctrl.queue.peek(idx) orelse return null;
+            return self.held_editors.getPtr(held.request.exchange_id);
         }
         return null;
     }
@@ -479,12 +484,14 @@ pub const App = struct {
             },
             .proxy => {
                 if (self.focus_ring.active() == .request) {
-                    if (self.intercept_controller) |ctrl| {
-                        if (ctrl.queue.len > 0) {
-                            const idx = @min(ctrl.selected_queue_index, ctrl.queue.len - 1);
-                            if (ctrl.queue.peek(idx)) |held| {
-                                if (self.held_editors.getPtr(held.request.exchange_id)) |ed| {
-                                    return .{ .editor = ed };
+                    if (self.proxy_list_mode == .queue) {
+                        if (self.intercept_controller) |ctrl| {
+                            if (ctrl.queue.len > 0) {
+                                const idx = @min(ctrl.selected_queue_index, ctrl.queue.len - 1);
+                                if (ctrl.queue.peek(idx)) |held| {
+                                    if (self.held_editors.getPtr(held.request.exchange_id)) |ed| {
+                                        return .{ .editor = ed };
+                                    }
                                 }
                             }
                         }
@@ -782,10 +789,11 @@ pub const App = struct {
         return held.request.exchange_id;
     }
 
-    /// Proxy detail panes follow the intercept queue whenever a controller is
-    /// attached. Without one (standalone rendering/tests), keep the legacy
-    /// event selection fallback.
+    /// Proxy detail panes follow the active list mode: the held queue in
+    /// queue mode (legacy event fallback only when no controller is attached
+    /// for standalone rendering/tests), or the captured-history selection.
     fn getProxySelectedExchangeId(self: *const App) ?u64 {
+        if (self.proxy_list_mode == .history) return self.getSelectedExchangeId();
         if (self.intercept_controller != null) return self.getSelectedHeldExchangeId();
         return self.getSelectedExchangeId();
     }
@@ -1501,8 +1509,10 @@ pub const App = struct {
         // rows; key by (id, kind) instead.
         const incoming_tunnel = event.isConnectMethod();
         var found = false;
+        var was_intercepted = false;
         for (self.events.items) |*existing| {
             if (existing.id == event.id and existing.isConnectMethod() == incoming_tunnel) {
+                was_intercepted = (existing.state == .intercepted);
                 existing.* = event;
                 found = true;
                 break;
@@ -1521,6 +1531,18 @@ pub const App = struct {
             if (self.events.items.len > cap) {
                 _ = self.events.orderedRemove(0);
                 if (self.selected_index > 0) self.selected_index -= 1;
+            }
+        }
+
+        if (!was_intercepted and event.state == .intercepted and self.proxy_list_mode == .history) {
+            if (self.intercept_controller) |ctrl| {
+                if (ctrl.queue.len > 0) {
+                    ctrl.selected_queue_index = ctrl.queue.len - 1;
+                    self.proxy_list_mode = .queue;
+                    self.scroll_offset = 0;
+                    self.panes[0].scroll_offset = 0;
+                    self.reloadProxySelectedExchange();
+                }
             }
         }
 
@@ -2031,37 +2053,56 @@ pub const App = struct {
                 }
                 return .{ .err = .{ .message = "No held requests" } };
             },
+            .proxy_history => {
+                if (self.active_tab != .proxy) {
+                    return .{ .err = .{ .message = "/history is available on Proxy and Repeater" } };
+                }
+                self.proxy_list_mode = if (self.proxy_list_mode == .queue) .history else .queue;
+                self.scroll_offset = 0;
+                self.panes[0].scroll_offset = 0;
+                switch (self.proxy_list_mode) {
+                    .history => {
+                        const count = self.getVisibleCount();
+                        if (count == 0) {
+                            self.selected_index = 0;
+                        } else if (self.selected_index >= count) {
+                            self.selected_index = count - 1;
+                        }
+                        self.reloadProxySelectedExchange();
+                        const msg = std.fmt.bufPrint(&self.diag_msg_buf, "Proxy history — {d} events", .{self.getVisibleCount()}) catch "Proxy history";
+                        return .{ .ok = msg };
+                    },
+                    .queue => {
+                        const held_count = if (self.intercept_controller) |ctrl| ctrl.heldCount() else 0;
+                        self.reloadProxySelectedExchange();
+                        const msg = std.fmt.bufPrint(&self.diag_msg_buf, "Intercept queue — {d} held", .{held_count}) catch "Intercept queue";
+                        return .{ .ok = msg };
+                    },
+                }
+            },
             .proxy_open_repeater => {
                 if (self.repeater_manager) |mgr| {
-                    var cloned = false;
-                    if (self.intercept_controller) |ctrl| {
+                    var ex_id: ?u64 = null;
+                    if (self.active_tab == .proxy and self.proxy_list_mode == .history) {
+                        ex_id = self.getSelectedExchangeId();
+                    } else if (self.intercept_controller) |ctrl| {
                         if (ctrl.queue.len > 0) {
                             const idx = @min(ctrl.selected_queue_index, ctrl.queue.len - 1);
                             if (ctrl.queue.peek(idx)) |held| {
-                                if (self.session_store) |store| {
-                                    _ = mgr.createFromExchange(held.request.exchange_id, store) catch |err| {
-                                        return .{ .err = .{ .message = switch (err) {
-                                            error.RequestTruncated => "Cannot clone: request was truncated",
-                                            error.ExchangeEvicted => "Cannot clone: exchange was evicted",
-                                            else => @errorName(err),
-                                        } } };
-                                    };
-                                    cloned = true;
-                                }
+                                ex_id = held.request.exchange_id;
                             }
                         }
                     }
-                    if (!cloned and self.getSelectedExchangeId() != null) {
-                        const ex_id = self.getSelectedExchangeId().?;
+                    if (ex_id == null) ex_id = self.getSelectedExchangeId();
+                    if (ex_id) |id| {
                         if (self.session_store) |store| {
-                            _ = mgr.createFromExchange(ex_id, store) catch |err| {
+                            _ = mgr.createFromExchange(id, store) catch |err| {
                                 return .{ .err = .{ .message = switch (err) {
                                     error.RequestTruncated => "Cannot clone: request was truncated",
                                     error.ExchangeEvicted => "Cannot clone: exchange was evicted",
                                     else => @errorName(err),
                                 } } };
                             };
-                            cloned = true;
                         }
                     }
                 }
@@ -2670,7 +2711,9 @@ pub const App = struct {
                 const store = self.session_store orelse return .{ .err = .{ .message = "Session store not initialized" } };
 
                 var ex_id: ?u64 = null;
-                if (self.intercept_controller) |ic| {
+                if (self.active_tab == .proxy and self.proxy_list_mode == .history) {
+                    ex_id = self.getSelectedExchangeId();
+                } else if (self.intercept_controller) |ic| {
                     if (ic.queue.len > 0) {
                         const idx = @min(ic.selected_queue_index, ic.queue.len - 1);
                         if (ic.queue.peek(idx)) |held| {
@@ -3199,7 +3242,12 @@ pub const App = struct {
     pub fn dispatchAction(self: *App, action: vim.Action) void {
         const act_id: ?@import("command.zig").ActionId = switch (action) {
             .toggle_intercept => .intercept_toggle,
-            .forward_held => .intercept_forward,
+            .forward_held => blk: {
+                if (self.active_tab == .proxy and self.proxy_list_mode == .history) {
+                    break :blk .fuzzer_open_from_proxy;
+                }
+                break :blk .intercept_forward;
+            },
             .drop_held => .intercept_drop,
             .forward_all => .intercept_forward_all,
             .edit_held => .intercept_edit,
@@ -3341,6 +3389,7 @@ pub const App = struct {
                 // Only the held request's pane routes editor keys; History
                 // keeps its list navigation and `x` keeps its intercept toggle.
                 if (self.focus_ring.active() != .request) return null;
+                if (self.proxy_list_mode != .queue) return null;
                 if (self.intercept_controller) |ctrl| {
                     if (ctrl.queue.len > 0) {
                         const idx = @min(ctrl.selected_queue_index, ctrl.queue.len - 1);
@@ -3948,8 +3997,18 @@ pub const App = struct {
             }
         }
 
-        // Enter on the Proxy queue focuses the selected held request (Review).
+        // Enter on the Proxy list selects the active row: history reloads
+        // its captured exchange into the detail panes; the queue focuses the
+        // selected held request (Review).
         if (key.key == .enter and self.active_tab == .proxy and self.focus_ring.active() == .history) {
+            if (self.proxy_list_mode == .history) {
+                const events = self.getVisibleEvents();
+                if (events.len > 0) {
+                    if (self.selected_index >= events.len) self.selected_index = events.len - 1;
+                    self.reloadProxySelectedExchange();
+                }
+                return;
+            }
             if (self.intercept_controller) |ctrl| {
                 if (ctrl.queue.len > 0) {
                     const sel = @min(ctrl.selected_queue_index, ctrl.queue.len - 1);
@@ -4142,7 +4201,7 @@ pub const App = struct {
                 self.dispatchAction(action);
             },
             .next_held => {
-                if (self.active_tab == .proxy and self.intercept_controller != null and self.focus_ring.active() == .history) {
+                if (self.active_tab == .proxy and self.proxy_list_mode == .queue and self.intercept_controller != null and self.focus_ring.active() == .history) {
                     self.dispatchAction(.next_held);
                 } else if (self.search_state.matchCount() > 0) {
                     _ = self.search_state.moveMatch(.next);
@@ -4221,7 +4280,7 @@ pub const App = struct {
             self.docs_scroll_offset = @min(self.docs_scroll_offset + count, max_scroll);
             return;
         }
-        if (self.active_tab == .proxy) {
+        if (self.active_tab == .proxy and self.proxy_list_mode == .queue) {
             if (self.intercept_controller) |ctrl| {
                 if (self.focus_ring.active() != .history) return;
                 if (ctrl.queue.len == 0) return;
@@ -4230,6 +4289,7 @@ pub const App = struct {
                 const step = count % len;
                 ctrl.selected_queue_index = (ctrl.selected_queue_index + step) % len;
                 self.adjustQueueScroll(len, ctrl.selected_queue_index);
+                self.reloadProxySelectedExchange();
                 return;
             }
         }
@@ -4288,6 +4348,9 @@ pub const App = struct {
             self.selected_index = vis_count - 1;
         }
         self.adjustScroll();
+        if (self.active_tab == .proxy and self.proxy_list_mode == .history) {
+            self.reloadProxySelectedExchange();
+        }
     }
 
     pub fn moveUp(self: *App, count: usize) void {
@@ -4307,7 +4370,7 @@ pub const App = struct {
             }
             return;
         }
-        if (self.active_tab == .proxy) {
+        if (self.active_tab == .proxy and self.proxy_list_mode == .queue) {
             if (self.intercept_controller) |ctrl| {
                 if (self.focus_ring.active() != .history) return;
                 if (ctrl.queue.len == 0) return;
@@ -4316,6 +4379,7 @@ pub const App = struct {
                 const step = count % len;
                 ctrl.selected_queue_index = (ctrl.selected_queue_index + len - step) % len;
                 self.adjustQueueScroll(len, ctrl.selected_queue_index);
+                self.reloadProxySelectedExchange();
                 return;
             }
         }
@@ -4376,6 +4440,9 @@ pub const App = struct {
             self.selected_index = 0;
         }
         self.adjustScroll();
+        if (self.active_tab == .proxy and self.proxy_list_mode == .history) {
+            self.reloadProxySelectedExchange();
+        }
     }
 
     pub fn jumpToTop(self: *App) void {
@@ -4387,13 +4454,14 @@ pub const App = struct {
             self.docs_scroll_offset = 0;
             return;
         }
-        if (self.active_tab == .proxy) {
+        if (self.active_tab == .proxy and self.proxy_list_mode == .queue) {
             if (self.intercept_controller) |ctrl| {
                 if (self.focus_ring.active() != .history) return;
                 if (ctrl.queue.len == 0) return;
                 ctrl.clampSelection();
                 ctrl.selected_queue_index = 0;
                 self.adjustQueueScroll(ctrl.queue.len, 0);
+                self.reloadProxySelectedExchange();
                 return;
             }
         }
@@ -4430,6 +4498,9 @@ pub const App = struct {
         self.selected_index = 0;
         self.scroll_offset = 0;
         self.adjustScroll();
+        if (self.active_tab == .proxy and self.proxy_list_mode == .history) {
+            self.reloadProxySelectedExchange();
+        }
     }
 
     pub fn jumpToBottom(self: *App) void {
@@ -4444,13 +4515,14 @@ pub const App = struct {
             self.docs_scroll_offset = @import("views/help.zig").computeMaxScroll(topic, vp_h);
             return;
         }
-        if (self.active_tab == .proxy) {
+        if (self.active_tab == .proxy and self.proxy_list_mode == .queue) {
             if (self.intercept_controller) |ctrl| {
                 if (self.focus_ring.active() != .history) return;
                 if (ctrl.queue.len == 0) return;
                 ctrl.clampSelection();
                 ctrl.selected_queue_index = ctrl.queue.len - 1;
                 self.adjustQueueScroll(ctrl.queue.len, ctrl.selected_queue_index);
+                self.reloadProxySelectedExchange();
                 return;
             }
         }
@@ -4487,6 +4559,9 @@ pub const App = struct {
         if (vis_count > 0) {
             self.selected_index = vis_count - 1;
             self.adjustScroll();
+        }
+        if (self.active_tab == .proxy and self.proxy_list_mode == .history) {
+            self.reloadProxySelectedExchange();
         }
     }
 
@@ -4810,13 +4885,15 @@ pub const App = struct {
         const rep_tot = if (self.repeater_manager) |mgr| mgr.tabs.items.len else 1;
 
         if (self.active_tab == .proxy) {
-            if (self.intercept_controller) |ctrl| {
-                if (ctrl.queue.len > 0) {
-                    const sel = @min(ctrl.selected_queue_index, ctrl.queue.len - 1);
-                    self.adjustQueueScroll(ctrl.queue.len, sel);
-                } else {
-                    self.scroll_offset = 0;
-                    self.panes[0].scroll_offset = 0;
+            if (self.proxy_list_mode == .queue) {
+                if (self.intercept_controller) |ctrl| {
+                    if (ctrl.queue.len > 0) {
+                        const sel = @min(ctrl.selected_queue_index, ctrl.queue.len - 1);
+                        self.adjustQueueScroll(ctrl.queue.len, sel);
+                    } else {
+                        self.scroll_offset = 0;
+                        self.panes[0].scroll_offset = 0;
+                    }
                 }
             }
             if (self.getProxySelectedExchangeId()) |ex_id| {
@@ -4906,6 +4983,7 @@ pub const App = struct {
             self.docs_open,
             self.dockCursorColumn(),
             self.intercept_controller,
+            self.proxy_list_mode == .history,
         );
     }
 };

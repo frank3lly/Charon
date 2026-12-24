@@ -75,13 +75,15 @@ pub const TOPICS = [_]HelpTopic{
         \\
         \\# Panes
         \\
-        \\- History:  Chronological table of captured HTTP exchanges
-        \\- Request:  Raw wire representation of the selected HTTP request
-        \\- Response: Raw wire or decoded body representation of the response
+        \\- Intercept: Requests currently held by the interception gate
+        \\- History:   Captured HTTP exchanges, toggled with /history
+        \\- Request:   Raw wire representation of the selected request
+        \\- Response:  Raw wire or decoded body representation of the response
         \\
         \\# Operations
         \\
-        \\- Navigate exchanges with j/k or arrow keys
+        \\- Navigate the active list with j/k or arrow keys
+        \\- Toggle queue/history with /history
         \\- Switch panes with Tab or Ctrl+W followed by h/j/k/l
         \\- Send request to Repeater for editing and manual replay
         \\- Send request to Fuzzer as a baseline attack template
@@ -104,6 +106,7 @@ pub const TOPICS = [_]HelpTopic{
         \\
         \\# Related Commands
         \\
+        \\    /history
         \\    /repeater
         \\    /fuzzer
         \\    :clear
@@ -793,7 +796,7 @@ pub const TOPIC_ACTIONS = [_]TopicActions{
     },
     .{
         .topic_name = "proxy",
-        .actions = &.{ .proxy_open_repeater, .fuzzer_open_from_proxy, .sessions_clear, .proxy_port },
+        .actions = &.{ .proxy_open_repeater, .proxy_history, .fuzzer_open_from_proxy, .sessions_clear, .proxy_port },
     },
     .{
         .topic_name = "intercept",

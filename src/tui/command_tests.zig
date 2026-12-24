@@ -279,6 +279,38 @@ test "spec 205: command history eviction at 100 limit" {
     try std.testing.expectEqualStrings(":cmd 100", hist.entries[99].text());
 }
 
+test "702: /history is suggested and parsed by workspace" {
+    var scratch: [512]u8 = undefined;
+    var suggestions: [command.max_suggestions]RegistryEntry = undefined;
+
+    const proxy_ctx = ActionContext{ .workspace = .proxy };
+    const proxy_count = command.getSuggestions('/', "hist", proxy_ctx, &suggestions);
+    try std.testing.expectEqual(@as(usize, 1), proxy_count);
+    try std.testing.expectEqual(ActionId.proxy_history, suggestions[0].id);
+    const proxy_parse = command.parseCommand("/history", proxy_ctx, &scratch);
+    try std.testing.expect(proxy_parse == .ok);
+    try std.testing.expectEqual(ActionId.proxy_history, proxy_parse.ok.id);
+
+    const repeater_ctx = ActionContext{ .workspace = .repeater };
+    const repeater_count = command.getSuggestions('/', "hist", repeater_ctx, &suggestions);
+    try std.testing.expectEqual(@as(usize, 1), repeater_count);
+    try std.testing.expectEqual(ActionId.repeater_history, suggestions[0].id);
+    const repeater_parse = command.parseCommand("/history", repeater_ctx, &scratch);
+    try std.testing.expect(repeater_parse == .ok);
+    try std.testing.expectEqual(ActionId.repeater_history, repeater_parse.ok.id);
+
+    const unavailable = [_]Tab{ .dashboard, .fuzzer, .settings, .docs };
+    for (unavailable) |tab| {
+        const ctx = ActionContext{ .workspace = tab };
+        try std.testing.expectEqual(@as(usize, 0), command.getSuggestions('/', "hist", ctx, &suggestions));
+    }
+
+    // Unavailable commands still parse for the held-action diagnostics.
+    const forward_parse = command.parseCommand("/forward", proxy_ctx, &scratch);
+    try std.testing.expect(forward_parse == .ok);
+    try std.testing.expectEqual(ActionId.intercept_forward, forward_parse.ok.id);
+}
+
 test "spec 304: /payloads command arity and subcommands" {
     var scratch: [512]u8 = undefined;
     const ctx = ActionContext{

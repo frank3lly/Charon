@@ -16,6 +16,7 @@ pub const ActionId = enum {
     intercept_previous,
     intercept_next,
     proxy_open_repeater,
+    proxy_history,
     proxy_find,
     proxy_filter,
     proxy_scope,
