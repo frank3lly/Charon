@@ -1507,6 +1507,387 @@ test "702: /intercept toggle keeps history mode" {
     try std.testing.expect(std.mem.indexOf(u8, plain, "1 INTERCEPT") == null);
 }
 
+// =============================================================================
+// 703: /edit lifecycle bound to the selected held request
+// =============================================================================
+
+fn openHeldEditor(env: *HeldQueueTestEnv) !void {
+    env.app.focus_ring.set(.history);
+    env.app.handleKey(.{ .key = .char, .ch = 'e' });
+    try std.testing.expectEqual(@import("vim.zig").Mode.insert, env.app.mode);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.request, env.app.focus_ring.active());
+    try std.testing.expect(env.app.getActiveEditor() != null);
+    try std.testing.expectEqual(@as(usize, 1), env.app.held_editors.count());
+}
+
+fn sendDockCommand(app: *App, text: []const u8) void {
+    app.handleKey(.{ .key = .char, .ch = text[0] });
+    for (text[1..]) |ch| app.handleKey(.{ .key = .char, .ch = ch });
+    app.handleKey(.{ .key = .enter });
+}
+
+test "703: editor binding follows the held queue selection" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    try env.hold(1001, 9999, "GET", "first.binding.test", "/first");
+    try env.hold(1002, 9999, "GET", "second.binding.test", "/second");
+    try openHeldEditor(env);
+
+    env.app.handleKey(.{ .key = .char, .ch = 'X' });
+    env.app.handleKey(.{ .key = .escape });
+    try std.testing.expectEqual(@import("vim.zig").Mode.intercept, env.app.mode);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.request, env.app.focus_ring.active());
+
+    env.app.handleKey(.{ .key = .char, .ch = 'n' });
+    try std.testing.expectEqual(@as(usize, 1), env.ctrl.selected_queue_index);
+    try std.testing.expect(env.app.getActiveEditor() == null);
+    try std.testing.expectEqual(@as(usize, 1), env.app.held_editors.count());
+
+    const second_frame = try renderEnvPlain(env, allocator);
+    defer allocator.free(second_frame);
+    try std.testing.expect(std.mem.indexOf(u8, second_frame, "Editable ·") == null);
+    try std.testing.expect(std.mem.indexOf(u8, second_frame, "/second") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second_frame, "XGET /first") == null);
+
+    env.app.handleKey(.{ .key = .char, .ch = 'p' });
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.selected_queue_index);
+    const ed = env.app.getActiveEditor() orelse return error.TestUnexpectedResult;
+    const bytes = try ed.document.buffer.toOwnedSlice(allocator);
+    defer allocator.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "XGET /first") != null);
+    try std.testing.expectEqual(@as(usize, 1), env.app.held_editors.count());
+
+    const first_frame = try renderEnvPlain(env, allocator);
+    defer allocator.free(first_frame);
+    try std.testing.expect(std.mem.indexOf(u8, first_frame, "Editable · Modified") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first_frame, "XGET /first") != null);
+}
+
+test "703: forwarding the only held request leaves no pinned editor" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    try env.hold(1011, 9999, "GET", "pin.test", "/pin");
+    try openHeldEditor(env);
+    try std.testing.expect(env.app.executeAction(.{ .id = .intercept_forward }) == .ok);
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.queue.len);
+    try std.testing.expectEqual(@as(usize, 0), env.app.held_editors.count());
+    try std.testing.expect(env.app.getActiveEditor() == null);
+    try std.testing.expectEqual(@import("vim.zig").Mode.normal, env.app.mode);
+
+    const plain = try renderEnvPlain(env, allocator);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "0 held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Interception is on — waiting for the first matching request.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Editable ·") == null);
+}
+
+test "703: Esc ladder moves Insert to Review to List" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    try env.hold(1021, 9999, "GET", "ladder.test", "/ladder");
+    try openHeldEditor(env);
+    try std.testing.expectEqual(@import("vim.zig").Mode.insert, env.app.mode);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.request, env.app.focus_ring.active());
+
+    env.app.handleKey(.{ .key = .escape });
+    try std.testing.expectEqual(@import("vim.zig").Mode.intercept, env.app.mode);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.request, env.app.focus_ring.active());
+    try std.testing.expectEqual(@as(usize, 1), env.app.held_editors.count());
+
+    env.app.handleKey(.{ .key = .escape });
+    try std.testing.expectEqual(@import("vim.zig").Mode.intercept, env.app.mode);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.history, env.app.focus_ring.active());
+    try std.testing.expectEqualStrings("Back to the intercept queue", env.app.status_message.?);
+    try std.testing.expectEqual(@as(usize, 1), env.app.held_editors.count());
+    try std.testing.expect(env.app.getActiveEditor() != null);
+}
+
+test "703: edits survive Review, List, and re-entering Edit" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    try env.hold(1031, 9999, "GET", "preserve.test", "/preserve");
+    try openHeldEditor(env);
+    env.app.handleKey(.{ .key = .char, .ch = 'A' });
+    env.app.handleKey(.{ .key = .char, .ch = 'B' });
+    env.app.handleKey(.{ .key = .char, .ch = 'C' });
+
+    env.app.handleKey(.{ .key = .escape });
+    env.app.handleKey(.{ .key = .escape });
+    try std.testing.expectEqual(@import("pane.zig").PaneType.history, env.app.focus_ring.active());
+
+    const ed = env.app.getActiveEditor() orelse return error.TestUnexpectedResult;
+    const before = try ed.document.buffer.toOwnedSlice(allocator);
+    defer allocator.free(before);
+    try std.testing.expect(std.mem.indexOf(u8, before, "ABCGET /preserve") != null);
+
+    env.app.handleKey(.{ .key = .enter });
+    try std.testing.expectEqual(@import("pane.zig").PaneType.request, env.app.focus_ring.active());
+    const review = try renderEnvPlain(env, allocator);
+    defer allocator.free(review);
+    try std.testing.expect(std.mem.indexOf(u8, review, "Editable · Modified") != null);
+    try std.testing.expect(std.mem.indexOf(u8, review, "ABCGET /preserve") != null);
+
+    sendDockCommand(&env.app, "/edit");
+    try std.testing.expectEqual(@import("vim.zig").Mode.insert, env.app.mode);
+    try std.testing.expectEqual(@as(usize, 1), env.app.held_editors.count());
+    const ed2 = env.app.getActiveEditor() orelse return error.TestUnexpectedResult;
+    const after = try ed2.document.buffer.toOwnedSlice(allocator);
+    defer allocator.free(after);
+    try std.testing.expect(std.mem.indexOf(u8, after, "ABCGET /preserve") != null);
+}
+
+test "703: /edit reset restores original bytes and reports diagnostics" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    try env.hold(1041, 9999, "GET", "reset.test", "/reset");
+    try openHeldEditor(env);
+    env.app.handleKey(.{ .key = .char, .ch = 'Z' });
+    env.app.handleKey(.{ .key = .escape });
+    try std.testing.expectEqual(@import("vim.zig").Mode.intercept, env.app.mode);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.request, env.app.focus_ring.active());
+
+    const modified = try renderEnvPlain(env, allocator);
+    defer allocator.free(modified);
+    try std.testing.expect(std.mem.indexOf(u8, modified, "Editable · Modified") != null);
+    try std.testing.expect(std.mem.indexOf(u8, modified, "ZGET /reset") != null);
+
+    const reset_res = env.app.executeAction(.{ .id = .intercept_edit_reset });
+    try std.testing.expect(reset_res == .ok);
+    try std.testing.expectEqualStrings("Edits reset", reset_res.ok);
+    try std.testing.expectEqual(@as(usize, 0), env.app.held_editors.count());
+    try std.testing.expect(env.app.getActiveEditor() == null);
+    try std.testing.expectEqual(@import("vim.zig").Mode.intercept, env.app.mode);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.request, env.app.focus_ring.active());
+
+    const after_reset = try renderEnvPlain(env, allocator);
+    defer allocator.free(after_reset);
+    try std.testing.expect(std.mem.indexOf(u8, after_reset, "Editable ·") == null);
+    try std.testing.expect(std.mem.indexOf(u8, after_reset, "ZGET /reset") == null);
+
+    sendDockCommand(&env.app, "/edit reset");
+    try std.testing.expectEqualStrings("Nothing to reset", env.app.status_message.?);
+
+    sendDockCommand(&env.app, "/edit");
+    try std.testing.expectEqual(@import("vim.zig").Mode.insert, env.app.mode);
+    try std.testing.expectEqual(@as(usize, 1), env.app.held_editors.count());
+    const ed = env.app.getActiveEditor() orelse return error.TestUnexpectedResult;
+    const bytes = try ed.document.buffer.toOwnedSlice(allocator);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("GET /reset HTTP/1.1\r\nHost: reset.test\r\n\r\n", bytes);
+    const raw_frame = try renderEnvPlain(env, allocator);
+    defer allocator.free(raw_frame);
+    try std.testing.expect(std.mem.indexOf(u8, raw_frame, "Editable · Raw") != null);
+
+    // Unknown argument is a dock error, not a silent no-op.
+    env.app.handleKey(.{ .key = .escape });
+    sendDockCommand(&env.app, "/edit bogus");
+    try std.testing.expectEqualStrings("/edit [reset]", env.app.status_message.?);
+    env.app.handleKey(.{ .key = .escape });
+
+    const empty = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer empty.deinit();
+    const res = empty.app.executeAction(.{ .id = .intercept_edit_reset });
+    try std.testing.expect(res == .err);
+    try std.testing.expectEqualStrings("No intercepted request", res.err.message);
+}
+
+test "703: forward sends the editor buffer and removes editor and row" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+    var store = try @import("../session/store.zig").SessionStore.init(allocator, .{});
+    defer store.deinit();
+    env.app.session_store = &store;
+
+    const conn_id = try env.connectClient();
+    try env.hold(1051, conn_id, "GET", "forward-edit.test", "/edit");
+    try openHeldEditor(env);
+
+    const ed = env.app.getActiveEditor() orelse return error.TestUnexpectedResult;
+    const original_len = ed.document.buffer.len();
+    try ed.document.buffer.setCursor(original_len - 2);
+    try ed.document.buffer.insert("X-Edited: yes\r\n");
+    ed.dirty = true;
+
+    try std.testing.expect(env.app.executeAction(.{ .id = .intercept_forward }) == .ok);
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.queue.len);
+    try std.testing.expectEqual(@as(usize, 0), env.app.held_editors.count());
+    try std.testing.expect(env.app.getActiveEditor() == null);
+    try env.drainRing();
+    const ex = store.get(1051) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, ex.request_raw, "X-Edited: yes") != null);
+}
+
+test "703: forward, drop, forward-all, timeout, overflow, and toggle clear editors" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    // Forward.
+    try env.hold(1101, 9999, "GET", "forward-clear.test", "/forward");
+    try openHeldEditor(env);
+    try std.testing.expect(env.app.executeAction(.{ .id = .intercept_forward }) == .ok);
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.queue.len);
+    try std.testing.expectEqual(@as(usize, 0), env.app.held_editors.count());
+    try std.testing.expect(env.app.getActiveEditor() == null);
+
+    // Drop.
+    try env.hold(1102, 9999, "GET", "drop-clear.test", "/drop");
+    try openHeldEditor(env);
+    try std.testing.expect(env.app.executeAction(.{ .id = .intercept_drop }) == .ok);
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.queue.len);
+    try std.testing.expectEqual(@as(usize, 0), env.app.held_editors.count());
+    try std.testing.expect(env.app.getActiveEditor() == null);
+
+    // Forward-all.
+    try env.hold(1103, 9999, "GET", "forward-all-a.test", "/a");
+    try env.hold(1104, 9999, "GET", "forward-all-b.test", "/b");
+    try openHeldEditor(env);
+    try std.testing.expect(env.app.executeAction(.{ .id = .intercept_forward_all }) == .ok);
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.queue.len);
+    try std.testing.expectEqual(@as(usize, 0), env.app.held_editors.count());
+    try std.testing.expect(env.app.getActiveEditor() == null);
+
+    // Timeout sweep.
+    try env.holdWithDeadline(1105, 9999, "GET", "timeout-edit.test", "/timeout", 1_000);
+    try openHeldEditor(env);
+    const swept = env.ctrl.sweepExpired(2_000, &env.listener, null, env.ring);
+    try std.testing.expectEqual(@as(usize, 1), swept);
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.queue.len);
+    try std.testing.expectEqual(@as(usize, 0), env.app.held_editors.count());
+    try std.testing.expect(env.app.getActiveEditor() == null);
+    try env.drainRing();
+    env.app.tick();
+
+    // Toggle off clears the queue and its editor.
+    try env.hold(1106, 9999, "GET", "toggle-edit.test", "/toggle");
+    try openHeldEditor(env);
+    try std.testing.expect(env.app.executeAction(.{ .id = .intercept_toggle }) == .ok);
+    try std.testing.expect(!env.ctrl.enabled);
+    try std.testing.expectEqual(@as(usize, 0), env.ctrl.queue.len);
+    try std.testing.expectEqual(@as(usize, 0), env.app.held_editors.count());
+    try std.testing.expect(env.app.getActiveEditor() == null);
+
+    // Overflow eviction.
+    const small = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 2,
+        .timeout_ns = null,
+    });
+    defer small.deinit();
+    try small.hold(1201, 9999, "GET", "oldest-edit.test", "/oldest");
+    try openHeldEditor(small);
+    try small.hold(1202, 9999, "GET", "middle-edit.test", "/middle");
+    try small.hold(1203, 9999, "GET", "newest-edit.test", "/newest");
+    try std.testing.expectEqual(@as(usize, 2), small.ctrl.queue.len);
+    try std.testing.expectEqual(@as(usize, 0), small.app.held_editors.count());
+    try std.testing.expect(small.app.getActiveEditor() == null);
+}
+
+test "703: selection without an editor renders no editable badge" {
+    const allocator = std.testing.allocator;
+    const env = try HeldQueueTestEnv.init(allocator, .{
+        .enabled = true,
+        .queue_capacity = 4,
+        .timeout_ns = null,
+    });
+    defer env.deinit();
+
+    try env.hold(1301, 9999, "GET", "edit-one.test", "/one");
+    try env.hold(1302, 9999, "GET", "edit-two.test", "/two");
+    try openHeldEditor(env);
+    env.app.handleKey(.{ .key = .escape });
+    env.app.handleKey(.{ .key = .char, .ch = 'n' });
+    try std.testing.expectEqual(@as(usize, 1), env.ctrl.selected_queue_index);
+    try std.testing.expect(env.app.getActiveEditor() == null);
+
+    const plain = try renderEnvPlain(env, allocator);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Editable ·") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "/two") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "/one") == null);
+}
+
+test "703: intercept keys work while Review has focus" {
+    const allocator = std.testing.allocator;
+    {
+        const env = try HeldQueueTestEnv.init(allocator, .{
+            .enabled = true,
+            .queue_capacity = 4,
+            .timeout_ns = null,
+        });
+        defer env.deinit();
+        try env.hold(1401, 9999, "GET", "review-x.test", "/x");
+        try openHeldEditor(env);
+        env.app.handleKey(.{ .key = .escape });
+        try std.testing.expectEqual(@import("pane.zig").PaneType.request, env.app.focus_ring.active());
+        env.app.handleKey(.{ .key = .char, .ch = 'x' });
+        try std.testing.expect(!env.ctrl.enabled);
+        try std.testing.expectEqual(@as(usize, 0), env.ctrl.queue.len);
+        try std.testing.expectEqual(@as(usize, 0), env.app.held_editors.count());
+    }
+    {
+        const env = try HeldQueueTestEnv.init(allocator, .{
+            .enabled = true,
+            .queue_capacity = 4,
+            .timeout_ns = null,
+        });
+        defer env.deinit();
+        const conn_id = try env.connectClient();
+        try env.hold(1402, conn_id, "GET", "review-f.test", "/f");
+        try openHeldEditor(env);
+        env.app.handleKey(.{ .key = .escape });
+        try std.testing.expectEqual(@import("pane.zig").PaneType.request, env.app.focus_ring.active());
+        env.app.handleKey(.{ .key = .char, .ch = 'f' });
+        try std.testing.expectEqual(@as(usize, 0), env.ctrl.queue.len);
+        try std.testing.expectEqual(@as(usize, 0), env.app.held_editors.count());
+        try std.testing.expectEqual(@import("tab_bar.zig").Tab.proxy, env.app.active_tab);
+        try std.testing.expectEqualStrings("Forwarded request", env.app.status_message.?);
+    }
+}
+
 // Spec 506 §3/§6 (BUG-13/28): toggling interception off must clear the held
 // queue, its editors, the intercept mode, and the stale held-request view —
 // while captured history stays intact. Before Stage 500 the toggle only

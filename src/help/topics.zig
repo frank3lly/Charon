@@ -130,8 +130,18 @@ pub const TOPICS = [_]HelpTopic{
         \\- Forward:     Send current held request upstream
         \\- Drop:        Close connection immediately without sending upstream
         \\- Forward All: Flush all held requests in FIFO order
-        \\- Edit:        Open request editor in Insert mode for modification
+        \\- Edit:        Enter Insert on the selected held request (/edit, e, i)
         \\- Next/Prev:   Navigate through pending held requests in queue
+        \\
+        \\# Edit Lifecycle (Proxy Queue)
+        \\
+        \\- Edit:     /edit, e, i -> editor focused in Insert mode; Esc -> Review
+        \\- Review:   Request pane read-only; Esc -> List; i, e, /edit -> Edit
+        \\- List:     Esc from Review focuses the queue list; Enter/e/i -> Review/Edit
+        \\- Resolved: forward/drop/forward-all, timeout, overflow, disconnect,
+        \\             /intercept toggle deinitializes the editor
+        \\- /edit reset discards edits and restores the original request bytes
+        \\- Esc from Review returns to the queue with "Back to the intercept queue"
         \\
         \\# Auto-Forward Timeout
         \\
@@ -145,6 +155,7 @@ pub const TOPICS = [_]HelpTopic{
         \\    /drop
         \\    /forward-all
         \\    /edit
+        \\    /edit reset
         ,
     },
     .{

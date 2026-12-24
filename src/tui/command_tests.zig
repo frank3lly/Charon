@@ -311,6 +311,31 @@ test "702: /history is suggested and parsed by workspace" {
     try std.testing.expectEqual(ActionId.intercept_forward, forward_parse.ok.id);
 }
 
+test "703: /edit argument parsing accepts reset and rejects unknown args" {
+    var scratch: [512]u8 = undefined;
+    const ctx = ActionContext{
+        .workspace = .proxy,
+        .has_held_request = true,
+        .held_queue_len = 1,
+        .held_request_editable = true,
+    };
+
+    const plain = command.parseCommand("/edit", ctx, &scratch);
+    try std.testing.expect(plain == .ok);
+    try std.testing.expectEqual(ActionId.intercept_edit, plain.ok.id);
+    try std.testing.expectEqual(@as(usize, 0), plain.ok.args.len);
+
+    const reset = command.parseCommand("/edit reset", ctx, &scratch);
+    try std.testing.expect(reset == .ok);
+    try std.testing.expectEqual(ActionId.intercept_edit_reset, reset.ok.id);
+    try std.testing.expectEqual(@as(usize, 1), reset.ok.args.len);
+    try std.testing.expectEqualStrings("reset", reset.ok.args[0]);
+
+    const bogus = command.parseCommand("/edit bogus", ctx, &scratch);
+    try std.testing.expect(bogus == .err);
+    try std.testing.expectEqualStrings("/edit [reset]", bogus.err.message);
+}
+
 test "spec 304: /payloads command arity and subcommands" {
     var scratch: [512]u8 = undefined;
     const ctx = ActionContext{

@@ -313,6 +313,12 @@ pub const App = struct {
         self.terminal.disableRawMode();
         self.events.deinit();
         self.search_state.deinit();
+        if (self.intercept_controller) |ctrl| {
+            if (ctrl.on_resolved == &App.onHeldExchangeResolved) {
+                ctrl.on_resolved = null;
+                ctrl.on_resolved_ctx = null;
+            }
+        }
         var it = self.held_editors.valueIterator();
         while (it.next()) |ed| {
             ed.deinit();
@@ -354,7 +360,73 @@ pub const App = struct {
         self.config.deinit();
     }
 
+    fn clearHeldEditors(self: *App) void {
+        var it = self.held_editors.valueIterator();
+        while (it.next()) |ed| ed.deinit();
+        self.held_editors.clearRetainingCapacity();
+    }
+
+    /// Drop editors whose held request has left the queue (timeout, overflow,
+    /// disconnect, or any resolution path that did not remove the editor).
+    pub fn pruneHeldEditors(self: *App) void {
+        if (self.held_editors.count() == 0) return;
+        const ctrl = self.intercept_controller orelse return;
+        if (ctrl.queue.len == 0) {
+            self.clearHeldEditors();
+            if (self.mode == .insert and self.active_tab == .proxy) self.mode = .normal;
+            return;
+        }
+        var stale: std.ArrayListUnmanaged(u64) = .{};
+        defer stale.deinit(self.allocator);
+        var it = self.held_editors.keyIterator();
+        while (it.next()) |key| {
+            var alive = false;
+            var i: usize = 0;
+            while (i < ctrl.queue.len) : (i += 1) {
+                const entry = ctrl.queue.peek(i) orelse break;
+                if (entry.request.exchange_id == key.*) {
+                    alive = true;
+                    break;
+                }
+            }
+            if (!alive) stale.append(self.allocator, key.*) catch {};
+        }
+        var removed_any = false;
+        for (stale.items) |id| {
+            if (self.held_editors.fetchRemove(id)) |kv| {
+                var val = kv.value;
+                val.deinit();
+                removed_any = true;
+            }
+        }
+        if (removed_any and self.mode == .insert and self.active_tab == .proxy) {
+            var selected_has_editor = false;
+            if (ctrl.queue.len > 0) {
+                const idx = @min(ctrl.selected_queue_index, ctrl.queue.len - 1);
+                if (ctrl.queue.peek(idx)) |held| {
+                    selected_has_editor = self.held_editors.contains(held.request.exchange_id);
+                }
+            }
+            if (!selected_has_editor) {
+                self.mode = if (ctrl.queue.len > 0) .intercept else .normal;
+            }
+        }
+    }
+
+    fn onHeldExchangeResolved(ctx: ?*anyopaque, exchange_id: u64) void {
+        _ = exchange_id;
+        const raw = ctx orelse return;
+        const self: *App = @ptrCast(@alignCast(raw));
+        self.pruneHeldEditors();
+    }
+
+    fn attachHeldResolutionCleanup(self: *App, ctrl: *@import("../intercept/controller.zig").InterceptController) void {
+        ctrl.on_resolved = &App.onHeldExchangeResolved;
+        ctrl.on_resolved_ctx = self;
+    }
+
     pub fn getActiveEditor(self: *App) ?*@import("editor/mod.zig").Editor {
+        self.pruneHeldEditors();
         if (self.active_tab == .repeater) {
             if (self.repeater_manager) |mgr| {
                 if (mgr.getSelectedTab()) |tab| {
@@ -373,6 +445,7 @@ pub const App = struct {
         }
         if (self.active_tab == .proxy and self.proxy_list_mode == .queue) {
             const ctrl = self.intercept_controller orelse return null;
+            self.attachHeldResolutionCleanup(ctrl);
             if (ctrl.queue.len == 0) return null;
             const idx = @min(ctrl.selected_queue_index, ctrl.queue.len - 1);
             const held = ctrl.queue.peek(idx) orelse return null;
@@ -1472,6 +1545,7 @@ pub const App = struct {
     }
 
     pub fn tick(self: *App) void {
+        self.pruneHeldEditors();
         // Spec 510 §8 (BUG-29): the SIGHUP flag has exactly one owner — main.
         // App.tick used to consume it here and call triggerReload() with a
         // null config path, reloading defaults instead of the file and
@@ -1546,6 +1620,8 @@ pub const App = struct {
             }
         }
 
+        self.pruneHeldEditors();
+
         if (self.active_filter != null) {
             self.triggerFilterRebuild();
         }
@@ -1556,11 +1632,7 @@ pub const App = struct {
     /// held-request viewers. Called on every intercept toggle in both
     /// directions so the Proxy tab never shows a queue that no longer exists.
     fn resetInterceptSession(self: *App) void {
-        var it = self.held_editors.iterator();
-        while (it.next()) |entry| {
-            entry.value_ptr.deinit();
-        }
-        self.held_editors.clearRetainingCapacity();
+        self.clearHeldEditors();
         self.editor_g_pending = false;
 
         if (self.mode == .intercept) self.mode = .normal;
@@ -2002,6 +2074,7 @@ pub const App = struct {
                 }
                 if (self.intercept_controller) |ctrl| {
                     if (ctrl.queue.len == 0) return .{ .err = .{ .message = "No intercepted request" } };
+                    self.attachHeldResolutionCleanup(ctrl);
                     ctrl.clampSelection();
                     const held_ptr = ctrl.queue.peek(ctrl.selected_queue_index) orelse return .{ .err = .{ .message = "No intercepted request" } };
                     const ex_id = held_ptr.request.exchange_id;
@@ -2032,6 +2105,22 @@ pub const App = struct {
                     }
                 }
                 return .{ .err = .{ .message = "No intercepted request" } };
+            },
+            .intercept_edit_reset => {
+                if (self.active_tab != .proxy) {
+                    return .{ .err = .{ .message = "No intercepted request" } };
+                }
+                const ctrl = self.intercept_controller orelse return .{ .err = .{ .message = "No intercepted request" } };
+                if (ctrl.queue.len == 0) return .{ .err = .{ .message = "No intercepted request" } };
+                ctrl.clampSelection();
+                const held_ptr = ctrl.queue.peek(ctrl.selected_queue_index) orelse return .{ .err = .{ .message = "No intercepted request" } };
+                const ex_id = held_ptr.request.exchange_id;
+                if (self.held_editors.fetchRemove(ex_id)) |kv| {
+                    var val = kv.value;
+                    val.deinit();
+                    return .{ .ok = "Edits reset" };
+                }
+                return .{ .ok = "Nothing to reset" };
             },
             .intercept_previous => {
                 if (self.intercept_controller) |ctrl| {
@@ -3874,6 +3963,18 @@ pub const App = struct {
                     }
                 }
             }
+            // Esc from the Proxy queue Request pane returns focus to the list.
+            if (self.active_tab == .proxy and self.proxy_list_mode == .queue and self.focus_ring.active() == .request and (self.mode == .normal or self.mode == .intercept)) {
+                self.focus_ring.set(.history);
+                self.panes[0].focused = true;
+                self.panes[1].focused = false;
+                self.panes[2].focused = false;
+                self.status_message = "Back to the intercept queue";
+                self.dock.clear();
+                self.key_accum.clear();
+                self.editor_g_pending = false;
+                return;
+            }
             self.mode = .normal;
             self.dock.clear();
             self.key_accum.clear();
@@ -4101,7 +4202,16 @@ pub const App = struct {
         // global bindings (1-5, gt/gT, Tab, Ctrl-w, /, :, q, Ctrl-c) still work.
         if ((self.mode == .normal or self.mode == .intercept)) {
             if (self.getNormalEditorTarget()) |ed| {
-                if (self.routeEditorNormalKey(ed, key)) {
+                // Proxy Review is read-only: intercept keys and the i/e edit
+                // triggers stay owned by the Vim action map.
+                var proxy_review_key = false;
+                if (self.active_tab == .proxy and key.key == .char and !key.modifiers.ctrl and !key.modifiers.alt) {
+                    proxy_review_key = switch (key.ch) {
+                        'x', 'f', 'd', 'a', 'n', 'p', 'r', 'e', 'i', 'I', 'A', 'o', 'O' => true,
+                        else => false,
+                    };
+                }
+                if (!proxy_review_key and self.routeEditorNormalKey(ed, key)) {
                     return;
                 }
             } else {

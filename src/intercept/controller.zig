@@ -33,6 +33,10 @@ pub const InterceptController = struct {
     queue: HeldQueue,
     timeout_ns: ?u64,
     selected_queue_index: usize,
+    /// Optional observer invoked after an entry is resolved (used by the TUI
+    /// to drop held editors in the same tick; no ownership transfer).
+    on_resolved: ?*const fn (ctx: ?*anyopaque, exchange_id: u64) void = null,
+    on_resolved_ctx: ?*anyopaque = null,
 
     pub const Options = struct {
         enabled: bool = false,
@@ -179,7 +183,7 @@ pub const InterceptController = struct {
         session_store: ?*SessionStore,
         event_ring: anytype,
     ) void {
-        _ = self;
+        const resolved_exchange_id = entry.request.exchange_id;
         switch (resolution) {
             .forward, .forward_all, .timeout, .overflow => {
                 const conn_opt = listener.findConnectionById(entry.request.connection_id);
@@ -275,6 +279,7 @@ pub const InterceptController = struct {
                 mut_entry.deinit();
             },
         }
+        if (self.on_resolved) |cb| cb(self.on_resolved_ctx, resolved_exchange_id);
     }
 
     pub fn forwardHeld(

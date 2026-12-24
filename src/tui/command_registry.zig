@@ -139,9 +139,9 @@ pub const REGISTRY = [_]RegistryEntry{
         .id = .intercept_edit,
         .sigil = '/',
         .name = "edit",
-        .usage = "/edit",
-        .summary = "enter Insert mode",
-        .arity = .{ .exact = 0 },
+        .usage = "/edit [reset]",
+        .summary = "edit held request or reset edits on the held request",
+        .arity = .{ .range = .{ .min = 0, .max = 1 } },
         .is_available = availHeldEditable,
         .shortcut = "[e]",
     },
@@ -858,6 +858,19 @@ pub fn parseCommand(
                 return .{ .err = .{ .offset = 0, .message = entry.usage } };
             }
         },
+    }
+
+    if (entry.id == .intercept_edit and args.len == 1) {
+        if (std.ascii.eqlIgnoreCase(args[0], "reset")) {
+            return .{
+                .ok = .{
+                    .id = .intercept_edit_reset,
+                    .args = args,
+                    .located_args = located_args,
+                },
+            };
+        }
+        return .{ .err = .{ .offset = 0, .message = entry.usage } };
     }
 
     // Numeric checks for :port

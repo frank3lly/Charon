@@ -146,6 +146,23 @@ Toggle the Proxy left pane between the intercept queue and the captured
 traffic history list. On the Repeater workspace, \(aq/history\(aq keeps its
 existing behavior of toggling that tab\(aqs send history.
 .TP
+.BI "/edit [" "reset" "]"
+Edit the selected held request in the Proxy intercept queue. Without an
+argument, focus the Request pane and enter Insert mode using the existing
+editor for that exchange (or create one from the original request bytes).
+With "reset", discard that editor and restore the original request bytes; the
+next /edit recreates it from the held request. Forward always sends the editor
+buffer when an editor exists. The editor lifecycle is:
+.nf
+Edit     (Insert): /edit, e, i        editor focused; Esc -> Review
+Review   (Normal): Esc from Edit      Request pane read-only; Esc -> List;
+                                      i/e//edit -> Edit
+List     (Normal): Esc from Review    queue list focused; Enter/e/i -> Review/Edit
+Resolved:         /forward, /drop,    editor deinitialized with the request
+                  /forward-all, timeout, overflow, disconnect,
+                  /intercept toggle
+.fi
+.TP
 .BI "/filter " expression
 Filter proxy history entries based on criteria.
 .TP

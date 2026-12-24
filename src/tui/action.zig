@@ -13,6 +13,7 @@ pub const ActionId = enum {
     intercept_drop,
     intercept_forward_all,
     intercept_edit,
+    intercept_edit_reset,
     intercept_previous,
     intercept_next,
     proxy_open_repeater,
