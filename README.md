@@ -82,7 +82,7 @@ instructions:
   registration, plugin help topics, opt-in config, hot reload, and an example
   plugin (`examples/plugins/logger.zig`); trust model and review checklist in
   [docs/plugins.md](docs/plugins.md).
-- **Configurable keybindings**: 63 stable action ids, per-context defaults and
+- **Configurable keybindings**: 64 stable action ids, per-context defaults and
   overlay precedence, chord support, conflict validation, and reload support.
 - **Documentation workspace** (`:docs`, 22 canonical topics), man page
   [`docs/charon.1`](docs/charon.1), and opt-in configured keybindings.

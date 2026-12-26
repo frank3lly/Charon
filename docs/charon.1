@@ -116,7 +116,8 @@ open, the tab is selectable with 6 and scrolls with j/k, gg/G.
 Initiate graceful shutdown.
 .TP
 .B ":clear"
-Clear current session history.
+Clear current session history after a prominent confirmation popup
+(\(aqy\(aq confirms; \(aqn\(aq or Esc cancels).
 .TP
 .B ":ca"
 Manage CA certificates and inspect fingerprint.
@@ -136,10 +137,15 @@ newer response, and Esc or /diff again to close the view. A new send marks an op
 diff as stale.
 .TP
 .B "/fuzzer"
-Switch to the Fuzzer workspace.
+Switch to the Fuzzer workspace. In Proxy history mode, Shift+F (uppercase
+\(aqF\(aq) also clones the selected completed exchange into the Fuzzer; plain
+\(aqf\(aq) remains the held-request forward action.
 .TP
-.BI "/find " query
-Search for matching strings across visible events and document buffers.
+.BI "/find [" query "]"
+Open the Proxy occurrence picker: an fzf-style bottom menu over the captured
+traffic. Type to filter matching occurrences across request and response lines
+(use Up/Down to move); Enter selects the request and opens its Request or
+Response pane, and Esc cancels. Supplying a query opens the picker prefiltered.
 .TP
 .B "/history"
 Toggle the Proxy left pane between the intercept queue and the captured
@@ -163,8 +169,17 @@ Resolved:         /forward, /drop,    editor deinitialized with the request
                   /intercept toggle
 .fi
 .TP
-.BI "/filter " expression
-Filter proxy history entries based on criteria.
+.BI "/filter [" "clear|" "expression" "]"
+On the Proxy tab with no arguments, open the fzf-style filter picker listing
+observed filter values (status, method, host) and available field templates.
+Type to narrow the options; Enter on an option fills the query, a valid query
+shows an Apply row plus matching requests, and selecting a request opens it in
+the Proxy panes. Esc cancels. The colon form
+.BI ":filter " expression
+and
+.BI ":filter clear"
+apply or clear a filter directly; the predicate fields are host, method,
+status, content_type, path, and error_state.
 .TP
 .BI "/scope " rule
 Configure include/exclude target URL and domain scope rules.

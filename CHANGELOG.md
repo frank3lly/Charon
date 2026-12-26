@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   enters Insert on the selected held request, Esc moves Insert -> Review ->
   List with the editor content readable and edits preserved, and `/edit reset`
   discards edits and restores the original request bytes.
+- Proxy `/find` and `/filter` now open fzf-style bottom pickers: `/find`
+  lists matching occurrences across captured request/response lines and opens
+  the selected request/response pane; `/filter` lists filter parameters,
+  observed values, and templates, previews matching requests, and lets you
+  apply a filter or open a selected request.
 
 ### Changed
 
@@ -30,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Held editors are released with their request on every resolution path, and
   Esc from a held request returns to the queue list with
   `Back to the intercept queue`.
+- Proxy history cloning to the Fuzzer moved from `f` to `F` (Shift+F); plain
+  `f` remains forward-only. The `:clear` confirmation is rendered as a
+  prominent bordered popup, and the Proxy filter no longer mixes CONNECT tunnel
+  rows with HTTP exchanges that share the same numeric exchange ID.
 
 ## [1.0.0] - 2026-12-20
 

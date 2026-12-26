@@ -16,6 +16,8 @@ const keybind = @import("keybind.zig");
 const CommandDock = command_dock.CommandDock;
 const search = @import("search.zig");
 const SearchState = search.SearchState;
+const picker_mod = @import("picker.zig");
+const filter_mod = @import("../filter/mod.zig");
 
 const Terminal = terminal_mod.Terminal;
 const KeyEvent = terminal_mod.KeyEvent;
@@ -37,6 +39,21 @@ pub const HelpOverlay = struct {
 /// Proxy left pane list mode: held requests by default, captured traffic on
 /// demand via /history.
 pub const ProxyListMode = enum { queue, history };
+
+/// Events can share numeric IDs across CONNECT-tunnel and HTTP exchange
+/// domains (Spec 510); filter results must key on both fields.
+const EventKey = struct {
+    id: u64,
+    is_tunnel: bool,
+
+    fn fromEvent(ev: *const Event) EventKey {
+        return .{ .id = ev.id, .is_tunnel = ev.isConnectMethod() };
+    }
+
+    fn eql(a: EventKey, b: EventKey) bool {
+        return a.id == b.id and a.is_tunnel == b.is_tunnel;
+    }
+};
 
 pub const App = struct {
     allocator: std.mem.Allocator,
@@ -126,15 +143,16 @@ pub const App = struct {
     cookie_jar: *@import("../cookies/mod.zig").CookieJar,
     cookie_list_buf: [2048]u8 = undefined,
     active_filter: ?@import("../filter/mod.zig").CompiledFilter = null,
-    visible_exchange_ids: std.ArrayList(u64),
+    visible_exchange_ids: std.ArrayList(EventKey),
     visible_events: std.ArrayList(Event),
     filter_generation: u64 = 0,
     filter_rebuild_generation: u64 = 0,
     filter_rebuild_in_progress: bool = false,
     filter_rebuild_idx: usize = 0,
-    filter_rebuild_candidate: std.ArrayList(u64),
+    filter_rebuild_candidate: std.ArrayList(EventKey),
     filter_total_sessions: usize = 0,
-    filter_rebuild_prev_selected_id: ?u64 = null,
+    filter_rebuild_prev_selected: ?EventKey = null,
+    picker: picker_mod.State = .{},
 
     pub const ConfirmationType = enum {
         discard_unsent_edits,
@@ -288,14 +306,15 @@ pub const App = struct {
             .scope = app_scope,
             .cookie_jar = cookie_jar,
             .active_filter = null,
-            .visible_exchange_ids = std.ArrayList(u64).init(allocator),
+            .visible_exchange_ids = std.ArrayList(EventKey).init(allocator),
             .visible_events = std.ArrayList(Event).init(allocator),
             .filter_generation = 0,
             .filter_rebuild_generation = 0,
             .filter_rebuild_in_progress = false,
             .filter_rebuild_idx = 0,
-            .filter_rebuild_candidate = std.ArrayList(u64).init(allocator),
+            .filter_rebuild_candidate = std.ArrayList(EventKey).init(allocator),
             .filter_total_sessions = 0,
+            .picker = picker_mod.State.init(),
         };
     }
 
@@ -871,14 +890,36 @@ pub const App = struct {
         return self.getSelectedExchangeId();
     }
 
+    fn filterSessionItem(self: *const App, ev: *const Event) filter_mod.SessionItem {
+        if (!ev.isConnectMethod()) {
+            if (self.session_store) |store| {
+                if (store.get(ev.id)) |ex| {
+                    return filter_mod.SessionItem.fromExchange(ex);
+                }
+            }
+        }
+        return filter_mod.SessionItem.fromEvent(ev);
+    }
+
+    fn currentFilterSelectionKey(self: *const App) ?EventKey {
+        const vis = self.getVisibleEvents();
+        if (self.selected_index < vis.len) return EventKey.fromEvent(&vis[self.selected_index]);
+        return null;
+    }
+
+    fn replaceActiveFilter(self: *App, replacement: ?filter_mod.CompiledFilter) void {
+        const prev_key = self.currentFilterSelectionKey();
+        if (self.active_filter) |*f| f.deinit();
+        self.active_filter = replacement;
+        self.triggerFilterRebuildWithPrev(prev_key);
+    }
+
     pub fn triggerFilterRebuild(self: *App) void {
-        const prev_id: ?u64 = if (self.visible_events.items.len > 0)
-            if (self.selected_index < self.visible_events.items.len) self.visible_events.items[self.selected_index].id else null
-        else if (self.events.items.len > 0)
-            if (self.selected_index < self.events.items.len) self.events.items[self.selected_index].id else null
-        else
-            null;
-        self.filter_rebuild_prev_selected_id = prev_id;
+        self.triggerFilterRebuildWithPrev(self.currentFilterSelectionKey());
+    }
+
+    fn triggerFilterRebuildWithPrev(self: *App, prev_key: ?EventKey) void {
+        self.filter_rebuild_prev_selected = prev_key;
 
         self.filter_generation +%= 1;
         self.filter_rebuild_generation = self.filter_generation;
@@ -907,22 +948,14 @@ pub const App = struct {
         const total = self.events.items.len;
         const end_idx = @min(self.filter_rebuild_idx + max_batch, total);
 
-        const filter_predicate = @import("../filter/predicate.zig");
-
-        for (self.events.items[self.filter_rebuild_idx..end_idx]) |ev| {
+        for (self.events.items[self.filter_rebuild_idx..end_idx]) |*ev| {
             if (self.active_filter) |*f| {
-                const item = if (self.session_store) |store| blk: {
-                    if (store.get(ev.id)) |ex| {
-                        break :blk filter_predicate.SessionItem.fromExchange(ex);
-                    }
-                    break :blk filter_predicate.SessionItem.fromEvent(&ev);
-                } else filter_predicate.SessionItem.fromEvent(&ev);
-
+                const item = self.filterSessionItem(ev);
                 if (item.matches(f)) {
-                    self.filter_rebuild_candidate.append(ev.id) catch {};
+                    self.filter_rebuild_candidate.append(EventKey.fromEvent(ev)) catch {};
                 }
             } else {
-                self.filter_rebuild_candidate.append(ev.id) catch {};
+                self.filter_rebuild_candidate.append(EventKey.fromEvent(ev)) catch {};
             }
         }
 
@@ -935,14 +968,14 @@ pub const App = struct {
 
     pub fn finishFilterRebuild(self: *App) void {
         self.filter_rebuild_in_progress = false;
-        const prev_selected_id = self.filter_rebuild_prev_selected_id;
+        const prev_key = self.filter_rebuild_prev_selected;
 
         if (self.active_filter == null) {
             self.visible_exchange_ids.clearRetainingCapacity();
             self.visible_events.clearRetainingCapacity();
-            if (prev_selected_id) |prev_id| {
-                for (self.events.items, 0..) |ev, i| {
-                    if (ev.id == prev_id) {
+            if (prev_key) |pk| {
+                for (self.events.items, 0..) |*ev, i| {
+                    if (EventKey.eql(EventKey.fromEvent(ev), pk)) {
                         self.selected_index = i;
                         self.reloadProxySelectedExchange();
                         return;
@@ -960,50 +993,50 @@ pub const App = struct {
         self.visible_exchange_ids.appendSlice(self.filter_rebuild_candidate.items) catch {};
 
         self.visible_events.clearRetainingCapacity();
-        for (self.visible_exchange_ids.items) |id| {
-            for (self.events.items) |ev| {
-                if (ev.id == id) {
-                    self.visible_events.append(ev) catch {};
+        for (self.visible_exchange_ids.items) |key| {
+            for (self.events.items) |*ev| {
+                if (EventKey.eql(EventKey.fromEvent(ev), key)) {
+                    self.visible_events.append(ev.*) catch {};
                     break;
                 }
             }
         }
 
-        self.updateSelectionAfterFilter(prev_selected_id);
+        self.updateSelectionAfterFilter(prev_key);
     }
 
-    pub fn updateSelectionAfterFilter(self: *App, prev_selected_id: ?u64) void {
+    pub fn updateSelectionAfterFilter(self: *App, prev_key: ?EventKey) void {
         if (self.visible_exchange_ids.items.len == 0) {
             self.selected_index = 0;
             self.clearProxyViewers();
             return;
         }
 
-        const prev_id = prev_selected_id orelse {
+        const pk = prev_key orelse {
             self.selected_index = 0;
             self.reloadProxySelectedExchange();
             return;
         };
 
         // 1. Preserve selection if still visible
-        for (self.visible_exchange_ids.items, 0..) |id, i| {
-            if (id == prev_id) {
+        for (self.visible_exchange_ids.items, 0..) |key, i| {
+            if (EventKey.eql(key, pk)) {
                 self.selected_index = i;
                 self.reloadProxySelectedExchange();
                 return;
             }
         }
 
-        // 2. Select next higher visible ID
-        for (self.visible_exchange_ids.items, 0..) |id, i| {
-            if (id > prev_id) {
+        // 2. Select next higher visible ID (same ID domain preferred)
+        for (self.visible_exchange_ids.items, 0..) |key, i| {
+            if (key.id > pk.id or (key.id == pk.id and key.is_tunnel == pk.is_tunnel)) {
                 self.selected_index = i;
                 self.reloadProxySelectedExchange();
                 return;
             }
         }
 
-        // 3. Select previous visible ID -> last visible item
+        // 3. Select previous visible item
         self.selected_index = self.visible_exchange_ids.items.len - 1;
         self.reloadProxySelectedExchange();
     }
@@ -1625,6 +1658,9 @@ pub const App = struct {
         if (self.active_filter != null) {
             self.triggerFilterRebuild();
         }
+        if (self.picker.active) {
+            self.refreshPicker();
+        }
     }
 
     /// Spec 506 §3: clears intercept-session state without touching captured
@@ -2199,7 +2235,12 @@ pub const App = struct {
                 return .{ .ok = "Cloned to Repeater" };
             },
             .proxy_find => {
-                if (request.args.len == 0) return .{ .err = .{ .message = "/find <query>" } };
+                if (self.active_tab == .proxy) {
+                    const initial = if (request.args.len > 0) request.args[0] else "";
+                    self.beginPicker(.find, initial);
+                    return .{ .ok = "" };
+                }
+                if (request.args.len == 0) return .{ .err = .{ .message = "/find [query]" } };
                 self.beginSearch(self.focusedSearchTarget()) catch {};
                 _ = self.search_state.appendSlice(request.args[0]);
                 self.updateSearchMatches() catch {};
@@ -2207,6 +2248,21 @@ pub const App = struct {
                 return .{ .ok = "Search committed" };
             },
             .proxy_filter, .global_filter => {
+                if (request.id == .proxy_filter and self.active_tab == .proxy) {
+                    var qbuf: [512]u8 = undefined;
+                    var qlen: usize = 0;
+                    for (request.args, 0..) |arg, idx| {
+                        if (idx > 0 and qlen < qbuf.len) {
+                            qbuf[qlen] = ' ';
+                            qlen += 1;
+                        }
+                        const n = @min(arg.len, qbuf.len - qlen);
+                        @memcpy(qbuf[qlen .. qlen + n], arg[0..n]);
+                        qlen += n;
+                    }
+                    self.beginPicker(.filter, qbuf[0..qlen]);
+                    return .{ .ok = "" };
+                }
                 if (request.args.len == 0) {
                     if (self.active_filter) |f| {
                         return .{ .ok = f.source };
@@ -2215,21 +2271,14 @@ pub const App = struct {
                     }
                 }
                 if (request.args.len == 1 and std.mem.eql(u8, request.args[0], "clear")) {
-                    if (self.active_filter) |*f| {
-                        f.deinit();
-                        self.active_filter = null;
-                    }
-                    self.triggerFilterRebuild();
+                    self.replaceActiveFilter(null);
                     return .{ .ok = "Filter cleared" };
                 }
 
-                const filter_mod = @import("../filter/mod.zig");
                 const parse_res = filter_mod.parseFilter(self.allocator, request.located_args);
                 switch (parse_res) {
                     .ok => |compiled| {
-                        if (self.active_filter) |*f| f.deinit();
-                        self.active_filter = compiled;
-                        self.triggerFilterRebuild();
+                        self.replaceActiveFilter(compiled);
                         return .{ .ok = "Filter applied" };
                     },
                     .err => |diag| {
@@ -3238,6 +3287,7 @@ pub const App = struct {
             .drop_held => .drop_held,
             .forward_all => .forward_all,
             .edit_held => .edit_held,
+            .clone_fuzzer => .clone_fuzzer,
             .next_held => .next_held,
             .previous_held => .previous_held,
             .open_repeater => .open_repeater,
@@ -3331,15 +3381,11 @@ pub const App = struct {
     pub fn dispatchAction(self: *App, action: vim.Action) void {
         const act_id: ?@import("command.zig").ActionId = switch (action) {
             .toggle_intercept => .intercept_toggle,
-            .forward_held => blk: {
-                if (self.active_tab == .proxy and self.proxy_list_mode == .history) {
-                    break :blk .fuzzer_open_from_proxy;
-                }
-                break :blk .intercept_forward;
-            },
+            .forward_held => .intercept_forward,
             .drop_held => .intercept_drop,
             .forward_all => .intercept_forward_all,
             .edit_held => .intercept_edit,
+            .clone_fuzzer => .fuzzer_open_from_proxy,
             .previous_held => .intercept_previous,
             .next_held => .intercept_next,
             .open_repeater => .proxy_open_repeater,
@@ -3363,6 +3409,485 @@ pub const App = struct {
                 },
                 .err => |diag| self.status_message = diag.message,
             }
+        }
+    }
+
+    fn pickerPrefix(kind: picker_mod.Kind) []const u8 {
+        return switch (kind) {
+            .find => "/find ",
+            .filter => "/filter ",
+        };
+    }
+
+    fn appendDockText(self: *App, text: []const u8) void {
+        if (std.unicode.Utf8View.init(text)) |view_const| {
+            var view = view_const;
+            var it = view.iterator();
+            while (it.nextCodepoint()) |cp| self.dock.appendChar(cp);
+        } else |_| {
+            for (text) |b| self.dock.appendChar(b);
+        }
+    }
+
+    fn beginPicker(self: *App, kind: picker_mod.Kind, initial: []const u8) void {
+        self.picker.clear();
+        self.picker.active = true;
+        self.picker.kind = kind;
+        self.mode = .search;
+        self.dock.clear();
+        self.dock.setText(pickerPrefix(kind));
+        self.appendDockText(initial);
+        self.refreshPicker();
+    }
+
+    pub fn pickerQuery(self: *const App) []const u8 {
+        if (!self.picker.active) return "";
+        const prefix = pickerPrefix(self.picker.kind);
+        const text = self.dock.getText();
+        if (text.len < prefix.len) return "";
+        if (!std.mem.eql(u8, text[0..prefix.len], prefix)) return "";
+        return text[prefix.len..];
+    }
+
+    fn closePicker(self: *App) void {
+        self.picker.clear();
+        self.mode = .normal;
+        self.dock.clear();
+        self.key_accum.clear();
+        self.editor_g_pending = false;
+    }
+
+    fn cancelPicker(self: *App) void {
+        self.closePicker();
+    }
+
+    fn pickerMaxVisibleRows(self: *const App) usize {
+        const rows = self.terminal.rows;
+        if (rows <= 14) return 3;
+        return @min(@as(usize, rows - 14), 10);
+    }
+
+    fn pickerTextMatches(label: []const u8, detail: []const u8, query: []const u8) bool {
+        if (query.len == 0) return true;
+        if (std.ascii.indexOfIgnoreCase(label, query) != null) return true;
+        return std.ascii.indexOfIgnoreCase(detail, query) != null;
+    }
+
+    fn sanitizeSnippet(src: []const u8, out: []u8) []const u8 {
+        var n: usize = 0;
+        for (src) |b| {
+            if (n >= out.len) break;
+            out[n] = if (b < 0x20 or b == 0x7f) ' ' else b;
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    fn addRawOccurrences(
+        self: *App,
+        ev: *const Event,
+        raw: []const u8,
+        location: []const u8,
+        focus: picker_mod.Focus,
+        query: []const u8,
+        added: *bool,
+    ) void {
+        var start: usize = 0;
+        var line_no: usize = 1;
+        while (start < raw.len and self.picker.items_len < picker_mod.max_items) {
+            const nl = std.mem.indexOfScalarPos(u8, raw, start, '\n') orelse raw.len;
+            var end = nl;
+            if (end > start and raw[end - 1] == '\r') end -= 1;
+            const line = raw[start..end];
+            if (std.ascii.indexOfIgnoreCase(line, query)) |pos| {
+                const item = self.picker.addItem() orelse break;
+                item.kind = .find_occurrence;
+                item.exchange_id = ev.id;
+                item.is_tunnel = false;
+                item.focus = focus;
+                item.setLabelFmt("#{d} {s} {s} {s}{s}", .{ ev.id, location, ev.getMethod(), ev.getHost(), ev.getPath() });
+                const pre: usize = 28;
+                const post: usize = 64;
+                const slice_start = if (pos > pre) pos - pre else 0;
+                const slice_end = @min(line.len, pos + query.len + post);
+                var clean_buf: [180]u8 = undefined;
+                const clean = sanitizeSnippet(line[slice_start..slice_end], &clean_buf);
+                item.setDetailFmt("L{d} {s}{s}{s}", .{
+                    line_no,
+                    if (slice_start > 0) "..." else "",
+                    clean,
+                    if (slice_end < line.len) "..." else "",
+                });
+                added.* = true;
+            }
+            if (nl >= raw.len) break;
+            start = nl + 1;
+            line_no += 1;
+        }
+    }
+
+    fn buildFindPickerItems(self: *App, query: []const u8) void {
+        const events = self.getVisibleEvents();
+        if (query.len == 0) {
+            for (events) |*ev| {
+                const item = self.picker.addItem() orelse break;
+                item.kind = .find_occurrence;
+                item.exchange_id = ev.id;
+                item.is_tunnel = ev.isConnectMethod();
+                item.focus = .request;
+                item.setLabelFmt("#{d} {s} {s}{s}", .{ ev.id, ev.getMethod(), ev.getHost(), ev.getPath() });
+                if (ev.status) |st| {
+                    item.setDetailFmt("{s}  status {d}", .{ @tagName(ev.state), st });
+                } else {
+                    item.setDetailFmt("{s}", .{@tagName(ev.state)});
+                }
+            }
+            return;
+        }
+
+        for (events) |*ev| {
+            if (self.picker.items_len >= picker_mod.max_items) break;
+            var added = false;
+            if (!ev.isConnectMethod()) {
+                if (self.session_store) |store| {
+                    if (store.get(ev.id)) |ex| {
+                        self.addRawOccurrences(ev, ex.request_raw, "REQ", .request, query, &added);
+                        if (ex.response_raw) |raw| {
+                            self.addRawOccurrences(ev, raw, "RES", .response, query, &added);
+                        }
+                    }
+                }
+            }
+            if (!added and search.eventMatches(ev, query)) {
+                const item = self.picker.addItem() orelse break;
+                item.kind = .find_occurrence;
+                item.exchange_id = ev.id;
+                item.is_tunnel = ev.isConnectMethod();
+                item.focus = .request;
+                item.setLabelFmt("#{d} {s} {s}{s}", .{ ev.id, ev.getMethod(), ev.getHost(), ev.getPath() });
+                if (ev.status) |st| {
+                    item.setDetailFmt("summary match  status {d}", .{st});
+                } else {
+                    item.setDetail("summary match");
+                }
+            }
+        }
+    }
+
+    fn parsePickerFilter(self: *App, text: []const u8) filter_mod.ParseFilterResult {
+        var args: [17]filter_mod.LocatedArg = undefined;
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < text.len and n < args.len) {
+            while (i < text.len and (text[i] == ' ' or text[i] == '\t' or text[i] == '\n' or text[i] == '\r')) : (i += 1) {}
+            if (i >= text.len) break;
+            const start = i;
+            while (i < text.len and text[i] != ' ' and text[i] != '\t' and text[i] != '\n' and text[i] != '\r') : (i += 1) {}
+            args[n] = .{ .bytes = text[start..i], .start_byte = @intCast(start) };
+            n += 1;
+        }
+        return filter_mod.parseFilter(self.allocator, args[0..n]);
+    }
+
+    fn filterQueryMatchCount(self: *const App, filter: *const filter_mod.CompiledFilter) usize {
+        var count: usize = 0;
+        for (self.events.items) |*ev| {
+            const item = self.filterSessionItem(ev);
+            if (filter_mod.matchesSessionItem(filter, item)) count += 1;
+        }
+        return count;
+    }
+
+    fn addFilterOptionItem(self: *App, query: []const u8, label: []const u8, detail: []const u8) void {
+        if (self.picker.items_len >= picker_mod.max_items) return;
+        if (!pickerTextMatches(label, detail, query)) return;
+        const item = self.picker.addItem() orelse return;
+        item.kind = .filter_option;
+        item.setLabel(label);
+        item.setDetail(detail);
+    }
+
+    fn buildFilterPickerItems(self: *App, raw_query: []const u8) void {
+        const query = std.mem.trim(u8, raw_query, " \t\r\n");
+
+        if (query.len > 0) {
+            const parse_res = self.parsePickerFilter(query);
+            switch (parse_res) {
+                .ok => |compiled_val| {
+                    var compiled = compiled_val;
+                    defer compiled.deinit();
+                    const count = self.filterQueryMatchCount(&compiled);
+                    if (self.picker.addItem()) |item| {
+                        item.kind = .apply_filter;
+                        item.setLabelFmt("Apply filter: {s}", .{query});
+                        item.setDetailFmt("{d} matching request{s}", .{ count, if (count == 1) "" else "s" });
+                    }
+                    for (self.events.items) |*ev| {
+                        if (self.picker.items_len >= picker_mod.max_items) break;
+                        const sitem = self.filterSessionItem(ev);
+                        if (!filter_mod.matchesSessionItem(&compiled, sitem)) continue;
+                        const item = self.picker.addItem() orelse break;
+                        item.kind = .filter_request;
+                        item.exchange_id = ev.id;
+                        item.is_tunnel = ev.isConnectMethod();
+                        item.focus = .request;
+                        item.setLabelFmt("#{d} {s} {s}{s}", .{ ev.id, ev.getMethod(), ev.getHost(), ev.getPath() });
+                        if (ev.status) |st| {
+                            item.setDetailFmt("{s}  status {d}", .{ @tagName(ev.state), st });
+                        } else {
+                            item.setDetailFmt("{s}", .{@tagName(ev.state)});
+                        }
+                    }
+                    return;
+                },
+                .err => {},
+            }
+        }
+
+        const query_is_clear = std.ascii.eqlIgnoreCase(query, "clear");
+        if (query_is_clear or (self.active_filter != null and pickerTextMatches("clear", "Remove active filter", query))) {
+            if (self.picker.addItem()) |item| {
+                item.kind = .clear_filter;
+                item.setLabel("clear");
+                item.setDetail("Remove active filter");
+            }
+        }
+
+        var statuses: [32]u16 = undefined;
+        var status_counts: [32]usize = [_]usize{0} ** 32;
+        var status_n: usize = 0;
+        var methods: [16][]const u8 = undefined;
+        var method_counts: [16]usize = [_]usize{0} ** 16;
+        var method_n: usize = 0;
+        var hosts: [24][]const u8 = undefined;
+        var host_counts: [24]usize = [_]usize{0} ** 24;
+        var host_n: usize = 0;
+
+        for (self.events.items) |*ev| {
+            const sitem = self.filterSessionItem(ev);
+            if (sitem.status) |st| {
+                var found = false;
+                for (statuses[0..status_n], 0..) |sv, i| {
+                    if (sv == st) {
+                        status_counts[i] += 1;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found and status_n < statuses.len) {
+                    statuses[status_n] = st;
+                    status_counts[status_n] = 1;
+                    status_n += 1;
+                }
+            }
+            if (sitem.method.len > 0) {
+                var found = false;
+                for (methods[0..method_n], 0..) |mv, i| {
+                    if (std.ascii.eqlIgnoreCase(mv, sitem.method)) {
+                        method_counts[i] += 1;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found and method_n < methods.len) {
+                    methods[method_n] = sitem.method;
+                    method_counts[method_n] = 1;
+                    method_n += 1;
+                }
+            }
+            if (sitem.host.len > 0) {
+                var found = false;
+                for (hosts[0..host_n], 0..) |hv, i| {
+                    if (std.ascii.eqlIgnoreCase(hv, sitem.host)) {
+                        host_counts[i] += 1;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found and host_n < hosts.len) {
+                    hosts[host_n] = sitem.host;
+                    host_counts[host_n] = 1;
+                    host_n += 1;
+                }
+            }
+        }
+
+        var label_buf: [192]u8 = undefined;
+        var detail_buf: [240]u8 = undefined;
+        for (statuses[0..status_n], 0..) |st, i| {
+            const label = std.fmt.bufPrint(&label_buf, "status={d}", .{st}) catch continue;
+            const detail = std.fmt.bufPrint(&detail_buf, "{d} request{s}", .{ status_counts[i], if (status_counts[i] == 1) "" else "s" }) catch "";
+            self.addFilterOptionItem(query, label, detail);
+        }
+        for (methods[0..method_n], 0..) |method, i| {
+            const label = std.fmt.bufPrint(&label_buf, "method={s}", .{method}) catch continue;
+            const detail = std.fmt.bufPrint(&detail_buf, "{d} request{s}", .{ method_counts[i], if (method_counts[i] == 1) "" else "s" }) catch "";
+            self.addFilterOptionItem(query, label, detail);
+        }
+        for (hosts[0..host_n], 0..) |host, i| {
+            const label = std.fmt.bufPrint(&label_buf, "host={s}", .{host}) catch continue;
+            const detail = std.fmt.bufPrint(&detail_buf, "{d} request{s}", .{ host_counts[i], if (host_counts[i] == 1) "" else "s" }) catch "";
+            self.addFilterOptionItem(query, label, detail);
+        }
+
+        const FilterTemplate = struct { label: []const u8, detail: []const u8 };
+        const templates = [_]FilterTemplate{
+            .{ .label = "status=", .detail = "HTTP status code or range, e.g. 200, 400..499" },
+            .{ .label = "method=", .detail = "HTTP method, e.g. GET, POST" },
+            .{ .label = "host=", .detail = "Host glob, e.g. *.example.com" },
+            .{ .label = "path=", .detail = "Exact path or path~regex, e.g. path=/login" },
+            .{ .label = "content_type=", .detail = "MIME alias: json, html, form, xml, or type/subtype" },
+            .{ .label = "error_state=true", .detail = "Only failed or timed-out exchanges" },
+            .{ .label = "error_state=false", .detail = "Only exchanges without terminal errors" },
+        };
+        for (templates) |tmpl| {
+            if (!pickerTextMatches(tmpl.label, tmpl.detail, query)) continue;
+            if (self.picker.items_len >= picker_mod.max_items) break;
+            const item = self.picker.addItem() orelse break;
+            item.kind = .filter_template;
+            item.setLabel(tmpl.label);
+            item.setDetail(tmpl.detail);
+        }
+    }
+
+    fn refreshPicker(self: *App) void {
+        if (!self.picker.active) return;
+        self.picker.items_len = 0;
+        const query = self.pickerQuery();
+        switch (self.picker.kind) {
+            .find => self.buildFindPickerItems(query),
+            .filter => self.buildFilterPickerItems(query),
+        }
+        self.picker.clampSelection();
+    }
+
+    fn applyPickerFilter(self: *App, raw_expr: []const u8) bool {
+        const expr = std.mem.trim(u8, raw_expr, " \t\r\n");
+        if (expr.len == 0) return false;
+        const parse_res = self.parsePickerFilter(expr);
+        switch (parse_res) {
+            .ok => |compiled_val| {
+                self.proxy_list_mode = .history;
+                self.scroll_offset = 0;
+                self.panes[0].scroll_offset = 0;
+                self.focus_ring.set(.history);
+                self.panes[0].focused = true;
+                self.panes[1].focused = false;
+                self.panes[2].focused = false;
+                self.replaceActiveFilter(compiled_val);
+                while (self.filter_rebuild_in_progress) self.stepFilterRebuild();
+                return true;
+            },
+            .err => |diag| {
+                self.status_message = diag.message;
+                return false;
+            },
+        }
+    }
+
+    fn selectPickerExchange(self: *App, item: *const picker_mod.Item) void {
+        const exchange_id = item.exchange_id orelse return;
+        self.active_tab = .proxy;
+        self.proxy_list_mode = .history;
+        self.scroll_offset = 0;
+        self.panes[0].scroll_offset = 0;
+
+        const vis = self.getVisibleEvents();
+        var found_idx: ?usize = null;
+        for (vis, 0..) |*ev, i| {
+            if (ev.id == exchange_id and ev.isConnectMethod() == item.is_tunnel) {
+                found_idx = i;
+                break;
+            }
+        }
+        if (found_idx == null) {
+            // Fallback when the list is unfiltered but old history selection
+            // was still on queue mode.
+            const all = self.events.items;
+            for (all, 0..) |*ev, i| {
+                if (ev.id == exchange_id and ev.isConnectMethod() == item.is_tunnel) {
+                    found_idx = i;
+                    break;
+                }
+            }
+        }
+        if (found_idx) |idx| {
+            self.selected_index = idx;
+            self.adjustScroll();
+            self.reloadProxySelectedExchange();
+            const pane: PaneType = if (item.focus == .response) .response else .request;
+            self.focus_ring.set(pane);
+            self.panes[0].focused = false;
+            self.panes[1].focused = (pane == .request);
+            self.panes[2].focused = (pane == .response);
+        }
+    }
+
+    fn acceptPickerSelection(self: *App) void {
+        if (!self.picker.active) return;
+        const item_ptr = self.picker.selectedItem() orelse {
+            if (self.picker.kind == .filter) {
+                const query = std.mem.trim(u8, self.pickerQuery(), " \t\r\n");
+                if (query.len > 0) {
+                    const parse_res = self.parsePickerFilter(query);
+                    switch (parse_res) {
+                        .ok => |compiled_val| {
+                            var compiled = compiled_val;
+                            compiled.deinit();
+                        },
+                        .err => |diag| self.status_message = diag.message,
+                    }
+                }
+            }
+            return;
+        };
+        const item = item_ptr.*;
+
+        switch (item.kind) {
+            .find_occurrence => {
+                self.selectPickerExchange(&item);
+                self.closePicker();
+            },
+            .filter_template => {
+                self.dock.setText(pickerPrefix(.filter));
+                self.appendDockText(item.label());
+                self.picker.selected = 0;
+                self.refreshPicker();
+            },
+            .clear_filter => {
+                self.replaceActiveFilter(null);
+                while (self.filter_rebuild_in_progress) self.stepFilterRebuild();
+                self.proxy_list_mode = .history;
+                self.focus_ring.set(.history);
+                self.panes[0].focused = true;
+                self.panes[1].focused = false;
+                self.panes[2].focused = false;
+                self.status_message = "Filter cleared";
+                self.closePicker();
+            },
+            .filter_option => {
+                self.dock.setText(pickerPrefix(.filter));
+                self.appendDockText(item.label());
+                self.picker.selected = 0;
+                self.refreshPicker();
+            },
+            .apply_filter => {
+                if (self.applyPickerFilter(self.pickerQuery())) {
+                    self.status_message = "Filter applied";
+                    self.closePicker();
+                }
+            },
+            .filter_request => {
+                var expr_buf: [512]u8 = undefined;
+                const raw = std.mem.trim(u8, self.pickerQuery(), " \t\r\n");
+                const n = @min(raw.len, expr_buf.len);
+                @memcpy(expr_buf[0..n], raw[0..n]);
+                if (self.applyPickerFilter(expr_buf[0..n])) {
+                    self.selectPickerExchange(&item);
+                    self.status_message = "Filter applied";
+                    self.closePicker();
+                }
+            },
         }
     }
 
@@ -3936,7 +4461,11 @@ pub const App = struct {
         // Escape handling
         if (key.key == .escape) {
             if (self.mode == .search) {
-                self.cancelSearch();
+                if (self.picker.active) {
+                    self.cancelPicker();
+                } else {
+                    self.cancelSearch();
+                }
                 return;
             }
             if (self.help_overlay) |help_ov| {
@@ -3975,6 +4504,17 @@ pub const App = struct {
                 self.editor_g_pending = false;
                 return;
             }
+            if (self.active_tab == .proxy and self.proxy_list_mode == .history and self.focus_ring.active() != .history and (self.mode == .normal or self.mode == .intercept)) {
+                self.focus_ring.set(.history);
+                self.panes[0].focused = true;
+                self.panes[1].focused = false;
+                self.panes[2].focused = false;
+                self.status_message = "Back to the history list";
+                self.dock.clear();
+                self.key_accum.clear();
+                self.editor_g_pending = false;
+                return;
+            }
             self.mode = .normal;
             self.dock.clear();
             self.key_accum.clear();
@@ -3989,8 +4529,44 @@ pub const App = struct {
             return;
         }
 
-        // Search mode handling
+        // Search / interactive picker mode handling
         if (self.mode == .search) {
+            if (self.picker.active) {
+                const prefix = pickerPrefix(self.picker.kind);
+                switch (key.key) {
+                    .enter => {
+                        self.acceptPickerSelection();
+                        return;
+                    },
+                    .up => {
+                        self.picker.moveSelection(-1);
+                        return;
+                    },
+                    .down => {
+                        self.picker.moveSelection(1);
+                        return;
+                    },
+                    .backspace => {
+                        if (self.dock.input_len <= prefix.len) {
+                            self.cancelPicker();
+                        } else {
+                            self.dock.backspace();
+                            self.picker.selected = 0;
+                            self.refreshPicker();
+                        }
+                        return;
+                    },
+                    .char => {
+                        if (!key.modifiers.ctrl and !key.modifiers.alt) {
+                            self.dock.appendChar(key.ch);
+                            self.picker.selected = 0;
+                            self.refreshPicker();
+                        }
+                        return;
+                    },
+                    else => return,
+                }
+            }
             switch (key.key) {
                 .enter => {
                     self.commitSearch();
@@ -4089,7 +4665,11 @@ pub const App = struct {
                     }
                     self.dock.appendChar(key.ch);
                     if (std.mem.eql(u8, self.dock.getText(), "/find ")) {
-                        self.beginSearch(self.focusedSearchTarget()) catch {};
+                        self.beginPicker(.find, "");
+                        return;
+                    }
+                    if (std.mem.eql(u8, self.dock.getText(), "/filter ")) {
+                        self.beginPicker(.filter, "");
                         return;
                     }
                     return;
@@ -4307,7 +4887,7 @@ pub const App = struct {
                 _ = self.search_state.moveMatch(.previous);
                 self.jumpToCurrentMatch();
             },
-            .toggle_intercept, .forward_held, .drop_held, .forward_all, .edit_held, .previous_held, .open_repeater, .repeater_send, .new_repeater_tab, .close_repeater_tab, .toggle_history, .next_repeater_instance, .previous_repeater_instance => {
+            .toggle_intercept, .forward_held, .drop_held, .forward_all, .edit_held, .clone_fuzzer, .previous_held, .open_repeater, .repeater_send, .new_repeater_tab, .close_repeater_tab, .toggle_history, .next_repeater_instance, .previous_repeater_instance => {
                 self.dispatchAction(action);
             },
             .next_held => {
@@ -4919,8 +5499,20 @@ pub const App = struct {
             sug_count = self.collectDockSuggestions(self.mode, self.dock.getText(), &suggestions_buf, null);
         }
 
-        const is_search_active = (self.mode == .search or (self.search_state.phase == .committed and self.search_state.matchCount() > 0));
-        const disp = self.search_state.currentMatchDisplay();
+        const is_search_active = if (self.picker.active)
+            true
+        else
+            (self.mode == .search or (self.search_state.phase == .committed and self.search_state.matchCount() > 0));
+        var disp_current: usize = 0;
+        var disp_total: usize = 0;
+        if (self.picker.active) {
+            disp_current = if (self.picker.items_len > 0) self.picker.selected + 1 else 0;
+            disp_total = self.picker.items_len;
+        } else {
+            const disp = self.search_state.currentMatchDisplay();
+            disp_current = disp.current;
+            disp_total = disp.total;
+        }
 
         var tele_extra: ?@import("status_bar.zig").TelemetryInfo = null;
         if (self.intercept_controller) |ctrl| {
@@ -5055,6 +5647,43 @@ pub const App = struct {
             };
         };
 
+        var overlay_lines_buf: [10]view_mod.OverlayLine = undefined;
+        var overlay_line_count: usize = 0;
+        var overlay_title_buf: [128]u8 = undefined;
+        var frame_overlay: ?view_mod.FrameOverlay = null;
+        if (self.confirmation_modal) |conf| {
+            frame_overlay = .{
+                .kind = .confirm,
+                .message = conf.prompt,
+                .footer = "Press y to confirm · n / Esc to cancel",
+            };
+        } else if (self.picker.active) {
+            const max_visible = self.pickerMaxVisibleRows();
+            var start: usize = 0;
+            if (self.picker.selected >= max_visible) start = self.picker.selected - max_visible + 1;
+            const end = @min(self.picker.items_len, start + max_visible);
+            for (self.picker.items[start..end], 0..) |*item, offset| {
+                overlay_lines_buf[overlay_line_count] = .{
+                    .label = item.label(),
+                    .detail = item.detail(),
+                    .selected = (start + offset) == self.picker.selected,
+                };
+                overlay_line_count += 1;
+            }
+            const kind_label = if (self.picker.kind == .find) "FIND" else "FILTER";
+            const title = std.fmt.bufPrint(&overlay_title_buf, "{s}  {d} {s}  ·  ↑↓ select · Enter open · Esc cancel", .{
+                kind_label,
+                self.picker.items_len,
+                if (self.picker.items_len == 1) "match" else "matches",
+            }) catch kind_label;
+            frame_overlay = .{
+                .kind = .picker,
+                .title = title,
+                .lines = overlay_lines_buf[0..overlay_line_count],
+            };
+        }
+        const active_query = if (self.picker.active) self.pickerQuery() else self.search_state.querySlice();
+
         try renderFullFrame(
             writer,
             self.terminal.cols,
@@ -5071,9 +5700,9 @@ pub const App = struct {
             self.dock.selected_suggestion,
             self.is_listening,
             is_search_active,
-            disp.current,
-            disp.total,
-            self.search_state.querySlice(),
+            disp_current,
+            disp_total,
+            active_query,
             proxy_state,
             tele_extra,
             self.getActiveEditor(),
@@ -5094,6 +5723,7 @@ pub const App = struct {
             self.dockCursorColumn(),
             self.intercept_controller,
             self.proxy_list_mode == .history,
+            frame_overlay,
         );
     }
 };

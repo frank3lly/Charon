@@ -84,6 +84,9 @@ pub const TOPICS = [_]HelpTopic{
         \\
         \\- Navigate the active list with j/k or arrow keys
         \\- Toggle queue/history with /history
+        \\- History mode: F clones selected completed request to Fuzzer; r to Repeater
+        \\- /find [query] opens an occurrence picker; Enter opens the result pane
+        \\- /filter opens a filter-options picker on Proxy (type, select, Enter)
         \\- Switch panes with Tab or Ctrl+W followed by h/j/k/l
         \\- Send request to Repeater for editing and manual replay
         \\- Send request to Fuzzer as a baseline attack template
@@ -384,11 +387,19 @@ pub const TOPICS = [_]HelpTopic{
         \\- path:         path=/v1/login, path~^/admin/.*
         \\- error_state:  error_state=true, error_state=false
         \\
+        \\# Interactive Filter Picker (Proxy)
+        \\
+        \\On the Proxy tab, /filter opens an fzf-style bottom menu listing observed
+        \\values (status, method, host) plus field templates. Type to narrow; Up/Down
+        \\select; Enter on a value fills the query; a valid query shows "Apply filter"
+        \\and matching requests; selecting a request opens it in the Proxy panes.
+        \\Esc cancels. /find offers the same bottom picker for matched occurrences.
+        \\
         \\# Commands
         \\
         \\    :filter <expression>
         \\    :filter clear
-        \\    /filter <expression>
+        \\    /filter [clear|<expression>]
         ,
     },
     .{
@@ -696,8 +707,8 @@ pub const TOPICS = [_]HelpTopic{
         \\
         \\# Search
         \\
-        \\- /find <q>:   Search within current pane or history table
-        \\- n / N:       Jump to next / previous search match
+        \\- /find [q]:   Proxy occurrence picker; Enter opens request/response pane
+        \\- n / N:       Jump to next / previous search match (legacy search)
         \\
         \\# Remapping
         \\
@@ -718,8 +729,9 @@ pub const TOPICS = [_]HelpTopic{
         \\  move_word_backward, move_word_end, move_line_start, move_first_non_whitespace, move_line_end,
         \\  delete_char, enter_insert, append_insert, insert_line_start, append_line_end,
         \\  open_line_below, open_line_above, enter_visual_char, enter_visual_line, toggle_intercept,
-        \\  forward_held, drop_held, forward_all, edit_held, next_held, previous_held, open_repeater,
-        \\  repeater_send, new_repeater_tab, close_repeater_tab, toggle_history, next_repeater_instance,
+        \\  forward_held, drop_held, forward_all, edit_held, clone_fuzzer, next_held,
+        \\  previous_held, open_repeater, repeater_send, new_repeater_tab, close_repeater_tab,
+        \\  toggle_history, next_repeater_instance,
         \\  previous_repeater_instance, yank, cycle_sort
         ,
     },

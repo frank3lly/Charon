@@ -141,12 +141,13 @@ test "spec 205: arity and numeric boundaries" {
     var scratch: [512]u8 = undefined;
     const ctx = ActionContext{ .workspace = .proxy };
 
-    // Wrong arity returns usage text
+    // /find accepts an optional query; multiple query tokens still error
     const res_find_no_args = command.parseCommand("/find", ctx, &scratch);
-    try std.testing.expectEqualStrings("/find <query>", res_find_no_args.err.message);
+    try std.testing.expect(res_find_no_args == .ok);
+    try std.testing.expectEqual(ActionId.proxy_find, res_find_no_args.ok.id);
 
     const res_find_extra_args = command.parseCommand("/find a b", ctx, &scratch);
-    try std.testing.expectEqualStrings("/find <query>", res_find_extra_args.err.message);
+    try std.testing.expectEqualStrings("/find [query]", res_find_extra_args.err.message);
 
     // :port valid
     const res_port = command.parseCommand(":port 8080", ctx, &scratch);

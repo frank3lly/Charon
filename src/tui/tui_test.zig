@@ -459,6 +459,7 @@ test "Command dock: suggestions compose in-frame and the dock is never erased" {
         null,
         null,
         false,
+        null,
     );
 
     const frame = fbs.getWritten();
@@ -1356,7 +1357,11 @@ test "702: f clones in history mode and reports empty queue in queue mode" {
     try addCompletedExchange(&env.app, &store, 501, "GET", "fuzz.test", "/fuzz", 200, 3);
     env.app.proxy_list_mode = .history;
     env.app.focus_ring.set(.history);
+    // History clone-to-Fuzzer moved to Shift+F; plain f is forward-only.
     env.app.handleKey(.{ .key = .char, .ch = 'f' });
+    try std.testing.expectEqual(@import("tab_bar.zig").Tab.proxy, env.app.active_tab);
+    try std.testing.expectEqualStrings("No intercepted request", env.app.status_message.?);
+    env.app.handleKey(.{ .key = .char, .ch = 'F' });
     try std.testing.expectEqual(@import("tab_bar.zig").Tab.fuzzer, env.app.active_tab);
     try std.testing.expectEqual(@as(?u64, 501), env.app.fuzzer_controller.?.model.source_exchange_id);
     try std.testing.expectEqualStrings("Cloned to Fuzzer", env.app.status_message.?);
@@ -1886,6 +1891,283 @@ test "703: intercept keys work while Review has focus" {
         try std.testing.expectEqual(@import("tab_bar.zig").Tab.proxy, env.app.active_tab);
         try std.testing.expectEqualStrings("Forwarded request", env.app.status_message.?);
     }
+}
+
+// =============================================================================
+// Proxy picker (/find, /filter), confirmation modal, Shift+F
+// =============================================================================
+
+test "Proxy filter: CONNECT and HTTP rows with the same numeric ID stay distinct" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    var store = try @import("../session/store.zig").SessionStore.init(allocator, .{});
+    defer store.deinit();
+    app.session_store = &store;
+    app.terminal.cols = 140;
+    app.terminal.rows = 40;
+
+    _ = try store.insertRequest(1, 1, .http, "lab.test", 80, "GET /filter HTTP/1.1\r\nHost: lab.test\r\n\r\n");
+    try store.complete(1, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n", 502, 0, 1);
+
+    var tunnel = Event.init();
+    tunnel.id = 1;
+    tunnel.setMethod("CONNECT");
+    tunnel.setHost("lab.test");
+    tunnel.setPath("lab.test:443");
+    tunnel.status = 200;
+    try app.upsertEvent(tunnel);
+
+    var http = Event.init();
+    http.id = 1;
+    http.setMethod("GET");
+    http.setHost("lab.test");
+    http.setPath("/filter");
+    http.status = 502;
+    try app.upsertEvent(http);
+
+    try std.testing.expectEqual(@as(usize, 2), app.events.items.len);
+
+    // status=502 must show only the HTTP exchange, never the CONNECT tunnel.
+    try std.testing.expect(app.executeAction(.{ .id = .global_filter, .args = &.{"status=502"}, .located_args = &.{.{ .bytes = "status=502", .start_byte = 0 }} }) == .ok);
+    app.tick();
+    try std.testing.expectEqual(@as(usize, 1), app.getVisibleCount());
+    try std.testing.expectEqualStrings("GET", app.getVisibleEvents()[0].getMethod());
+    try std.testing.expectEqual(@as(?u16, 502), app.getVisibleEvents()[0].status);
+
+    // status=200 must show only the CONNECT tunnel, not HTTP exchange 1.
+    try std.testing.expect(app.executeAction(.{ .id = .global_filter, .args = &.{"status=200"}, .located_args = &.{.{ .bytes = "status=200", .start_byte = 0 }} }) == .ok);
+    app.tick();
+    try std.testing.expectEqual(@as(usize, 1), app.getVisibleCount());
+    try std.testing.expectEqualStrings("CONNECT", app.getVisibleEvents()[0].getMethod());
+}
+
+test "Proxy /find opens fzf picker, shows occurrences, and opens selected request/response" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    var store = try @import("../session/store.zig").SessionStore.init(allocator, .{});
+    defer store.deinit();
+    app.session_store = &store;
+    app.proxy_list_mode = .history;
+    app.terminal.cols = 140;
+    app.terminal.rows = 40;
+
+    const raw_req = "GET /filter?category=Gifts HTTP/1.1\r\nHost: lab.test\r\n\r\n";
+    _ = try store.insertRequest(10, 1, .http, "lab.test", 80, raw_req);
+    const raw_resp = "HTTP/1.1 200 OK\r\nContent-Length: 21\r\n\r\nGifts response body!!";
+    try store.complete(10, raw_resp, 200, 21, 1);
+    var ev = Event.init();
+    ev.id = 10;
+    ev.setMethod("GET");
+    ev.setHost("lab.test");
+    ev.setPath("/filter?category=Gifts");
+    ev.status = 200;
+    ev.state = .forwarded;
+    try app.upsertEvent(ev);
+
+    // Typing "/find " in the dock switches directly into the bottom picker.
+    app.handleKey(.{ .key = .char, .ch = '/' });
+    for ("find ") |ch| app.handleKey(.{ .key = .char, .ch = ch });
+    try std.testing.expect(app.picker.active);
+    try std.testing.expectEqual(@import("picker.zig").Kind.find, app.picker.kind);
+    try std.testing.expectEqual(@import("vim.zig").Mode.search, app.mode);
+    try std.testing.expect(app.picker.items_len > 0);
+
+    for ("Gifts") |ch| app.handleKey(.{ .key = .char, .ch = ch });
+    try std.testing.expect(app.picker.items_len >= 2);
+    var saw_req = false;
+    var saw_resp = false;
+    for (app.picker.items[0..app.picker.items_len]) |item| {
+        if (std.mem.indexOf(u8, item.label(), "REQ") != null and std.mem.indexOf(u8, item.detail(), "Gifts") != null) saw_req = true;
+        if (std.mem.indexOf(u8, item.label(), "RES") != null and std.mem.indexOf(u8, item.detail(), "Gifts") != null) saw_resp = true;
+    }
+    try std.testing.expect(saw_req);
+    try std.testing.expect(saw_resp);
+
+    const picker_frame = try renderAppPlainSize(&app, allocator, 140, 40);
+    defer allocator.free(picker_frame);
+    try std.testing.expect(std.mem.indexOf(u8, picker_frame, "FIND") != null);
+    try std.testing.expect(std.mem.indexOf(u8, picker_frame, "Gifts") != null);
+
+    // Move to the response occurrence and open it.
+    var resp_idx: usize = 0;
+    for (app.picker.items[0..app.picker.items_len], 0..) |item, i| {
+        if (std.mem.indexOf(u8, item.label(), "RES") != null) {
+            resp_idx = i;
+            break;
+        }
+    }
+    app.picker.selected = resp_idx;
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expect(!app.picker.active);
+    try std.testing.expectEqual(@import("vim.zig").Mode.normal, app.mode);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.response, app.focus_ring.active());
+    try std.testing.expectEqual(@as(usize, 0), app.selected_index);
+    try std.testing.expect(app.proxy_list_mode == .history);
+    try std.testing.expect(app.getSelectedExchangeId() == 10);
+}
+
+test "Proxy /filter opens options picker, previews matches, and selects a request" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.terminal.cols = 140;
+    app.terminal.rows = 40;
+
+    const statuses = [_]u16{ 200, 404, 502 };
+    for (statuses, 1..) |st, id| {
+        var ev = Event.init();
+        ev.id = id;
+        ev.setMethod(if (id == 2) "POST" else "GET");
+        ev.setHost("lab.test");
+        ev.setPath("/item");
+        ev.status = st;
+        try app.upsertEvent(ev);
+    }
+
+    app.handleKey(.{ .key = .char, .ch = '/' });
+    for ("filter ") |ch| app.handleKey(.{ .key = .char, .ch = ch });
+    try std.testing.expect(app.picker.active);
+    try std.testing.expectEqual(@import("picker.zig").Kind.filter, app.picker.kind);
+
+    var saw_status_option = false;
+    var saw_method_option = false;
+    var saw_template = false;
+    for (app.picker.items[0..app.picker.items_len]) |item| {
+        if (std.mem.eql(u8, item.label(), "status=200")) saw_status_option = true;
+        if (std.mem.eql(u8, item.label(), "method=POST")) saw_method_option = true;
+        if (std.mem.eql(u8, item.label(), "content_type=")) saw_template = true;
+    }
+    try std.testing.expect(saw_status_option);
+    try std.testing.expect(saw_method_option);
+    try std.testing.expect(saw_template);
+
+    const options_frame = try renderAppPlainSize(&app, allocator, 140, 40);
+    defer allocator.free(options_frame);
+    try std.testing.expect(std.mem.indexOf(u8, options_frame, "FILTER") != null);
+    try std.testing.expect(std.mem.indexOf(u8, options_frame, "status=200") != null);
+
+    // Type a valid filter: picker turns into Apply + matching request rows.
+    for ("status=404") |ch| app.handleKey(.{ .key = .char, .ch = ch });
+    try std.testing.expect(app.picker.items_len >= 2);
+    try std.testing.expectEqual(@import("picker.zig").ItemKind.apply_filter, app.picker.items[0].kind);
+    try std.testing.expectEqual(@import("picker.zig").ItemKind.filter_request, app.picker.items[1].kind);
+    try std.testing.expectEqual(@as(?u64, 2), app.picker.items[1].exchange_id);
+
+    // Select the request row and open it.
+    app.picker.selected = 1;
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expect(!app.picker.active);
+    try std.testing.expect(app.active_filter != null);
+    try std.testing.expectEqual(@as(usize, 1), app.getVisibleCount());
+    try std.testing.expectEqual(@as(?u64, 2), app.getSelectedExchangeId());
+    try std.testing.expectEqual(@import("pane.zig").PaneType.request, app.focus_ring.active());
+    try std.testing.expectEqualStrings("Filter applied", app.status_message.?);
+}
+
+test "Proxy /filter picker: selecting an option applies it; invalid query reports diagnostic" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.terminal.cols = 140;
+    app.terminal.rows = 40;
+
+    var e1 = Event.init();
+    e1.id = 1;
+    e1.setMethod("GET");
+    e1.setHost("lab.test");
+    e1.setPath("/a");
+    e1.status = 200;
+    try app.upsertEvent(e1);
+    var e2 = Event.init();
+    e2.id = 2;
+    e2.setMethod("GET");
+    e2.setHost("lab.test");
+    e2.setPath("/b");
+    e2.status = 404;
+    try app.upsertEvent(e2);
+
+    _ = app.executeAction(.{ .id = .proxy_filter });
+    try std.testing.expect(app.picker.active);
+    var idx: usize = 0;
+    for (app.picker.items[0..app.picker.items_len], 0..) |item, i| {
+        if (std.mem.eql(u8, item.label(), "status=404")) {
+            idx = i;
+            break;
+        }
+    }
+    app.picker.selected = idx;
+    app.handleKey(.{ .key = .enter });
+    // Option selection fills the query and previews Apply + matching requests.
+    try std.testing.expect(app.picker.active);
+    try std.testing.expectEqual(@import("picker.zig").Kind.filter, app.picker.kind);
+    try std.testing.expectEqualStrings("status=404", app.pickerQuery());
+    try std.testing.expectEqual(@import("picker.zig").ItemKind.apply_filter, app.picker.items[0].kind);
+    try std.testing.expectEqual(@import("picker.zig").ItemKind.filter_request, app.picker.items[1].kind);
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expect(!app.picker.active);
+    try std.testing.expect(app.active_filter != null);
+    try std.testing.expectEqual(@as(usize, 1), app.getVisibleCount());
+    try std.testing.expectEqualStrings("Filter applied", app.status_message.?);
+
+    // Invalid query: Enter keeps picker open with a diagnostic.
+    _ = app.executeAction(.{ .id = .proxy_filter });
+    for ("status=abc") |ch| app.handleKey(.{ .key = .char, .ch = ch });
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expect(app.picker.active);
+    try std.testing.expect(std.mem.indexOf(u8, app.status_message.?, "Invalid HTTP status") != null);
+
+    // Esc cancels picker and restores normal mode.
+    app.handleKey(.{ .key = .escape });
+    try std.testing.expect(!app.picker.active);
+    try std.testing.expectEqual(@import("vim.zig").Mode.normal, app.mode);
+    try std.testing.expect(app.active_filter != null);
+
+    // Reopen and clear via the picker's clear option.
+    _ = app.executeAction(.{ .id = .proxy_filter });
+    for ("clear") |ch| app.handleKey(.{ .key = .char, .ch = ch });
+    try std.testing.expectEqual(@import("picker.zig").ItemKind.clear_filter, app.picker.items[0].kind);
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expect(!app.picker.active);
+    try std.testing.expect(app.active_filter == null);
+    try std.testing.expectEqual(@as(usize, 2), app.getVisibleCount());
+    try std.testing.expectEqualStrings("Filter cleared", app.status_message.?);
+}
+
+test "Clear confirmation renders a prominent modal popup" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.terminal.cols = 120;
+    app.terminal.rows = 40;
+
+    var ev = Event.init();
+    ev.id = 1;
+    ev.setMethod("GET");
+    ev.setHost("lab.test");
+    ev.setPath("/");
+    ev.status = 200;
+    try app.upsertEvent(ev);
+
+    app.handleKey(.{ .key = .char, .ch = ':' });
+    for ("clear") |ch| app.handleKey(.{ .key = .char, .ch = ch });
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expect(app.confirmation_modal != null);
+
+    const frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(frame);
+    try expectExactFrameSize(frame, 120, 40);
+    const plain = try stripAnsiAlloc(allocator, frame);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "CONFIRM") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Clear all captured sessions? [y/N]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Press y to confirm") != null);
+
+    // n cancels, y confirms.
+    app.handleKey(.{ .key = .char, .ch = 'n' });
+    try std.testing.expect(app.confirmation_modal == null);
+    try std.testing.expectEqual(@as(usize, 1), app.events.items.len);
 }
 
 // Spec 506 §3/§6 (BUG-13/28): toggling interception off must clear the held

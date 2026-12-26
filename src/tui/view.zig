@@ -135,6 +135,7 @@ pub fn renderFrame(
         null,
         null,
         false,
+        null,
     );
 }
 
@@ -142,6 +143,141 @@ pub const HelpOverlayDisplay = struct {
     topic: *const @import("../help/mod.zig").HelpTopic,
     scroll_offset: usize = 0,
 };
+
+/// In-frame bottom overlay used for the fzf-style picker and confirmation popup.
+pub const OverlayKind = enum { picker, confirm };
+pub const OverlayLine = struct {
+    label: []const u8,
+    detail: []const u8 = "",
+    selected: bool = false,
+};
+pub const FrameOverlay = struct {
+    kind: OverlayKind = .picker,
+    title: []const u8 = "",
+    lines: []const OverlayLine = &.{},
+    message: []const u8 = "",
+    footer: []const u8 = "",
+};
+
+fn overlayRowCount(overlay: ?FrameOverlay) u16 {
+    const ov = overlay orelse return 0;
+    return switch (ov.kind) {
+        .picker => @intCast(1 + @max(ov.lines.len, 1)),
+        .confirm => 4,
+    };
+}
+
+fn renderFrameOverlay(writer: anytype, cols: u16, overlay: FrameOverlay) !void {
+    const width: usize = cols;
+    switch (overlay.kind) {
+        .picker => {
+            // Header/title row.
+            try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_ACCENT_STRONG ++ Theme.BOLD);
+            var printed: usize = 0;
+            try writer.writeByte(' ');
+            printed += 1;
+            printed += try cells.writeClipped(writer, overlay.title, width -| printed);
+            try writer.writeAll(Theme.RESET ++ Theme.SURFACE_RAISED);
+            if (width > printed) try cells.spaces(writer, width - printed);
+            try writer.writeAll(Theme.RESET ++ "\r\n");
+
+            if (overlay.lines.len == 0) {
+                try writer.writeAll(Theme.SURFACE ++ Theme.FG_MUTED);
+                var p: usize = 0;
+                const msg = "  No matches — keep typing or press Esc";
+                p += try cells.writeClipped(writer, msg, width);
+                if (width > p) try cells.spaces(writer, width - p);
+                try writer.writeAll(Theme.RESET ++ "\r\n");
+                return;
+            }
+
+            const label_w = @min(width / 2, @as(usize, 52));
+            for (overlay.lines) |line| {
+                const row_bg = if (line.selected) Theme.SELECTION_BG else Theme.SURFACE_RAISED;
+                var used: usize = 0;
+                try writer.writeAll(row_bg);
+                if (line.selected) {
+                    try writer.writeAll(Theme.FG_ACCENT_STRONG ++ Theme.BOLD ++ " ▸ ");
+                } else {
+                    try writer.writeAll(Theme.FG_MUTED ++ "   ");
+                }
+                used += 3;
+                try writer.writeAll(Theme.RESET ++ row_bg);
+                if (line.selected) {
+                    try writer.writeAll(Theme.FG_TEXT_STRONG ++ Theme.BOLD);
+                } else {
+                    try writer.writeAll(Theme.FG_TEXT);
+                }
+                const label_used = try cells.writeClipped(writer, line.label, @min(label_w, width -| used));
+                used += label_used;
+                if (used < 3 + label_w) {
+                    try cells.spaces(writer, 3 + label_w - used);
+                    used = 3 + label_w;
+                }
+                if (width > used + 2) {
+                    try writer.writeAll(Theme.RESET ++ row_bg ++ Theme.FG_MUTED);
+                    try writer.writeAll("  ");
+                    used += 2;
+                    const detail_used = try cells.writeClipped(writer, line.detail, width -| used);
+                    used += detail_used;
+                }
+                try writer.writeAll(Theme.RESET ++ row_bg);
+                if (width > used) try cells.spaces(writer, width - used);
+                try writer.writeAll(Theme.RESET ++ "\r\n");
+            }
+        },
+        .confirm => {
+            const max_box: usize = 68;
+            const box_w: usize = if (width > 4) @min(width - 4, max_box) else width;
+            const pad_left: usize = if (width > box_w) (width - box_w) / 2 else 0;
+            const pad_right: usize = width -| pad_left -| box_w;
+
+            // Row 1: top border.
+            try writer.writeAll(Theme.BG);
+            try cells.spaces(writer, pad_left);
+            try writer.writeAll(Theme.FG_WARNING ++ Theme.BOLD ++ "╭─ CONFIRM ");
+            const top_used: usize = 11;
+            if (box_w > top_used + 1) {
+                for (0..(box_w - top_used - 1)) |_| try writer.writeAll("─");
+            }
+            try writer.writeAll("╮" ++ Theme.RESET ++ Theme.BG);
+            try cells.spaces(writer, pad_right);
+            try writer.writeAll("\r\n");
+
+            // Row 2: message.
+            try writer.writeAll(Theme.BG);
+            try cells.spaces(writer, pad_left);
+            try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_WARNING ++ Theme.BOLD ++ "│ " ++ Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_TEXT_STRONG ++ Theme.BOLD);
+            const inner_w = box_w -| 4;
+            const msg_used = try cells.writeClipped(writer, overlay.message, inner_w);
+            if (inner_w > msg_used) try cells.spaces(writer, inner_w - msg_used);
+            try writer.writeAll(Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_WARNING ++ Theme.BOLD ++ " │" ++ Theme.RESET ++ Theme.BG);
+            try cells.spaces(writer, pad_right);
+            try writer.writeAll("\r\n");
+
+            // Row 3: hint/footer.
+            try writer.writeAll(Theme.BG);
+            try cells.spaces(writer, pad_left);
+            try writer.writeAll(Theme.SURFACE_RAISED ++ Theme.FG_WARNING ++ Theme.BOLD ++ "│ " ++ Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_MUTED);
+            const foot_used = try cells.writeClipped(writer, overlay.footer, inner_w);
+            if (inner_w > foot_used) try cells.spaces(writer, inner_w - foot_used);
+            try writer.writeAll(Theme.RESET ++ Theme.SURFACE_RAISED ++ Theme.FG_WARNING ++ Theme.BOLD ++ " │" ++ Theme.RESET ++ Theme.BG);
+            try cells.spaces(writer, pad_right);
+            try writer.writeAll("\r\n");
+
+            // Row 4: bottom border.
+            try writer.writeAll(Theme.BG);
+            try cells.spaces(writer, pad_left);
+            try writer.writeAll(Theme.FG_WARNING ++ Theme.BOLD ++ "╰");
+            if (box_w > 2) {
+                for (0..(box_w - 2)) |_| try writer.writeAll("─");
+            }
+            try writer.writeAll("╯" ++ Theme.RESET ++ Theme.BG);
+            try cells.spaces(writer, pad_right);
+            try writer.writeAll("\r\n");
+        },
+    }
+}
 
 pub fn renderFullFrame(
     writer: anytype,
@@ -184,6 +320,7 @@ pub fn renderFullFrame(
     dock_cursor_col: ?usize,
     intercept_controller: ?*const InterceptController,
     proxy_history: bool,
+    overlay: ?FrameOverlay,
 ) !void {
     // Hide cursor during render, then move to top-left
     try writer.writeAll("\x1b[?25l" ++ ANSI.CURSOR_HOME);
@@ -235,7 +372,9 @@ pub fn renderFullFrame(
     // Rows 3 to (rows - 2): Workspace View. Chrome is module bar + telemetry
     // + dock (3 rows), plus the optional action bar when enabled.
     const chrome_rows: u16 = if (show_action_bar) 4 else 3;
-    const usable_workspace_height = if (rows > chrome_rows) rows - chrome_rows - sug_rows else 1;
+    const overlay_rows: u16 = overlayRowCount(overlay);
+    const reserved_rows = chrome_rows +| sug_rows +| overlay_rows;
+    const usable_workspace_height = if (rows > reserved_rows) rows - reserved_rows else 1;
     const workspace_rect = Rect{
         .x = 0,
         .y = if (show_action_bar) 2 else 1,
@@ -375,6 +514,9 @@ pub fn renderFullFrame(
     // the telemetry bar and the dock. Never after the dock.
     if (sug_rows > 0) {
         try renderSuggestionsOverlay(writer, cols, suggestions[0..@min(suggestions.len, sug_rows)], suggestion_idx);
+    }
+    if (overlay) |ov| {
+        try renderFrameOverlay(writer, cols, ov);
     }
 
     // Clear stale content from the dock row down (a previous frame may have
