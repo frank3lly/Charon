@@ -23,8 +23,8 @@ description: >-
 >    keyboard protocols and provide `Ctrl-S`/`Alt+Enter` fallbacks; never claim it
 >    works on every terminal.
 >
-> When this skill conflicts with `specs/500_correction/`, the corrective spec wins.
-> Update this skill in the same PR that changes the contract.
+> When this skill conflicts with the corrective stage documents, the corrective
+> spec wins. Update this skill in the same PR that changes the contract.
 
 This skill serves as the reference and implementation guide for Charon's native terminal user interface (TUI).
 It is derived directly from the official HTML/CSS behavioral and visual mockup in [references/charon-tui-proposal.html](./references/charon-tui-proposal.html).
