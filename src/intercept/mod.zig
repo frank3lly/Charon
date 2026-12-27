@@ -16,6 +16,7 @@ pub const PushResult = queue.PushResult;
 pub const InterceptController = controller.InterceptController;
 pub const Decision = controller.Decision;
 pub const Resolution = controller.Resolution;
+pub const DisconnectBridge = controller.DisconnectBridge;
 
 test {
     std.testing.refAllDecls(@This());

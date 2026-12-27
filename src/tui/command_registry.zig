@@ -139,9 +139,9 @@ pub const REGISTRY = [_]RegistryEntry{
         .id = .intercept_edit,
         .sigil = '/',
         .name = "edit",
-        .usage = "/edit",
-        .summary = "enter Insert mode",
-        .arity = .{ .exact = 0 },
+        .usage = "/edit [reset]",
+        .summary = "edit held request or reset edits on the held request",
+        .arity = .{ .range = .{ .min = 0, .max = 1 } },
         .is_available = availHeldEditable,
         .shortcut = "[e]",
     },
@@ -176,6 +176,16 @@ pub const REGISTRY = [_]RegistryEntry{
         .shortcut = "[r]",
     },
     .{
+        .id = .proxy_history,
+        .sigil = '/',
+        .name = "history",
+        .usage = "/history",
+        .summary = "toggle capture history list",
+        .arity = .{ .exact = 0 },
+        .is_available = availProxy,
+        .shortcut = "[/history]",
+    },
+    .{
         .id = .fuzzer_open_from_proxy,
         .sigil = '/',
         .name = "fuzzer",
@@ -189,9 +199,9 @@ pub const REGISTRY = [_]RegistryEntry{
         .id = .proxy_find,
         .sigil = '/',
         .name = "find",
-        .usage = "/find <query>",
-        .summary = "set active-pane search",
-        .arity = .{ .exact = 1 },
+        .usage = "/find [query]",
+        .summary = "fuzzy-find occurrences in captured traffic",
+        .arity = .{ .range = .{ .min = 0, .max = 1 } },
         .is_available = availProxyOrRepeater,
         .shortcut = null,
     },
@@ -761,7 +771,6 @@ pub fn parseCommand(
     ctx: ActionContext,
     scratch: []u8,
 ) ParseResult {
-    _ = ctx;
     const parsed = parser_mod.tokenize(input, scratch) catch |err| {
         const msg = switch (err) {
             error.EmptyCommand => "Command cannot be empty",
@@ -789,11 +798,21 @@ pub fn parseCommand(
         var two_word_buf: [128]u8 = undefined;
         const two_word = std.fmt.bufPrint(&two_word_buf, "{s} {s}", .{ parsed.tokens[0], parsed.tokens[1] }) catch null;
         if (two_word) |tw| {
+            var fallback: ?RegistryEntry = null;
             for (REGISTRY) |entry| {
                 if (entry.sigil == parsed.sigil and std.ascii.eqlIgnoreCase(entry.name, tw)) {
-                    matched_entry = entry;
+                    if (entry.is_available(ctx)) {
+                        matched_entry = entry;
+                        args_start = 2;
+                        break;
+                    }
+                    if (fallback == null) fallback = entry;
+                }
+            }
+            if (matched_entry == null) {
+                if (fallback) |fb| {
+                    matched_entry = fb;
                     args_start = 2;
-                    break;
                 }
             }
         }
@@ -801,11 +820,21 @@ pub fn parseCommand(
 
     // Check single-word command name
     if (matched_entry == null) {
+        var fallback: ?RegistryEntry = null;
         for (REGISTRY) |entry| {
             if (entry.sigil == parsed.sigil and std.ascii.eqlIgnoreCase(entry.name, parsed.tokens[0])) {
-                matched_entry = entry;
+                if (entry.is_available(ctx)) {
+                    matched_entry = entry;
+                    args_start = 1;
+                    break;
+                }
+                if (fallback == null) fallback = entry;
+            }
+        }
+        if (matched_entry == null) {
+            if (fallback) |fb| {
+                matched_entry = fb;
                 args_start = 1;
-                break;
             }
         }
     }
@@ -829,6 +858,19 @@ pub fn parseCommand(
                 return .{ .err = .{ .offset = 0, .message = entry.usage } };
             }
         },
+    }
+
+    if (entry.id == .intercept_edit and args.len == 1) {
+        if (std.ascii.eqlIgnoreCase(args[0], "reset")) {
+            return .{
+                .ok = .{
+                    .id = .intercept_edit_reset,
+                    .args = args,
+                    .located_args = located_args,
+                },
+            };
+        }
+        return .{ .err = .{ .offset = 0, .message = entry.usage } };
     }
 
     // Numeric checks for :port

@@ -141,12 +141,13 @@ test "spec 205: arity and numeric boundaries" {
     var scratch: [512]u8 = undefined;
     const ctx = ActionContext{ .workspace = .proxy };
 
-    // Wrong arity returns usage text
+    // /find accepts an optional query; multiple query tokens still error
     const res_find_no_args = command.parseCommand("/find", ctx, &scratch);
-    try std.testing.expectEqualStrings("/find <query>", res_find_no_args.err.message);
+    try std.testing.expect(res_find_no_args == .ok);
+    try std.testing.expectEqual(ActionId.proxy_find, res_find_no_args.ok.id);
 
     const res_find_extra_args = command.parseCommand("/find a b", ctx, &scratch);
-    try std.testing.expectEqualStrings("/find <query>", res_find_extra_args.err.message);
+    try std.testing.expectEqualStrings("/find [query]", res_find_extra_args.err.message);
 
     // :port valid
     const res_port = command.parseCommand(":port 8080", ctx, &scratch);
@@ -277,6 +278,63 @@ test "spec 205: command history eviction at 100 limit" {
     try std.testing.expectEqual(@as(usize, 100), hist.count);
     try std.testing.expectEqualStrings(":cmd 1", hist.entries[0].text());
     try std.testing.expectEqualStrings(":cmd 100", hist.entries[99].text());
+}
+
+test "702: /history is suggested and parsed by workspace" {
+    var scratch: [512]u8 = undefined;
+    var suggestions: [command.max_suggestions]RegistryEntry = undefined;
+
+    const proxy_ctx = ActionContext{ .workspace = .proxy };
+    const proxy_count = command.getSuggestions('/', "hist", proxy_ctx, &suggestions);
+    try std.testing.expectEqual(@as(usize, 1), proxy_count);
+    try std.testing.expectEqual(ActionId.proxy_history, suggestions[0].id);
+    const proxy_parse = command.parseCommand("/history", proxy_ctx, &scratch);
+    try std.testing.expect(proxy_parse == .ok);
+    try std.testing.expectEqual(ActionId.proxy_history, proxy_parse.ok.id);
+
+    const repeater_ctx = ActionContext{ .workspace = .repeater };
+    const repeater_count = command.getSuggestions('/', "hist", repeater_ctx, &suggestions);
+    try std.testing.expectEqual(@as(usize, 1), repeater_count);
+    try std.testing.expectEqual(ActionId.repeater_history, suggestions[0].id);
+    const repeater_parse = command.parseCommand("/history", repeater_ctx, &scratch);
+    try std.testing.expect(repeater_parse == .ok);
+    try std.testing.expectEqual(ActionId.repeater_history, repeater_parse.ok.id);
+
+    const unavailable = [_]Tab{ .dashboard, .fuzzer, .settings, .docs };
+    for (unavailable) |tab| {
+        const ctx = ActionContext{ .workspace = tab };
+        try std.testing.expectEqual(@as(usize, 0), command.getSuggestions('/', "hist", ctx, &suggestions));
+    }
+
+    // Unavailable commands still parse for the held-action diagnostics.
+    const forward_parse = command.parseCommand("/forward", proxy_ctx, &scratch);
+    try std.testing.expect(forward_parse == .ok);
+    try std.testing.expectEqual(ActionId.intercept_forward, forward_parse.ok.id);
+}
+
+test "703: /edit argument parsing accepts reset and rejects unknown args" {
+    var scratch: [512]u8 = undefined;
+    const ctx = ActionContext{
+        .workspace = .proxy,
+        .has_held_request = true,
+        .held_queue_len = 1,
+        .held_request_editable = true,
+    };
+
+    const plain = command.parseCommand("/edit", ctx, &scratch);
+    try std.testing.expect(plain == .ok);
+    try std.testing.expectEqual(ActionId.intercept_edit, plain.ok.id);
+    try std.testing.expectEqual(@as(usize, 0), plain.ok.args.len);
+
+    const reset = command.parseCommand("/edit reset", ctx, &scratch);
+    try std.testing.expect(reset == .ok);
+    try std.testing.expectEqual(ActionId.intercept_edit_reset, reset.ok.id);
+    try std.testing.expectEqual(@as(usize, 1), reset.ok.args.len);
+    try std.testing.expectEqualStrings("reset", reset.ok.args[0]);
+
+    const bogus = command.parseCommand("/edit bogus", ctx, &scratch);
+    try std.testing.expect(bogus == .err);
+    try std.testing.expectEqualStrings("/edit [reset]", bogus.err.message);
 }
 
 test "spec 304: /payloads command arity and subcommands" {

@@ -75,13 +75,18 @@ pub const TOPICS = [_]HelpTopic{
         \\
         \\# Panes
         \\
-        \\- History:  Chronological table of captured HTTP exchanges
-        \\- Request:  Raw wire representation of the selected HTTP request
-        \\- Response: Raw wire or decoded body representation of the response
+        \\- Intercept: Requests currently held by the interception gate
+        \\- History:   Captured HTTP exchanges, toggled with /history
+        \\- Request:   Raw wire representation of the selected request
+        \\- Response:  Raw wire or decoded body representation of the response
         \\
         \\# Operations
         \\
-        \\- Navigate exchanges with j/k or arrow keys
+        \\- Navigate the active list with j/k or arrow keys
+        \\- Toggle queue/history with /history
+        \\- History mode: F clones selected completed request to Fuzzer; r to Repeater
+        \\- /find [query] opens an occurrence picker; Enter opens the result pane
+        \\- /filter opens a filter-options picker on Proxy (type, select, Enter)
         \\- Switch panes with Tab or Ctrl+W followed by h/j/k/l
         \\- Send request to Repeater for editing and manual replay
         \\- Send request to Fuzzer as a baseline attack template
@@ -104,6 +109,7 @@ pub const TOPICS = [_]HelpTopic{
         \\
         \\# Related Commands
         \\
+        \\    /history
         \\    /repeater
         \\    /fuzzer
         \\    :clear
@@ -127,8 +133,18 @@ pub const TOPICS = [_]HelpTopic{
         \\- Forward:     Send current held request upstream
         \\- Drop:        Close connection immediately without sending upstream
         \\- Forward All: Flush all held requests in FIFO order
-        \\- Edit:        Open request editor in Insert mode for modification
+        \\- Edit:        Enter Insert on the selected held request (/edit, e, i)
         \\- Next/Prev:   Navigate through pending held requests in queue
+        \\
+        \\# Edit Lifecycle (Proxy Queue)
+        \\
+        \\- Edit:     /edit, e, i -> editor focused in Insert mode; Esc -> Review
+        \\- Review:   Request pane read-only; Esc -> List; i, e, /edit -> Edit
+        \\- List:     Esc from Review focuses the queue list; Enter/e/i -> Review/Edit
+        \\- Resolved: forward/drop/forward-all, timeout, overflow, disconnect,
+        \\             /intercept toggle deinitializes the editor
+        \\- /edit reset discards edits and restores the original request bytes
+        \\- Esc from Review returns to the queue with "Back to the intercept queue"
         \\
         \\# Auto-Forward Timeout
         \\
@@ -142,6 +158,7 @@ pub const TOPICS = [_]HelpTopic{
         \\    /drop
         \\    /forward-all
         \\    /edit
+        \\    /edit reset
         ,
     },
     .{
@@ -370,11 +387,19 @@ pub const TOPICS = [_]HelpTopic{
         \\- path:         path=/v1/login, path~^/admin/.*
         \\- error_state:  error_state=true, error_state=false
         \\
+        \\# Interactive Filter Picker (Proxy)
+        \\
+        \\On the Proxy tab, /filter opens an fzf-style bottom menu listing observed
+        \\values (status, method, host) plus field templates. Type to narrow; Up/Down
+        \\select; Enter on a value fills the query; a valid query shows "Apply filter"
+        \\and matching requests; selecting a request opens it in the Proxy panes.
+        \\Esc cancels. /find offers the same bottom picker for matched occurrences.
+        \\
         \\# Commands
         \\
         \\    :filter <expression>
         \\    :filter clear
-        \\    /filter <expression>
+        \\    /filter [clear|<expression>]
         ,
     },
     .{
@@ -682,8 +707,8 @@ pub const TOPICS = [_]HelpTopic{
         \\
         \\# Search
         \\
-        \\- /find <q>:   Search within current pane or history table
-        \\- n / N:       Jump to next / previous search match
+        \\- /find [q]:   Proxy occurrence picker; Enter opens request/response pane
+        \\- n / N:       Jump to next / previous search match (legacy search)
         \\
         \\# Remapping
         \\
@@ -704,8 +729,9 @@ pub const TOPICS = [_]HelpTopic{
         \\  move_word_backward, move_word_end, move_line_start, move_first_non_whitespace, move_line_end,
         \\  delete_char, enter_insert, append_insert, insert_line_start, append_line_end,
         \\  open_line_below, open_line_above, enter_visual_char, enter_visual_line, toggle_intercept,
-        \\  forward_held, drop_held, forward_all, edit_held, next_held, previous_held, open_repeater,
-        \\  repeater_send, new_repeater_tab, close_repeater_tab, toggle_history, next_repeater_instance,
+        \\  forward_held, drop_held, forward_all, edit_held, clone_fuzzer, next_held,
+        \\  previous_held, open_repeater, repeater_send, new_repeater_tab, close_repeater_tab,
+        \\  toggle_history, next_repeater_instance,
         \\  previous_repeater_instance, yank, cycle_sort
         ,
     },
@@ -793,7 +819,7 @@ pub const TOPIC_ACTIONS = [_]TopicActions{
     },
     .{
         .topic_name = "proxy",
-        .actions = &.{ .proxy_open_repeater, .fuzzer_open_from_proxy, .sessions_clear, .proxy_port },
+        .actions = &.{ .proxy_open_repeater, .proxy_history, .fuzzer_open_from_proxy, .sessions_clear, .proxy_port },
     },
     .{
         .topic_name = "intercept",

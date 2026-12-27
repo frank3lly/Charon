@@ -106,10 +106,10 @@ The interface is structured as a strict, fixed terminal cell grid (no floating b
 
 ### B. Proxy (`2`)
 * Two-column split layout (36% / 64%):
-  * **Left Pane (History)**: Event list table with columns `#`, `Method` (colored), `Host`, `Status` (colored). Row cursor selection (`#243c50`).
+  * **Left Pane (Intercept Queue by default; Stage 700 amendment):** shows only requests held by the interception gate (`1 INTERCEPT`, columns `#`, `Method`, `Host`, `State` with `HELD`/countdown). Captured traffic is behind `/history` (`1 HISTORY`, `#`, `Method`, `Host`, `Status`). Empty states split between interception off and on/waiting; selection row uses `#243c50`.
   * **Right Stack (Detail Inspector)**: Vertically split (1fr / 1fr):
-    * Top: **Request Pane** (Method, URL, Headers, Body).
-    * Bottom: **Response Pane** (Status line, Headers, Body).
+    * Top: **Request Pane** (Method, URL, Headers, Body; held requests show the selection-bound editor with `Editable · Raw/Modified`, Review is read-only, `/edit reset` restores original bytes).
+    * Bottom: **Response Pane** (Status line, Headers, Body; held requests show `Held — no response yet.`).
 
 ### C. Repeater (`3`)
 * Two-column split layout (50% / 50%):
@@ -185,8 +185,10 @@ Charon uses a Vim-inspired modal finite state machine (FSM).
 
 ### Proxy Actions
 * `/intercept`: Toggle active intercept mode on / off.
-* `/forward`: Forward held intercepted request.
+* `/forward`: Forward held intercepted request; `/forward-all` flushes the FIFO queue.
 * `/drop`: Drop held intercepted request.
+* `/edit [reset]`: Enter Insert on the selected held request, or restore its original bytes; Esc ladder is Edit → Review → List.
+* `/history`: Toggle the left pane between the intercept queue and captured traffic history (history `f` clones to Fuzzer, `r` clones to Repeater).
 * `/repeater`: Send selected request to Repeater tab.
 
 ### Global Commands (`:`)
@@ -204,7 +206,7 @@ Charon uses a Vim-inspired modal finite state machine (FSM).
 
 When rendered on smaller terminals (e.g., standard 80 columns by 24 lines):
 1. **Repeater**: Do **not** compress the two columns side-by-side (which makes HTTP lines illegible). Instead, show **only one pane at a time** (Request OR Response) at 100% width. The user toggles between them using `Ctrl-w h/l` or `Tab`.
-2. **Proxy**: Hide the history pane or show a toggleable single-view inspector.
+2. **Proxy**: Show one pane at a time — intercept queue/history list (toggle with `/history`), Request (read-only or editor), or Response — using compact empty states and headers.
 3. **Module Bar**: Hide the `CHARON` brand text to reserve columns for tabs.
 4. **Command Dock**: Hide the right-side hint (`/ contextual · : global · Esc cancel`).
 

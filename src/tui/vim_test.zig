@@ -156,13 +156,17 @@ test "Spec 409: default context precedence and overlay resolution" {
     const seq_gg = try keybind.parseKeySpec("gg");
     const seq_cs = try keybind.parseKeySpec("<C-s>");
     const seq_ce = try keybind.parseKeySpec("<C-Enter>");
+    const seq_F = try keybind.parseKeySpec("F");
     const seq_cwh = try keybind.parseKeySpec("C-w h");
     const seq_g = try keybind.parseKeySpec("g");
+    const seq_f = try keybind.parseKeySpec("f");
 
     var map = keybind.Keymap{};
     // Defaults: editor x deletes, history x toggles intercept.
     try std.testing.expectEqual(keybind.ActionId.delete_char, map.resolve(.editor, seq_x).action);
     try std.testing.expectEqual(keybind.ActionId.toggle_intercept, map.resolve(.history, seq_x).action);
+    try std.testing.expectEqual(keybind.ActionId.clone_fuzzer, map.resolve(.history, seq_F).action);
+    try std.testing.expectEqual(keybind.ActionId.forward_held, map.resolve(.history, seq_f).action);
     try std.testing.expectEqual(keybind.ActionId.jump_top, map.resolve(.history, seq_gg).action);
     try std.testing.expectEqual(keybind.ActionId.repeater_send, map.resolve(.history, seq_cs).action);
     try std.testing.expectEqual(keybind.ActionId.repeater_send, map.resolve(.editor, seq_ce).action);

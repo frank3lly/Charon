@@ -56,7 +56,9 @@ Charon organizes workflows into five primary workspaces accessible via number ke
 System overview, active proxy telemetry, connection throughput, and attack monitors.
 .TP
 .B 2: Proxy
-Live traffic history table, request viewer/editor, and response inspector. Supports real-time streaming interception.
+Intercept queue, request viewer/editor, and response inspector. Supports
+real-time streaming interception. The left pane lists only held requests by
+default; \(aq/history\(aq toggles it to the captured traffic history list.
 .TP
 .B 3: Repeater
 Isolated manual request replay environment with tabbed instances and response diff viewing.
@@ -114,7 +116,8 @@ open, the tab is selectable with 6 and scrolls with j/k, gg/G.
 Initiate graceful shutdown.
 .TP
 .B ":clear"
-Clear current session history.
+Clear current session history after a prominent confirmation popup
+(\(aqy\(aq confirms; \(aqn\(aq or Esc cancels).
 .TP
 .B ":ca"
 Manage CA certificates and inspect fingerprint.
@@ -134,13 +137,49 @@ newer response, and Esc or /diff again to close the view. A new send marks an op
 diff as stale.
 .TP
 .B "/fuzzer"
-Switch to the Fuzzer workspace.
+Switch to the Fuzzer workspace. In Proxy history mode, Shift+F (uppercase
+\(aqF\(aq) also clones the selected completed exchange into the Fuzzer; plain
+\(aqf\(aq) remains the held-request forward action.
 .TP
-.BI "/find " query
-Search for matching strings across visible events and document buffers.
+.BI "/find [" query "]"
+Open the Proxy occurrence picker: an fzf-style bottom menu over the captured
+traffic. Type to filter matching occurrences across request and response lines
+(use Up/Down to move); Enter selects the request and opens its Request or
+Response pane, and Esc cancels. Supplying a query opens the picker prefiltered.
 .TP
-.BI "/filter " expression
-Filter proxy history entries based on criteria.
+.B "/history"
+Toggle the Proxy left pane between the intercept queue and the captured
+traffic history list. On the Repeater workspace, \(aq/history\(aq keeps its
+existing behavior of toggling that tab\(aqs send history.
+.TP
+.BI "/edit [" "reset" "]"
+Edit the selected held request in the Proxy intercept queue. Without an
+argument, focus the Request pane and enter Insert mode using the existing
+editor for that exchange (or create one from the original request bytes).
+With "reset", discard that editor and restore the original request bytes; the
+next /edit recreates it from the held request. Forward always sends the editor
+buffer when an editor exists. The editor lifecycle is:
+.nf
+Edit     (Insert): /edit, e, i        editor focused; Esc -> Review
+Review   (Normal): Esc from Edit      Request pane read-only; Esc -> List;
+                                      i, e, or /edit -> Edit
+List     (Normal): Esc from Review    queue list focused; Enter/e/i -> Review/Edit
+Resolved:         /forward, /drop,    editor deinitialized with the request
+                  /forward-all, timeout, overflow, disconnect,
+                  /intercept toggle
+.fi
+.TP
+.BI "/filter [" "clear|" "expression" "]"
+On the Proxy tab with no arguments, open the fzf-style filter picker listing
+observed filter values (status, method, host) and available field templates.
+Type to narrow the options; Enter on an option fills the query, a valid query
+shows an Apply row plus matching requests, and selecting a request opens it in
+the Proxy panes. Esc cancels. The colon form
+.BI ":filter " expression
+and
+.BI ":filter clear"
+apply or clear a filter directly; the predicate fields are host, method,
+status, content_type, path, and error_state.
 .TP
 .BI "/scope " rule
 Configure include/exclude target URL and domain scope rules.
