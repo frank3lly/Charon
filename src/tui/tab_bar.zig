@@ -36,6 +36,83 @@ pub const Tab = enum(u8) {
     }
 };
 
+pub const TabSpan = struct {
+    x: usize,
+    width: usize,
+};
+
+/// Column span of the Repeater tab rectangle (including its internal padding,
+/// excluding the following separator) for the current module-bar geometry.
+pub fn repeaterTabSpan(width: u16, repeater_instance: usize) TabSpan {
+    var x: usize = if (width >= 100) " CHARON ".len + 1 else 0;
+    x += "Dashboard".len + 5;
+    x += "Proxy".len + 5;
+    var name_buf: [24]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "Repeater {d}", .{repeater_instance}) catch "Repeater 1";
+    return .{ .x = x, .width = name.len + 4 };
+}
+
+pub const repeater_slot_count: usize = 6;
+
+/// Second module-bar row shown while more than one Repeater instance exists:
+/// a six-slot strip aligned with and exactly as wide as the Repeater tab.
+/// Existing instances are filled (selected brighter); empty slots are hollow.
+pub fn renderRepeaterStrip(
+    writer: anytype,
+    width: u16,
+    repeater_instance: usize,
+    repeater_total: usize,
+) !void {
+    const total_cols: usize = width;
+    const span = repeaterTabSpan(width, repeater_instance);
+    const start = @min(span.x, total_cols);
+    const strip_w = @min(span.width, total_cols - start);
+    const selected_index: usize = if (repeater_instance > 0) repeater_instance - 1 else 0;
+    const window_start: usize = if (selected_index >= repeater_slot_count)
+        selected_index - (repeater_slot_count - 1)
+    else
+        0;
+
+    try writer.writeAll(Theme.SURFACE_RAISED);
+    try cells.spaces(writer, start);
+    if (strip_w > 0) {
+        const gap: usize = if (strip_w >= 11) 1 else 0;
+        var slot_w: usize = if (strip_w >= 11) @max(1, (strip_w - 5) / repeater_slot_count) else @max(1, strip_w / repeater_slot_count);
+        var visible_slots: usize = repeater_slot_count;
+        var slots_w = slot_w * repeater_slot_count + gap * (repeater_slot_count - 1);
+        if (slots_w > strip_w) {
+            visible_slots = @min(repeater_slot_count, strip_w);
+            slot_w = 1;
+            slots_w = visible_slots;
+        }
+        const pad_left = if (strip_w > slots_w) (strip_w - slots_w) / 2 else 0;
+        const pad_right = strip_w -| pad_left -| slots_w;
+        try cells.spaces(writer, pad_left);
+
+        var slot_i: usize = 0;
+        while (slot_i < visible_slots) : (slot_i += 1) {
+            if (slot_i > 0 and gap > 0) try cells.spaces(writer, gap);
+            const instance_index = window_start + slot_i;
+            const lit = instance_index < repeater_total;
+            const selected = lit and instance_index == selected_index;
+            if (selected) {
+                try writer.writeAll(Theme.FG_ACCENT_STRONG ++ Theme.BOLD);
+            } else if (lit) {
+                try writer.writeAll(Theme.FG_ACCENT);
+            } else {
+                try writer.writeAll(Theme.FG_BORDER_STRONG);
+            }
+            const glyph: []const u8 = if (lit) "▬" else "▭";
+            var g: usize = 0;
+            while (g < slot_w) : (g += 1) try writer.writeAll(glyph);
+            try writer.writeAll(Theme.RESET ++ Theme.SURFACE_RAISED);
+        }
+        try cells.spaces(writer, pad_right);
+    }
+    if (total_cols > start + strip_w) try cells.spaces(writer, total_cols - start - strip_w);
+    try writer.writeAll(Theme.RESET);
+}
+
 /// Renders Row 1: Module Bar (Brand, Consecutive Tabs 1-5, Listener Status)
 pub fn renderModuleBar(writer: anytype, width: u16, active_tab: Tab, port: u16, is_listening: bool, repeater_instance: usize, docs_open: bool) !void {
     var printed_cols: usize = 0;

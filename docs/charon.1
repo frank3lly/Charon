@@ -61,7 +61,12 @@ real-time streaming interception. The left pane lists only held requests by
 default; \(aq/history\(aq toggles it to the captured traffic history list.
 .TP
 .B 3: Repeater
-Isolated manual request replay environment with tabbed instances and response diff viewing.
+Isolated manual request replay environment with tabbed instances and response
+diff viewing. With more than one instance, six slots below the Repeater tab
+light for existing instances (selected brighter). Use t1\(en t6 to select an
+instance and tq to close the active one after a confirmation popup; these
+defaults are remappable through [[keybindings]] (select_repeater_instance_1..6,
+close_repeater_tab).
 .TP
 .B 4: Fuzzer
 High-performance resilience and security parameter fuzzing engine with configurable payload engines.
@@ -342,8 +347,10 @@ action = "repeater_send"
 .PP
 Key syntax accepts single printable characters, angle-bracket chords such as
 <C-x>, <A-x>, <S-Tab>, and <C-Enter>, and two-key sequences such as gg, gt, or
-C-w h. The action "unbound" frees a key in that context. User bindings take
-precedence over context defaults, which take precedence over global defaults;
+C-w h. Repeater defaults bind t1..t6 to select_repeater_instance_1..6 and tq to
+close_repeater_tab; override them in the editor/history/global contexts. The
+action "unbound" frees a key in that context. User bindings take precedence
+over context defaults, which take precedence over global defaults;
 unbound keys fall through to the next context. Ambiguous prefixes (for example
 binding g alone while gg is bound), unknown contexts, unknown keys, and unknown
 actions fail at startup or reload with the offending file:line. Reload applies

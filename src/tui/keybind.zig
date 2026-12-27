@@ -94,6 +94,12 @@ pub const ActionId = enum {
     toggle_history,
     next_repeater_instance,
     previous_repeater_instance,
+    select_repeater_instance_1,
+    select_repeater_instance_2,
+    select_repeater_instance_3,
+    select_repeater_instance_4,
+    select_repeater_instance_5,
+    select_repeater_instance_6,
     yank,
     // Fuzzer
     cycle_sort,
@@ -483,8 +489,13 @@ pub const list_defaults = [_]DefaultBinding{
     .{ .context = .history, .key = "<C-u>", .action = .scroll_half_up },
     .{ .context = .history, .key = "<C-f>", .action = .scroll_page_down },
     .{ .context = .history, .key = "<C-b>", .action = .scroll_page_up },
-    .{ .context = .history, .key = "]r", .action = .next_repeater_instance },
-    .{ .context = .history, .key = "[r", .action = .previous_repeater_instance },
+    .{ .context = .history, .key = "t1", .action = .select_repeater_instance_1 },
+    .{ .context = .history, .key = "t2", .action = .select_repeater_instance_2 },
+    .{ .context = .history, .key = "t3", .action = .select_repeater_instance_3 },
+    .{ .context = .history, .key = "t4", .action = .select_repeater_instance_4 },
+    .{ .context = .history, .key = "t5", .action = .select_repeater_instance_5 },
+    .{ .context = .history, .key = "t6", .action = .select_repeater_instance_6 },
+    .{ .context = .history, .key = "tq", .action = .close_repeater_tab },
 };
 
 pub const results_defaults = [_]DefaultBinding{

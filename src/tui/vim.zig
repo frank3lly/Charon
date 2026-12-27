@@ -54,6 +54,7 @@ pub const Action = union(enum) {
     toggle_history,
     next_repeater_instance,
     previous_repeater_instance,
+    select_repeater_instance: u3,
     yank_document,
     enter_visual_char,
     enter_visual_line,
@@ -233,7 +234,7 @@ pub fn handleKey(mode: Mode, key: KeyEvent, accum: *KeyAccumulator, current_ms: 
 
         if (accum.len == 1) {
             switch (accum.sequence[0]) {
-                'g', '\x17', ']', '[', 'y' => return .none, // Wait for second key
+                'g', '\x17', 't', 'y' => return .none, // Wait for second key
                 else => {
                     const act = mapSingleChar(accum.sequence[0]);
                     accum.clear();
@@ -243,6 +244,15 @@ pub fn handleKey(mode: Mode, key: KeyEvent, accum: *KeyAccumulator, current_ms: 
         }
 
         if (accum.len == 2) {
+            if (accum.sequence[0] == 't') {
+                const second = accum.sequence[1];
+                accum.clear();
+                if (second >= '1' and second <= '6') {
+                    return .{ .select_repeater_instance = @intCast(second - '0') };
+                }
+                if (second == 'q') return .close_repeater_tab;
+                return .none;
+            }
             if (std.mem.eql(u8, accum.sequence[0..2], "gg")) {
                 accum.clear();
                 return .jump_top;
@@ -275,19 +285,6 @@ pub fn handleKey(mode: Mode, key: KeyEvent, accum: *KeyAccumulator, current_ms: 
             if (std.mem.eql(u8, accum.sequence[0..2], "gT")) {
                 accum.clear();
                 return .previous_workspace;
-            }
-            if (std.mem.eql(u8, accum.sequence[0..2], "]r")) {
-                accum.clear();
-                return .next_repeater_instance;
-            }
-            if (std.mem.eql(u8, accum.sequence[0..2], "[r")) {
-                accum.clear();
-                return .previous_repeater_instance;
-            }
-            if (accum.sequence[0] == ']' or accum.sequence[0] == '[') {
-                const second = accum.sequence[1];
-                accum.clear();
-                return mapSingleChar(second);
             }
 
             // Unknown chord

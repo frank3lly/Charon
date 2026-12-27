@@ -66,8 +66,10 @@ instructions:
   for bounded exchange capture, selection-bound `/edit [reset]` request editing,
   request/response panes, scope include/exclude rules, view-only filters, and
   the live interception gate.
-- **Repeater** with tabbed manual replay, Vim editor motions, Ctrl+Enter send,
-  response history, and side-by-side Myers response diffing.
+- **Repeater** with tabbed manual replay, a six-slot instance strip under the
+  Repeater tab, `t1`–`t6` instance switching, `tq` close with confirmation
+  popup, Vim editor motions, Ctrl+Enter send, response history, and side-by-side
+  Myers response diffing.
 - **Fuzzer** with Sniper, Battering Ram, Pitchfork, and Cluster Bomb attacks,
   wordlist/numeric/charset sources, response grep/extract, and chained attacks.
 - **Session import/export**: streaming HAR 1.2 import, curl command import,
@@ -82,7 +84,7 @@ instructions:
   registration, plugin help topics, opt-in config, hot reload, and an example
   plugin (`examples/plugins/logger.zig`); trust model and review checklist in
   [docs/plugins.md](docs/plugins.md).
-- **Configurable keybindings**: 64 stable action ids, per-context defaults and
+- **Configurable keybindings**: 70 stable action ids, per-context defaults and
   overlay precedence, chord support, conflict validation, and reload support.
 - **Documentation workspace** (`:docs`, 22 canonical topics), man page
   [`docs/charon.1`](docs/charon.1), and opt-in configured keybindings.

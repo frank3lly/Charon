@@ -2956,15 +2956,15 @@ test "Spec 409: keybinding overlay remaps x per context, send gestures, yank, do
     const tab = mgr.getSelectedTab().?;
 
     // Editor context: x is unbound and falls through to the history default
-    // (toggle_intercept); it no longer deletes characters.
+    // (toggle_intercept). Proxy-only actions are inert in Repeater, so the
+    // key is consumed without touching the buffer or reporting a Proxy error.
     app.focus_ring.set(.request);
     app.status_message = null;
     app.handleKey(.{ .key = .char, .ch = 'x' });
     const after_editor = try tab.editor.document.buffer.toOwnedSlice(allocator);
     defer allocator.free(after_editor);
     try std.testing.expectEqualStrings("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", after_editor);
-    try std.testing.expect(app.status_message != null);
-    try std.testing.expect(std.mem.indexOf(u8, app.status_message.?, "Interceptor not initialized") != null);
+    try std.testing.expect(app.status_message == null);
 
     // History context: x is remapped to delete_char (a no-op outside an
     // editor) instead of toggling interception.
@@ -3135,4 +3135,250 @@ test "Spec 407: telemetry and history show negotiated TLS/ALPN truth and H2 badg
     const plain2 = try stripAnsiAlloc(allocator, frame2);
     defer allocator.free(plain2);
     try std.testing.expect(std.mem.indexOf(u8, plain2, "H2-only") != null);
+}
+
+// ---------------------------------------------------------------------------
+// Repeater feedback fixes: decoded display, sanitized wire bytes, instance keys
+// ---------------------------------------------------------------------------
+
+fn gzipCompressForTest(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).init(allocator);
+    errdefer out.deinit();
+    var fbs = std.io.fixedBufferStream(input);
+    try std.compress.gzip.compress(fbs.reader(), out.writer(), .{});
+    return out.toOwnedSlice();
+}
+
+test "Repeater response decode refresh triggers on revision and renders readable body" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.terminal.cols = 120;
+    app.terminal.rows = 40;
+    app.setActiveTab(.repeater);
+    const mgr = app.repeater_manager.?;
+    const tab = mgr.getSelectedTab().?;
+
+    // First frame registers the tab with no response yet.
+    const empty_frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(empty_frame);
+
+    const body = "<html><body>UNIQUE_DECODED_MARKER readable</body></html>";
+    const gz = try gzipCompressForTest(allocator, body);
+    defer allocator.free(gz);
+
+    var raw = std.ArrayList(u8).init(allocator);
+    defer raw.deinit();
+    try raw.writer().print("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\n\r\n", .{gz.len});
+    try raw.appendSlice(gz);
+
+    tab.response = .{
+        .raw = try allocator.dupe(u8, raw.items),
+        .received_at_ns = 1,
+        .duration_ns = 1_000_000,
+        .truncated = false,
+        .status = 200,
+    };
+    tab.response_revision +%= 1;
+
+    // Rendering picks up the new response revision and submits decode.
+    const first = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(first);
+    var waited: usize = 0;
+    while (!app.repeater_is_decoded and waited < 2000) : (waited += 1) {
+        std.time.sleep(1 * std.time.ns_per_ms);
+        app.tick();
+    }
+    try std.testing.expect(app.repeater_is_decoded);
+
+    const frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(frame);
+    try expectExactFrameSize(frame, 120, 40);
+    const plain = try stripAnsiAlloc(allocator, frame);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "UNIQUE_DECODED_MARKER") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Decoded GZIP · DISPLAY ONLY") != null);
+}
+
+test "Repeater wire display sanitizes binary control bytes without terminal corruption" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.terminal.cols = 120;
+    app.terminal.rows = 40;
+    app.setActiveTab(.repeater);
+    const tab = app.repeater_manager.?.getSelectedTab().?;
+
+    const raw = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nA\x1b[2J\x07B\xff\xfeC";
+    tab.response = .{
+        .raw = try allocator.dupe(u8, raw),
+        .received_at_ns = 1,
+        .duration_ns = 1_000_000,
+        .truncated = false,
+        .status = 200,
+    };
+    tab.response_revision +%= 1;
+
+    const frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(frame);
+    try expectExactFrameSize(frame, 120, 40);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "\x1b[2J") == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, frame, 0x07) == null);
+    const plain = try stripAnsiAlloc(allocator, frame);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "·[2J·B··C") != null);
+}
+
+test "Repeater keys ignore Proxy-only actions and report clone errors accurately" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.terminal.cols = 120;
+    app.terminal.rows = 40;
+    app.setActiveTab(.repeater);
+    const mgr = app.repeater_manager.?;
+    const tabs_before = mgr.tabs.items.len;
+
+    // r/f/d/q in Repeater must not reach Proxy clone/forward/drop/queue code.
+    for ([_]u8{ 'r', 'f', 'd', 'q' }) |ch| {
+        app.status_message = null;
+        app.handleKey(.{ .key = .char, .ch = ch });
+        try std.testing.expectEqual(@import("tab_bar.zig").Tab.repeater, app.active_tab);
+        try std.testing.expectEqual(tabs_before, mgr.tabs.items.len);
+        try std.testing.expect(app.status_message == null);
+    }
+    try std.testing.expect(!app.should_quit);
+
+    // Proxy clone with no selectable request reports a diagnostic and does not
+    // switch workspaces or create an empty Repeater tab.
+    app.setActiveTab(.proxy);
+    app.proxy_list_mode = .history;
+    app.focus_ring.set(.history);
+    app.status_message = null;
+    app.handleKey(.{ .key = .char, .ch = 'r' });
+    try std.testing.expectEqual(@import("tab_bar.zig").Tab.proxy, app.active_tab);
+    try std.testing.expectEqual(tabs_before, mgr.tabs.items.len);
+    try std.testing.expectEqualStrings("No request selected", app.status_message.?);
+}
+
+test "Repeater instance strip, t# switching, and tq confirmation popup" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.terminal.cols = 120;
+    app.terminal.rows = 40;
+    app.setActiveTab(.repeater);
+    const mgr = app.repeater_manager.?;
+
+    _ = app.executeAction(.{ .id = .repeater_new });
+    _ = app.executeAction(.{ .id = .repeater_new });
+    try std.testing.expectEqual(@as(usize, 3), mgr.tabs.items.len);
+    try std.testing.expectEqual(@as(usize, 2), mgr.selected_index);
+
+    // t1 selects instance 1.
+    app.handleKey(.{ .key = .char, .ch = 't' });
+    app.handleKey(.{ .key = .char, .ch = '1' });
+    try std.testing.expectEqual(@as(usize, 0), mgr.selected_index);
+    try std.testing.expectEqualStrings("Repeater 1/3", app.status_message.?);
+
+    // Strip appears below the module bar aligned under the Repeater tab with
+    // exactly six slots: three lit (existing) and three hollow (empty).
+    const frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(frame);
+    try expectExactFrameSize(frame, 120, 40);
+    const plain = try stripAnsiAlloc(allocator, frame);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "3 Repeater 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "▬ ▬ ▬ ▭ ▭ ▭") != null);
+
+    // t2 selects instance 2; out-of-range t6 reports diagnostic and keeps selection.
+    app.handleKey(.{ .key = .char, .ch = 't' });
+    app.handleKey(.{ .key = .char, .ch = '2' });
+    try std.testing.expectEqual(@as(usize, 1), mgr.selected_index);
+    try std.testing.expectEqualStrings("Repeater 2/3", app.status_message.?);
+    app.handleKey(.{ .key = .char, .ch = 't' });
+    app.handleKey(.{ .key = .char, .ch = '6' });
+    try std.testing.expectEqual(@as(usize, 1), mgr.selected_index);
+    try std.testing.expectEqualStrings("No Repeater instance", app.status_message.?);
+
+    // tq opens the Proxy-style bordered CONFIRM popup; n cancels safely.
+    app.handleKey(.{ .key = .char, .ch = 't' });
+    app.handleKey(.{ .key = .char, .ch = 'q' });
+    try std.testing.expect(app.confirmation_modal != null);
+    try std.testing.expectEqual(@as(?usize, 1), mgr.pending_close_index);
+    try std.testing.expectEqual(@as(usize, 3), mgr.tabs.items.len);
+    const confirm_frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(confirm_frame);
+    try expectExactFrameSize(confirm_frame, 120, 40);
+    const confirm_plain = try stripAnsiAlloc(allocator, confirm_frame);
+    defer allocator.free(confirm_plain);
+    try std.testing.expect(std.mem.indexOf(u8, confirm_plain, "CONFIRM") != null);
+    try std.testing.expect(std.mem.indexOf(u8, confirm_plain, "Close Repeater instance 2? [y/N]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, confirm_plain, "Press y to confirm") != null);
+    app.handleKey(.{ .key = .char, .ch = 'n' });
+    try std.testing.expect(app.confirmation_modal == null);
+    try std.testing.expect(mgr.pending_close_index == null);
+    try std.testing.expectEqual(@as(usize, 3), mgr.tabs.items.len);
+
+    // y actually closes the selected instance.
+    app.handleKey(.{ .key = .char, .ch = 't' });
+    app.handleKey(.{ .key = .char, .ch = 'q' });
+    app.handleKey(.{ .key = .char, .ch = 'y' });
+    try std.testing.expect(app.confirmation_modal == null);
+    try std.testing.expectEqual(@as(usize, 2), mgr.tabs.items.len);
+}
+
+test "Repeater tq default is remappable via keybindings config" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.terminal.cols = 120;
+    app.terminal.rows = 40;
+    app.setActiveTab(.repeater);
+    app.focus_ring.set(.response);
+    const mgr = app.repeater_manager.?;
+    _ = app.executeAction(.{ .id = .repeater_new });
+
+    const KB = @import("../config/model.zig").KeybindingConfig;
+    const bindings = [_]KB{
+        .{ .context = @constCast("history"), .key = @constCast("tq"), .action = @constCast("unbound"), .key_line = 1 },
+        .{ .context = @constCast("history"), .key = @constCast("c"), .action = @constCast("close_repeater_tab"), .key_line = 2 },
+    };
+    try std.testing.expect(app.applyKeybindingConfig(&bindings));
+    try std.testing.expectEqual(@as(usize, 1), mgr.selected_index);
+    app.handleKey(.{ .key = .char, .ch = 't' });
+    app.handleKey(.{ .key = .char, .ch = '1' });
+    try std.testing.expectEqual(@as(usize, 0), mgr.selected_index);
+
+    app.handleKey(.{ .key = .char, .ch = 't' });
+    app.handleKey(.{ .key = .char, .ch = 'q' });
+    try std.testing.expect(app.confirmation_modal == null);
+    try std.testing.expectEqual(@as(usize, 2), mgr.tabs.items.len);
+
+    app.handleKey(.{ .key = .char, .ch = 'c' });
+    try std.testing.expect(app.confirmation_modal != null);
+    try std.testing.expect(std.mem.indexOf(u8, app.confirmation_modal.?.prompt, "Close Repeater instance") != null);
+}
+
+test "Repeater invalid edited request reports diagnostic and keeps frame stable" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.terminal.cols = 120;
+    app.terminal.rows = 40;
+    app.setActiveTab(.repeater);
+    const tab = app.repeater_manager.?.getSelectedTab().?;
+
+    _ = tab.editor.document.buffer.deleteBefore(tab.editor.document.buffer.len());
+    try tab.editor.document.buffer.insert("GET`/ HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    const res = app.executeAction(.{ .id = .repeater_send });
+    switch (res) {
+        .err => |diag| try std.testing.expect(std.mem.indexOf(u8, diag.message, "Request not sent") != null),
+        else => return error.ExpectedValidationError,
+    }
+    try std.testing.expectEqual(@import("../repeater/model.zig").SendState.failed, tab.state);
+
+    const frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(frame);
+    try expectExactFrameSize(frame, 120, 40);
 }

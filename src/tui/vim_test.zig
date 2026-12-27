@@ -160,6 +160,10 @@ test "Spec 409: default context precedence and overlay resolution" {
     const seq_cwh = try keybind.parseKeySpec("C-w h");
     const seq_g = try keybind.parseKeySpec("g");
     const seq_f = try keybind.parseKeySpec("f");
+    const seq_t = try keybind.parseKeySpec("t");
+    const seq_t1 = try keybind.parseKeySpec("t1");
+    const seq_tq = try keybind.parseKeySpec("tq");
+    const seq_old_next = try keybind.parseKeySpec("]r");
 
     var map = keybind.Keymap{};
     // Defaults: editor x deletes, history x toggles intercept.
@@ -172,6 +176,12 @@ test "Spec 409: default context precedence and overlay resolution" {
     try std.testing.expectEqual(keybind.ActionId.repeater_send, map.resolve(.editor, seq_ce).action);
     try std.testing.expectEqual(keybind.ActionId.focus_left, map.resolve(.editor, seq_cwh).action);
     try std.testing.expect(map.resolve(.editor, seq_g) == .pending);
+    try std.testing.expectEqual(keybind.ActionId.select_repeater_instance_1, map.resolve(.history, seq_t1).action);
+    try std.testing.expectEqual(keybind.ActionId.select_repeater_instance_1, map.resolve(.editor, seq_t1).action);
+    try std.testing.expectEqual(keybind.ActionId.close_repeater_tab, map.resolve(.history, seq_tq).action);
+    try std.testing.expectEqual(keybind.ActionId.close_repeater_tab, map.resolve(.editor, seq_tq).action);
+    try std.testing.expect(map.resolve(.history, seq_t) == .pending);
+    try std.testing.expect(map.resolve(.history, seq_old_next) == .none);
 
     // Overlay: history x -> delete_char, editor x -> unbound (falls through to
     // the history default x = toggle_intercept).
@@ -339,4 +349,24 @@ test "Spec 409: keys help topic covers every action id" {
     inline for (std.meta.fields(keybind_mod.ActionId)) |f| {
         try std.testing.expect(std.mem.indexOf(u8, topic.body, f.name) != null);
     }
+}
+
+test "Vim FSM handles Repeater t# and tq chords" {
+    var accum = vim.KeyAccumulator{};
+
+    try std.testing.expectEqual(vim.Action.none, vim.handleKey(.normal, .{ .key = .char, .ch = 't' }, &accum, 1000));
+    try std.testing.expectEqual(vim.Action{ .select_repeater_instance = 1 }, vim.handleKey(.normal, .{ .key = .char, .ch = '1' }, &accum, 1100));
+    try std.testing.expectEqual(@as(usize, 0), accum.len);
+
+    try std.testing.expectEqual(vim.Action.none, vim.handleKey(.normal, .{ .key = .char, .ch = 't' }, &accum, 1200));
+    try std.testing.expectEqual(vim.Action{ .select_repeater_instance = 6 }, vim.handleKey(.normal, .{ .key = .char, .ch = '6' }, &accum, 1250));
+    try std.testing.expectEqual(@as(usize, 0), accum.len);
+
+    try std.testing.expectEqual(vim.Action.none, vim.handleKey(.normal, .{ .key = .char, .ch = 't' }, &accum, 1300));
+    try std.testing.expectEqual(vim.Action.close_repeater_tab, vim.handleKey(.normal, .{ .key = .char, .ch = 'q' }, &accum, 1350));
+    try std.testing.expectEqual(@as(usize, 0), accum.len);
+
+    // Old ]r/[r cycle chords are retired: ] is inert and r is a plain action.
+    try std.testing.expectEqual(vim.Action.none, vim.handleKey(.normal, .{ .key = .char, .ch = ']' }, &accum, 1400));
+    try std.testing.expectEqual(vim.Action.open_repeater, vim.handleKey(.normal, .{ .key = .char, .ch = 'r' }, &accum, 1450));
 }

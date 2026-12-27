@@ -433,6 +433,7 @@ pub const RepeaterClient = struct {
             .truncated = op.truncated,
             .status = op.parser.status_code,
         };
+        tab.response_revision +%= 1;
 
         // Update active history record with deep copy
         if (tab.history.items.len > 0) {

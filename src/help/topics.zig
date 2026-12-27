@@ -175,6 +175,8 @@ pub const TOPICS = [_]HelpTopic{
         \\# Features
         \\
         \\- Multiple tabs: Isolate independent testing workflows
+        \\- Instance strip: with 2+ tabs, six slots under the 3 Repeater tab
+        \\  light for existing instances (the selected slot is brighter)
         \\- History: Toggle past replayed requests and responses per tab
         \\- Raw/Pretty: Toggle raw byte viewing and formatted display
         \\- Diff: Compare responses across different replayed requests
@@ -184,6 +186,9 @@ pub const TOPICS = [_]HelpTopic{
         \\
         \\- Ctrl+Enter or /send to dispatch request
         \\- /new to create a clean empty tab
+        \\- t1..t6 switches directly to that Repeater instance
+        \\- tq closes the active instance after a confirmation popup
+        \\  (default binding; remap close_repeater_tab / select_repeater_instance_N)
         \\- /history to toggle instance execution history
         \\- /raw to toggle wire bytes versus decoded body
         \\- /diff [i j] compares two responses side by side (newest-first
@@ -732,7 +737,10 @@ pub const TOPICS = [_]HelpTopic{
         \\  forward_held, drop_held, forward_all, edit_held, clone_fuzzer, next_held,
         \\  previous_held, open_repeater, repeater_send, new_repeater_tab, close_repeater_tab,
         \\  toggle_history, next_repeater_instance,
-        \\  previous_repeater_instance, yank, cycle_sort
+        \\  previous_repeater_instance, select_repeater_instance_1,
+        \\  select_repeater_instance_2, select_repeater_instance_3,
+        \\  select_repeater_instance_4, select_repeater_instance_5,
+        \\  select_repeater_instance_6, yank, cycle_sort
         ,
     },
     .{

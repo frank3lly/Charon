@@ -335,6 +335,14 @@ pub fn renderFullFrame(
     try renderModuleBar(writer, cols, active_tab, port, is_listening, repeater_instance, docs_open);
     try writer.writeAll("\r\n");
 
+    // Repeater instance strip: appears directly under the module bar when
+    // more than one instance exists, aligned with the 3 Repeater tab.
+    const strip_rows: u16 = if (repeater_total > 1) 1 else 0;
+    if (strip_rows > 0) {
+        try tab_bar.renderRepeaterStrip(writer, cols, repeater_instance, repeater_total);
+        try writer.writeAll("\r\n");
+    }
+
     // Spec 503 §2: the contextual action/option bar is optional and OFF by
     // default (ui.action_bar). The user's backlog asked for it to disappear;
     // the slash registry keeps every action reachable through '/'.
@@ -370,14 +378,17 @@ pub fn renderFullFrame(
     };
 
     // Rows 3 to (rows - 2): Workspace View. Chrome is module bar + telemetry
-    // + dock (3 rows), plus the optional action bar when enabled.
-    const chrome_rows: u16 = if (show_action_bar) 4 else 3;
+    // + dock (3 rows), plus the optional action bar and Repeater instance
+    // strip when either is present.
+    const base_chrome: u16 = if (show_action_bar) 4 else 3;
+    const chrome_rows: u16 = base_chrome + strip_rows;
     const overlay_rows: u16 = overlayRowCount(overlay);
     const reserved_rows = chrome_rows +| sug_rows +| overlay_rows;
     const usable_workspace_height = if (rows > reserved_rows) rows - reserved_rows else 1;
+    const base_workspace_y: u16 = if (show_action_bar) 2 else 1;
     const workspace_rect = Rect{
         .x = 0,
-        .y = if (show_action_bar) 2 else 1,
+        .y = base_workspace_y + strip_rows,
         .width = cols,
         .height = @max(usable_workspace_height, 1),
     };

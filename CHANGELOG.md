@@ -21,8 +21,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the selected request/response pane; `/filter` lists filter parameters,
   observed values, and templates, previews matching requests, and lets you
   apply a filter or open a selected request.
+- Repeater shows a six-slot instance strip below the module-bar Repeater tab
+  when more than one instance exists; `t1`–`t6` selects an instance directly
+  and `tq` closes the active instance after a bordered confirmation popup.
 
 ### Changed
+
+- Repeater defaults replace the `]r`/`[r` instance cycle with `t1`–`t6`
+  selection and `tq` close (`select_repeater_instance_1..6` and
+  `close_repeater_tab` action ids, all remappable via `[[keybindings]]`).
+- Repeater responses refresh decoded display as soon as a response arrives,
+  `response_revision` replaces stale generation-only tracking, and rendered
+  response bytes sanitize control characters and invalid UTF-8 so binary
+  payloads cannot drive terminal escapes or bells.
+- Proxy-only key actions are inert on Repeater instead of surfacing
+  `Cloned to Repeater` or held-queue diagnostics; Proxy cloning with no
+  selection reports `No request selected` without creating a tab.
 
 - The Proxy list now shows only requests currently held by the intercept queue
   by default; completed traffic no longer accumulates there. Rows disappear in

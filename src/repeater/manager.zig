@@ -491,6 +491,7 @@ pub const RepeaterManager = struct {
             tab.response = null;
         }
         tab.response = if (rec.response) |*r| try r.clone(tab.allocator) else null;
+        tab.response_revision +%= 1;
 
         tab.editor.dirty = false;
         self.pending_load_history_index = null;

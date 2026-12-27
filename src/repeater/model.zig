@@ -111,6 +111,10 @@ pub const RepeaterTab = struct {
     generation: u32,
     dirty: bool,
     response: ?ResponseRecord,
+    /// Bumped whenever the tab's displayed response changes (completion or
+    /// history load) so the App refreshes decoded/badge state even though the
+    /// request generation does not change at response arrival.
+    response_revision: u64 = 0,
     history: std.ArrayListUnmanaged(SendRecord),
     history_open: bool,
     history_selection: usize,

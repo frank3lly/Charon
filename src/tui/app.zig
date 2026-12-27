@@ -123,6 +123,7 @@ pub const App = struct {
     loaded_proxy_res_ex_id: ?u64 = null,
     loaded_rep_res_id: ?u32 = null,
     loaded_rep_res_gen: u32 = 0,
+    loaded_rep_res_rev: u64 = 0,
     decompression_service: ?*@import("../decompress/mod.zig").DecompressionService = null,
     decompression_cache: @import("../decompress/mod.zig").DecompressionCache,
     proxy_response_show_raw: bool = false,
@@ -292,6 +293,7 @@ pub const App = struct {
             .loaded_proxy_res_ex_id = null,
             .loaded_rep_res_id = null,
             .loaded_rep_res_gen = 0,
+            .loaded_rep_res_rev = 0,
             .decompression_service = if (cfg.decompression.enabled) @import("../decompress/mod.zig").DecompressionService.init(allocator) catch null else null,
             .decompression_cache = @import("../decompress/mod.zig").DecompressionCache.init(allocator, cfg.decompression.cache_bytes),
             .proxy_response_show_raw = false,
@@ -555,9 +557,10 @@ pub const App = struct {
                         if (self.focus_ring.active() == .request) {
                             return .{ .editor = &tab.editor };
                         } else if (self.focus_ring.active() == .response and !tab.history_open) {
-                            if (self.loaded_rep_res_id != tab.id or self.loaded_rep_res_gen != tab.generation) {
+                            if (self.loaded_rep_res_id != tab.id or self.loaded_rep_res_gen != tab.generation or self.loaded_rep_res_rev != tab.response_revision) {
                                 self.loaded_rep_res_id = tab.id;
                                 self.loaded_rep_res_gen = tab.generation;
+                                self.loaded_rep_res_rev = tab.response_revision;
                                 self.updateRepeaterResponseView();
                             }
                             return .{ .viewer = &self.repeater_response_viewer };
@@ -1201,17 +1204,21 @@ pub const App = struct {
         }
     }
 
+    fn clearRepeaterDecodedState(self: *App) void {
+        self.repeater_is_decoded = false;
+        self.repeater_decoded_header_len = 0;
+        if (self.repeater_decoded_response) |old| {
+            self.allocator.free(old);
+            self.repeater_decoded_response = null;
+        }
+    }
+
     pub fn updateRepeaterResponseView(self: *App) void {
         const mgr = self.repeater_manager orelse return;
         const tab = mgr.getSelectedTab() orelse return;
         const resp = tab.response orelse {
             self.repeater_response_viewer.setContent("") catch {};
-            self.repeater_is_decoded = false;
-            self.repeater_decoded_header_len = 0;
-            if (self.repeater_decoded_response) |old| {
-                self.allocator.free(old);
-                self.repeater_decoded_response = null;
-            }
+            self.clearRepeaterDecodedState();
             return;
         };
 
@@ -1224,15 +1231,13 @@ pub const App = struct {
 
         if (!self.config.decompression.enabled) {
             self.repeater_response_viewer.setContent(raw) catch {};
-            self.repeater_is_decoded = false;
-            self.repeater_decoded_header_len = 0;
+            self.clearRepeaterDecodedState();
             return;
         }
 
         const body_offset = @import("../decompress/mod.zig").findHttpBodyOffset(raw) orelse {
             self.repeater_response_viewer.setContent(raw) catch {};
-            self.repeater_is_decoded = false;
-            self.repeater_decoded_header_len = 0;
+            self.clearRepeaterDecodedState();
             return;
         };
         const headers_part = raw[0..body_offset];
@@ -1253,38 +1258,33 @@ pub const App = struct {
 
         if (header_count == 0) {
             self.repeater_response_viewer.setContent(raw) catch {};
-            self.repeater_is_decoded = false;
-            self.repeater_decoded_header_len = 0;
+            self.clearRepeaterDecodedState();
             return;
         }
 
         const parse_res = @import("../decompress/mod.zig").parseContentEncoding(header_vals[0..header_count]) catch |err| {
             self.repeater_response_viewer.setContent(raw) catch {};
-            self.repeater_is_decoded = false;
-            self.repeater_decoded_header_len = 0;
+            self.clearRepeaterDecodedState();
             self.status_message = @errorName(err);
             return;
         };
 
         if (parse_res.reverse_count == 0) {
             self.repeater_response_viewer.setContent(raw) catch {};
-            self.repeater_is_decoded = false;
-            self.repeater_decoded_header_len = 0;
+            self.clearRepeaterDecodedState();
             return;
         }
 
         if (resp.truncated) {
             self.repeater_response_viewer.setContent(raw) catch {};
-            self.repeater_is_decoded = false;
-            self.repeater_decoded_header_len = 0;
+            self.clearRepeaterDecodedState();
             self.status_message = "Cannot decode a truncated response";
             return;
         }
 
         if (body_wire.len > self.config.decompression.max_input_bytes) {
             self.repeater_response_viewer.setContent(raw) catch {};
-            self.repeater_is_decoded = false;
-            self.repeater_decoded_header_len = 0;
+            self.clearRepeaterDecodedState();
             self.status_message = "OutputLimitExceeded";
             return;
         }
@@ -1305,8 +1305,7 @@ pub const App = struct {
         }
 
         self.repeater_response_viewer.setContent(raw) catch {};
-        self.repeater_is_decoded = false;
-        self.repeater_decoded_header_len = 0;
+        self.clearRepeaterDecodedState();
 
         if (self.decompression_service) |svc| {
             self.active_decode_generation += 1;
@@ -2206,31 +2205,25 @@ pub const App = struct {
                 }
             },
             .proxy_open_repeater => {
-                if (self.repeater_manager) |mgr| {
-                    var ex_id: ?u64 = null;
-                    if (self.active_tab == .proxy and self.proxy_list_mode == .history) {
-                        ex_id = self.getSelectedExchangeId();
-                    } else if (self.intercept_controller) |ctrl| {
-                        if (ctrl.queue.len > 0) {
-                            const idx = @min(ctrl.selected_queue_index, ctrl.queue.len - 1);
-                            if (ctrl.queue.peek(idx)) |held| {
-                                ex_id = held.request.exchange_id;
-                            }
-                        }
-                    }
-                    if (ex_id == null) ex_id = self.getSelectedExchangeId();
-                    if (ex_id) |id| {
-                        if (self.session_store) |store| {
-                            _ = mgr.createFromExchange(id, store) catch |err| {
-                                return .{ .err = .{ .message = switch (err) {
-                                    error.RequestTruncated => "Cannot clone: request was truncated",
-                                    error.ExchangeEvicted => "Cannot clone: exchange was evicted",
-                                    else => @errorName(err),
-                                } } };
-                            };
-                        }
-                    }
+                if (self.active_tab != .proxy) {
+                    return .{ .ok = "" };
                 }
+                const ex_id = self.getProxySelectedExchangeId() orelse {
+                    return .{ .err = .{ .message = "No request selected" } };
+                };
+                const mgr = self.repeater_manager orelse {
+                    return .{ .err = .{ .message = "Repeater not initialized" } };
+                };
+                const store = self.session_store orelse {
+                    return .{ .err = .{ .message = "Session store not initialized" } };
+                };
+                _ = mgr.createFromExchange(ex_id, store) catch |err| {
+                    return .{ .err = .{ .message = switch (err) {
+                        error.RequestTruncated => "Cannot clone: request was truncated",
+                        error.ExchangeEvicted => "Cannot clone: exchange was evicted",
+                        else => @errorName(err),
+                    } } };
+                };
                 self.setActiveTab(.repeater);
                 return .{ .ok = "Cloned to Repeater" };
             },
@@ -2396,13 +2389,20 @@ pub const App = struct {
             },
             .repeater_close => {
                 if (self.repeater_manager) |mgr| {
-                    mgr.closeTab(mgr.selected_index, false) catch |err| {
-                        if (err == error.DirtyRequiresConfirmation or err == error.ActiveSendRequiresConfirmation) {
-                            return .{ .needs_confirmation = .{ .prompt = "Discard unsent edits? [y/N]", .action = .repeater_close } };
-                        }
-                        return .{ .err = .{ .message = @errorName(err) } };
-                    };
-                    return .{ .ok = "Closed Repeater tab" };
+                    if (mgr.tabs.items.len == 0) {
+                        return .{ .err = .{ .message = "No Repeater tab selected" } };
+                    }
+                    const idx = @min(mgr.selected_index, mgr.tabs.items.len - 1);
+                    mgr.selected_index = idx;
+                    mgr.pending_close_index = idx;
+                    const tab = &mgr.tabs.items[idx];
+                    const prompt: []const u8 = if (tab.state != .idle and tab.state != .complete and tab.state != .failed)
+                        "Close Repeater instance while a request is in flight? [y/N]"
+                    else if (tab.editor.dirty)
+                        "Close Repeater instance with unsent edits? [y/N]"
+                    else
+                        std.fmt.bufPrint(&self.diag_msg_buf, "Close Repeater instance {d}? [y/N]", .{idx + 1}) catch "Close Repeater instance? [y/N]";
+                    return .{ .needs_confirmation = .{ .prompt = prompt, .action = .repeater_close } };
                 }
                 return .{ .err = .{ .message = "Repeater not initialized" } };
             },
@@ -3297,6 +3297,12 @@ pub const App = struct {
             .toggle_history => .toggle_history,
             .next_repeater_instance => .next_repeater_instance,
             .previous_repeater_instance => .previous_repeater_instance,
+            .select_repeater_instance_1 => .{ .select_repeater_instance = 1 },
+            .select_repeater_instance_2 => .{ .select_repeater_instance = 2 },
+            .select_repeater_instance_3 => .{ .select_repeater_instance = 3 },
+            .select_repeater_instance_4 => .{ .select_repeater_instance = 4 },
+            .select_repeater_instance_5 => .{ .select_repeater_instance = 5 },
+            .select_repeater_instance_6 => .{ .select_repeater_instance = 6 },
             .yank => .yank_document,
             else => null,
         };
@@ -3379,6 +3385,20 @@ pub const App = struct {
     }
 
     pub fn dispatchAction(self: *App, action: vim.Action) void {
+        // Proxy and Repeater actions are workspace-scoped. Keystrokes in the
+        // wrong workspace are inert instead of leaking generic "no held
+        // request" / "cloned" diagnostics from another workspace.
+        const proxy_only = switch (action) {
+            .toggle_intercept, .forward_held, .drop_held, .forward_all, .clone_fuzzer, .previous_held, .next_held, .open_repeater => true,
+            else => false,
+        };
+        if (proxy_only and self.active_tab != .proxy) return;
+        const repeater_only = switch (action) {
+            .repeater_send, .new_repeater_tab, .close_repeater_tab, .toggle_history, .next_repeater_instance, .previous_repeater_instance => true,
+            else => false,
+        };
+        if (repeater_only and self.active_tab != .repeater) return;
+
         const act_id: ?@import("command.zig").ActionId = switch (action) {
             .toggle_intercept => .intercept_toggle,
             .forward_held => .intercept_forward,
@@ -4208,6 +4228,7 @@ pub const App = struct {
                             } else {
                                 mgr.closeTab(mgr.selected_index, true) catch {};
                             }
+                            mgr.pending_close_index = null;
                         }
                         self.status_message = null;
                     },
@@ -4242,6 +4263,9 @@ pub const App = struct {
                         self.allocator.free(p);
                         self.pending_import_har_path = null;
                     }
+                }
+                if (conf.action == .repeater_close) {
+                    if (self.repeater_manager) |mgr| mgr.pending_close_index = null;
                 }
             }
             self.confirmation_modal = null;
@@ -4890,6 +4914,7 @@ pub const App = struct {
             .toggle_intercept, .forward_held, .drop_held, .forward_all, .edit_held, .clone_fuzzer, .previous_held, .open_repeater, .repeater_send, .new_repeater_tab, .close_repeater_tab, .toggle_history, .next_repeater_instance, .previous_repeater_instance => {
                 self.dispatchAction(action);
             },
+            .select_repeater_instance => |slot| self.selectRepeaterInstance(slot),
             .next_held => {
                 if (self.active_tab == .proxy and self.proxy_list_mode == .queue and self.intercept_controller != null and self.focus_ring.active() == .history) {
                     self.dispatchAction(.next_held);
@@ -4938,6 +4963,22 @@ pub const App = struct {
             .quit => self.should_quit = true,
             .none => {},
         }
+    }
+
+    fn selectRepeaterInstance(self: *App, slot: u3) void {
+        if (self.active_tab != .repeater) return;
+        const mgr = self.repeater_manager orelse return;
+        const idx: usize = @as(usize, slot) - 1;
+        if (idx >= mgr.tabs.items.len) {
+            self.status_message = "No Repeater instance";
+            return;
+        }
+        mgr.selected_index = idx;
+        self.repeater_response_scroll_offset = 0;
+        self.status_message = std.fmt.bufPrint(&self.diag_msg_buf, "Repeater {d}/{d}", .{
+            idx + 1,
+            mgr.tabs.items.len,
+        }) catch "Repeater";
     }
 
     fn adjustQueueScroll(self: *App, queue_len: usize, sel: usize) void {
@@ -5611,9 +5652,10 @@ pub const App = struct {
         } else if (self.active_tab == .repeater) {
             if (self.repeater_manager) |mgr| {
                 if (mgr.getSelectedTab()) |tab| {
-                    if (self.loaded_rep_res_id != tab.id or self.loaded_rep_res_gen != tab.generation) {
+                    if (self.loaded_rep_res_id != tab.id or self.loaded_rep_res_gen != tab.generation or self.loaded_rep_res_rev != tab.response_revision) {
                         self.loaded_rep_res_id = tab.id;
                         self.loaded_rep_res_gen = tab.generation;
+                        self.loaded_rep_res_rev = tab.response_revision;
                         self.updateRepeaterResponseView();
                     }
                 }

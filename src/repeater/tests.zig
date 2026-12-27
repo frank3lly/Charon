@@ -521,3 +521,28 @@ test "Repeater cookies: auto-attach, manual precedence, and per-tab toggle (spec
     const req3 = tab3.history.items[tab3.history.items.len - 1].request_raw;
     try std.testing.expect(std.mem.indexOf(u8, req3, "Cookie:") == null);
 }
+
+test "Repeater: history load bumps response_revision for decoded display refresh" {
+    const allocator = std.testing.allocator;
+    var mgr = try RepeaterManager.init(allocator);
+    defer mgr.deinit();
+
+    const tab = mgr.getSelectedTab().?;
+    const rec = model.SendRecord{
+        .request_raw = try allocator.dupe(u8, "GET / HTTP/1.1\r\nHost: a.test\r\n\r\n"),
+        .response = model.ResponseRecord{
+            .raw = try allocator.dupe(u8, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"),
+            .received_at_ns = 1,
+            .duration_ns = 1_000_000,
+            .truncated = false,
+            .status = 200,
+        },
+        .started_at_ns = 1,
+        .error_message = null,
+    };
+    try tab.addHistory(rec);
+    const before = tab.response_revision;
+    try mgr.loadHistory(tab, 0, false);
+    try std.testing.expectEqual(before + 1, tab.response_revision);
+    try std.testing.expect(tab.response != null);
+}
