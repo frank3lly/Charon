@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Repeater shows a six-slot instance strip below the module-bar Repeater tab
   when more than one instance exists; `t1`–`t6` selects an instance directly
   and `tq` closes the active instance after a bordered confirmation popup.
+- Repeater `/find` opens the fuzzy occurrence picker over the active response
+  and highlights the selected match; `/replays` replaces Repeater `/history`
+  with a fuzzy picker that previews the selected replay request on the left and
+  loads it permanently; `/render` (alias `/pretty`) formats structured response
+  bodies. Repeater responses are syntax-highlighted and soft-wrapped.
+- Repeater `/diff` is now a dedicated full-width modal comparing decoded,
+  human-readable responses side by side; compressed bodies are decoded before
+  diffing.
 
 ### Changed
 
@@ -36,7 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   payloads cannot drive terminal escapes or bells.
 - Proxy-only key actions are inert on Repeater instead of surfacing
   `Cloned to Repeater` or held-queue diagnostics; Proxy cloning with no
-  selection reports `No request selected` without creating a tab.
+  selection reports `No request selected` without creating a tab. The
+  `/repeater` clone action is hidden from Repeater command suggestions.
+- Repeater failed sends show the validation/connection diagnostic over any
+  stale response, unsent-edit replay confirmation uses the bordered CONFIRM
+  popup, and pasted input is drained before one redraw to prevent blinking.
 
 - The Proxy list now shows only requests currently held by the intercept queue
   by default; completed traffic no longer accumulates there. Rows disappear in

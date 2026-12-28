@@ -49,6 +49,10 @@ fn availCapturedSelected(ctx: ActionContext) bool {
     return ctx.has_captured_request;
 }
 
+fn availProxyRepeaterSource(ctx: ActionContext) bool {
+    return ctx.workspace == .proxy and (ctx.has_captured_request or ctx.has_held_request);
+}
+
 fn availProxyOrRepeater(ctx: ActionContext) bool {
     return ctx.workspace == .proxy or ctx.workspace == .repeater;
 }
@@ -170,9 +174,9 @@ pub const REGISTRY = [_]RegistryEntry{
         .sigil = '/',
         .name = "repeater",
         .usage = "/repeater",
-        .summary = "clone to Repeater",
+        .summary = "clone selected Proxy request to Repeater",
         .arity = .{ .exact = 0 },
-        .is_available = availCapturedSelected,
+        .is_available = availProxyRepeaterSource,
         .shortcut = "[r]",
     },
     .{
@@ -200,7 +204,7 @@ pub const REGISTRY = [_]RegistryEntry{
         .sigil = '/',
         .name = "find",
         .usage = "/find [query]",
-        .summary = "fuzzy-find occurrences in captured traffic",
+        .summary = "fuzzy-find in Proxy traffic or the Repeater response",
         .arity = .{ .range = .{ .min = 0, .max = 1 } },
         .is_available = availProxyOrRepeater,
         .shortcut = null,
@@ -250,12 +254,12 @@ pub const REGISTRY = [_]RegistryEntry{
     .{
         .id = .repeater_history,
         .sigil = '/',
-        .name = "history",
-        .usage = "/history",
-        .summary = "toggle instance history",
+        .name = "replays",
+        .usage = "/replays",
+        .summary = "browse and load this instance's replay history",
         .arity = .{ .exact = 0 },
         .is_available = availRepeater,
-        .shortcut = "[/history]",
+        .shortcut = "[/replays]",
     },
     .{
         .id = .toggle_raw,
@@ -270,12 +274,23 @@ pub const REGISTRY = [_]RegistryEntry{
     .{
         .id = .repeater_pretty,
         .sigil = '/',
+        .name = "render",
+        .usage = "/render",
+        .summary = "toggle highlighted pretty response rendering",
+        .arity = .{ .exact = 0 },
+        .is_available = availRepeater,
+        .shortcut = null,
+    },
+    .{
+        .id = .repeater_pretty,
+        .sigil = '/',
         .name = "pretty",
         .usage = "/pretty",
-        .summary = "toggle raw/pretty display",
+        .summary = "alias for /render",
         .arity = .{ .exact = 0 },
-        .is_available = availRepeaterResponse,
+        .is_available = availRepeater,
         .shortcut = null,
+        .is_alias = true,
     },
     .{
         .id = .repeater_diff,

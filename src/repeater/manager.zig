@@ -208,28 +208,60 @@ pub const RepeaterManager = struct {
         return &self.tabs.items[self.selected_index];
     }
 
+    pub const DiffDisplayIndices = struct { older: usize, newer: usize };
+
+    fn resolveDisplayIndex(hist_len: usize, display: usize) ?usize {
+        if (display == 0 or display > hist_len) return null;
+        return hist_len - display;
+    }
+
+    pub fn latestDiffDisplayIndices(tab: *const RepeaterTab) ?DiffDisplayIndices {
+        var newest: ?usize = null;
+        var older: ?usize = null;
+        for (tab.history.items, 0..) |rec, i| {
+            if (rec.response == null) continue;
+            const display = i + 1;
+            if (newest == null) {
+                newest = display;
+            } else {
+                older = display;
+                break;
+            }
+        }
+        if (newest == null or older == null) return null;
+        return .{ .older = older.?, .newer = newest.? };
+    }
+
     /// Spec 403 §3.2: open a diff between two send-history entries by
     /// 1-based display index (newest-first, matching /history). Ownership:
     /// the tab owns the two response copies; a previously open diff is
     /// replaced.
     pub fn openDiff(self: *RepeaterManager, tab: *RepeaterTab, display_a: usize, display_b: usize) !void {
+        try self.openDiffReadable(tab, display_a, display_b, null, null);
+    }
+
+    /// Open a diff using caller-prepared human-readable response text (for
+    /// example decoded compressed bodies). Null text falls back to the raw
+    /// stored response bytes.
+    pub fn openDiffReadable(
+        self: *RepeaterManager,
+        tab: *RepeaterTab,
+        display_a: usize,
+        display_b: usize,
+        text_a: ?[]const u8,
+        text_b: ?[]const u8,
+    ) !void {
         if (tab.history.items.len == 0) return error.DiffNeedsResponses;
 
-        const resolve = struct {
-            fn idx(hist_len: usize, display: usize) ?usize {
-                if (display == 0 or display > hist_len) return null;
-                // Display index 1 is newest (last in history).
-                return hist_len - display;
-            }
-        }.idx;
-
-        const actual_i = resolve(tab.history.items.len, display_a) orelse return error.DiffIndexOutOfRange;
-        const actual_j = resolve(tab.history.items.len, display_b) orelse return error.DiffIndexOutOfRange;
+        const actual_i = resolveDisplayIndex(tab.history.items.len, display_a) orelse return error.DiffIndexOutOfRange;
+        const actual_j = resolveDisplayIndex(tab.history.items.len, display_b) orelse return error.DiffIndexOutOfRange;
 
         // Older response is always the left (baseline) column, newer is the
         // right (changed) column, regardless of argument order.
         const actual_a = @min(actual_i, actual_j);
         const actual_b = @max(actual_i, actual_j);
+        const source_a = if (actual_i == actual_a) text_a else text_b;
+        const source_b = if (actual_j == actual_b) text_b else text_a;
 
         const rec_a = &tab.history.items[actual_a];
         const rec_b = &tab.history.items[actual_b];
@@ -237,9 +269,9 @@ pub const RepeaterManager = struct {
         const resp_a = rec_a.response orelse return error.DiffNeedsResponses;
         const resp_b = rec_b.response orelse return error.DiffNeedsResponses;
 
-        const raw_a = try self.allocator.dupe(u8, resp_a.raw);
+        const raw_a = try self.allocator.dupe(u8, source_a orelse resp_a.raw);
         errdefer self.allocator.free(raw_a);
-        const raw_b = try self.allocator.dupe(u8, resp_b.raw);
+        const raw_b = try self.allocator.dupe(u8, source_b orelse resp_b.raw);
         errdefer self.allocator.free(raw_b);
 
         const empty_lines = [_][]const u8{};
@@ -301,19 +333,8 @@ pub const RepeaterManager = struct {
     /// Spec 403 §3.2: `/diff` with no arguments compares the two most
     /// recent successful sends (failed sends without a response are skipped).
     pub fn openDiffLatest(self: *RepeaterManager, tab: *RepeaterTab) !void {
-        var newest: ?usize = null; // display index of newest success
-        var older: ?usize = null; // display index of next success
-        for (tab.history.items, 0..) |rec, i| {
-            if (rec.response == null) continue;
-            // History is stored oldest-first; display indices are newest-first.
-            const display = i + 1;
-            if (newest == null) newest = display else {
-                older = display;
-                break;
-            }
-        }
-        if (newest == null or older == null) return error.DiffNeedsResponses;
-        try self.openDiff(tab, older.?, newest.?);
+        const indices = latestDiffDisplayIndices(tab) orelse return error.DiffNeedsResponses;
+        try self.openDiff(tab, indices.older, indices.newer);
     }
 
     pub fn closeDiff(self: *RepeaterManager, tab: *RepeaterTab) void {
@@ -405,6 +426,10 @@ pub const RepeaterManager = struct {
             .ok => |prep| {
                 var mut_prep = prep;
                 defer mut_prep.deinit();
+                if (self.last_diagnostic) |old| {
+                    self.allocator.free(old);
+                    self.last_diagnostic = null;
+                }
 
                 // Spec 404 §3.2: attach applicable jar cookies before
                 // serialization; a manual Cookie header keeps its values and

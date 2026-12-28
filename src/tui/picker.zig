@@ -1,7 +1,8 @@
 const std = @import("std");
 
-/// Interactive fzf-style bottom picker for Proxy /find and /filter.
-pub const Kind = enum { find, filter };
+/// Interactive fzf-style bottom picker for Proxy /find|/filter and Repeater
+/// /find and /replays.
+pub const Kind = enum { find, filter, repeater_find, replays };
 
 pub const ItemKind = enum {
     find_occurrence,
@@ -10,6 +11,8 @@ pub const ItemKind = enum {
     apply_filter,
     filter_request,
     clear_filter,
+    repeater_find_occurrence,
+    replay_history,
 };
 
 pub const Focus = enum { request, response };
@@ -25,6 +28,12 @@ pub const Item = struct {
     exchange_id: ?u64 = null,
     is_tunnel: bool = false,
     focus: Focus = .request,
+    /// Repeater /find match range in the displayed response bytes.
+    match_start: usize = 0,
+    match_len: usize = 0,
+    response_line: usize = 1,
+    /// Repeater /replays 0-based display index (0 = newest).
+    history_index: ?usize = null,
 
     pub fn label(self: *const Item) []const u8 {
         return self.label_buf[0..self.label_len];

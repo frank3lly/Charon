@@ -61,12 +61,13 @@ real-time streaming interception. The left pane lists only held requests by
 default; \(aq/history\(aq toggles it to the captured traffic history list.
 .TP
 .B 3: Repeater
-Isolated manual request replay environment with tabbed instances and response
-diff viewing. With more than one instance, six slots below the Repeater tab
-light for existing instances (selected brighter). Use t1\(en t6 to select an
-instance and tq to close the active one after a confirmation popup; these
-defaults are remappable through [[keybindings]] (select_repeater_instance_1..6,
-close_repeater_tab).
+Isolated manual request replay environment with tabbed instances. Responses
+render with syntax highlighting (HTTP/HTML/JSON/XML/form) and soft-wrap to the
+pane width so long pages remain reachable. With more than one instance, six
+slots below the Repeater tab light for existing instances (selected brighter).
+Use t1\(en t6 to select an instance and tq to close the active one after a
+confirmation popup; these defaults are remappable through [[keybindings]]
+(select_repeater_instance_1..6, close_repeater_tab).
 .TP
 .B 4: Fuzzer
 High-performance resilience and security parameter fuzzing engine with configurable payload engines.
@@ -134,12 +135,12 @@ Switch to the Proxy workspace.
 Switch to the Repeater workspace.
 .TP
 .BI "/diff [" "i j" "]"
-Compare two successful Repeater responses line by line in a side-by-side view with
-textual +/- gutters. Without arguments it compares the two most recent sends; with
-arguments it compares history entries by 1-based display index (newest first).
-Use j and k to move between edit blocks, gg and G to jump to the ends, y to yank the
-newer response, and Esc or /diff again to close the view. A new send marks an open
-diff as stale.
+Open the Repeater diff modal: a full-width side-by-side comparison of decoded,
+human-readable responses with textual +/- gutters. Without arguments it compares
+the two most recent successful sends; with arguments it compares history entries
+by 1-based display index (newest first). Use j and k to move between edit blocks,
+gg and G to jump to the ends, y to yank the newer response, and Esc or /diff again
+to close the modal. A new send marks an open diff as stale.
 .TP
 .B "/fuzzer"
 Switch to the Fuzzer workspace. In Proxy history mode, Shift+F (uppercase
@@ -147,15 +148,29 @@ Switch to the Fuzzer workspace. In Proxy history mode, Shift+F (uppercase
 \(aqf\(aq) remains the held-request forward action.
 .TP
 .BI "/find [" query "]"
-Open the Proxy occurrence picker: an fzf-style bottom menu over the captured
-traffic. Type to filter matching occurrences across request and response lines
-(use Up/Down to move); Enter selects the request and opens its Request or
-Response pane, and Esc cancels. Supplying a query opens the picker prefiltered.
+Open the fzf-style occurrence picker. On Proxy it searches captured request and
+response lines; Enter selects the request and opens its Request or Response
+pane. On Repeater it searches the active response display (decoded/rendered when
+available), previews and highlights the selected occurrence, and Enter focuses
+the Response pane on the highlighted match. Esc cancels.
 .TP
 .B "/history"
-Toggle the Proxy left pane between the intercept queue and the captured
-traffic history list. On the Repeater workspace, \(aq/history\(aq keeps its
-existing behavior of toggling that tab\(aqs send history.
+Toggle the Proxy left pane between the intercept queue and the captured traffic
+history list. This command is Proxy-only; use /replays in Repeater.
+.TP
+.B "/replays"
+Open the Repeater replay-history picker: a bottom fzf-style menu of the active
+instance's past sends (newest first). Moving the selection previews that
+replay's request in the Request pane; Enter loads it permanently (a CONFIRM
+popup protects unsent edits). Esc cancels without touching the editor.
+.TP
+.B "/render"
+Toggle Repeater render mode, which formats structured JSON/HTML/XML/form
+response bodies for readability while syntax highlighting and soft wrapping stay
+enabled. /pretty is kept as an alias. Reports Render mode on/off.
+.TP
+.B "/pretty"
+Alias for /render.
 .TP
 .BI "/edit [" "reset" "]"
 Edit the selected held request in the Proxy intercept queue. Without an

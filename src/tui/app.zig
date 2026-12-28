@@ -109,6 +109,10 @@ pub const App = struct {
     pending_import_har_path: ?[]u8 = null,
     pending_import_prompt_buf: [192]u8 = undefined,
     pending_import_prompt_len: usize = 0,
+    /// Repeater /find: persistent highlighted match range in response display bytes.
+    repeater_find_match: ?RepeaterFindMatch = null,
+    /// Owned formatted response when tab.render_mode is enabled.
+    repeater_rendered_response: ?[]u8 = null,
     repeater_follow_redirects: bool = false,
     export_manager: @import("../export/mod.zig").ExportManager,
     export_status_buf: ?[]u8 = null,
@@ -159,6 +163,11 @@ pub const App = struct {
         discard_unsent_edits,
         cancel_active_send,
         replace_unsent_edits,
+    };
+
+    pub const RepeaterFindMatch = struct {
+        start: usize,
+        len: usize,
     };
 
     fn cookieConfigFrom(cfg: @import("../config/model.zig").CookiesConfig) @import("../cookies/mod.zig").JarConfig {
@@ -280,6 +289,8 @@ pub const App = struct {
             .repeater_manager = rep_mgr,
             .repeater_response_scroll_offset = 0,
             .confirmation_prompt = null,
+            .repeater_find_match = null,
+            .repeater_rendered_response = null,
             .export_manager = @import("../export/mod.zig").ExportManager.init(allocator),
             .export_status_buf = null,
             .config = cfg,
@@ -377,6 +388,10 @@ pub const App = struct {
         if (self.repeater_decoded_response) |buf| {
             self.allocator.free(buf);
             self.repeater_decoded_response = null;
+        }
+        if (self.repeater_rendered_response) |buf| {
+            self.allocator.free(buf);
+            self.repeater_rendered_response = null;
         }
         self.config.deinit();
     }
@@ -1213,11 +1228,67 @@ pub const App = struct {
         }
     }
 
+    fn clearRepeaterRenderedResponse(self: *App) void {
+        if (self.repeater_rendered_response) |old| {
+            self.allocator.free(old);
+            self.repeater_rendered_response = null;
+        }
+    }
+
+    fn setRepeaterViewerContent(self: *App, base: []const u8) void {
+        self.clearRepeaterRenderedResponse();
+        var display = base;
+        if (base.len > 0 and !self.repeater_response_show_raw) {
+            if (self.repeater_manager) |mgr| {
+                if (mgr.getSelectedTab()) |tab| {
+                    if (tab.render_mode) {
+                        if (@import("views/repeater_response.zig").formatResponseText(self.allocator, base) catch null) |formatted| {
+                            self.repeater_rendered_response = formatted;
+                            display = formatted;
+                        }
+                    }
+                }
+            }
+        }
+        self.repeater_response_viewer.setContent(display) catch {};
+        self.repeater_response_viewer.setSyntax(.http);
+    }
+
+    fn syncRepeaterResponseView(self: *App) void {
+        const mgr = self.repeater_manager orelse return;
+        const tab = mgr.getSelectedTab() orelse return;
+        self.loaded_rep_res_id = tab.id;
+        self.loaded_rep_res_gen = tab.generation;
+        self.loaded_rep_res_rev = tab.response_revision;
+        self.updateRepeaterResponseView();
+    }
+
+    fn repeaterDisplayText(self: *const App) []const u8 {
+        const mgr = self.repeater_manager orelse return "";
+        const tab = mgr.getSelectedTab() orelse return "";
+        const resp = tab.response orelse return "";
+        if (self.repeater_response_show_raw) return resp.raw;
+        if (self.repeater_rendered_response) |buf| return buf;
+        if (self.repeater_is_decoded) {
+            if (self.repeater_decoded_response) |buf| return buf;
+        }
+        return resp.raw;
+    }
+
+    fn repeaterDisplayOverride(self: *const App) ?[]const u8 {
+        if (self.active_tab != .repeater) return null;
+        if (self.repeater_response_show_raw) return null;
+        if (self.repeater_rendered_response) |buf| return buf;
+        if (self.repeater_is_decoded) return self.repeater_decoded_response;
+        return null;
+    }
+
     pub fn updateRepeaterResponseView(self: *App) void {
         const mgr = self.repeater_manager orelse return;
         const tab = mgr.getSelectedTab() orelse return;
+        self.repeater_find_match = null;
         const resp = tab.response orelse {
-            self.repeater_response_viewer.setContent("") catch {};
+            self.setRepeaterViewerContent("");
             self.clearRepeaterDecodedState();
             return;
         };
@@ -1225,18 +1296,18 @@ pub const App = struct {
         const raw = resp.raw;
 
         if (self.repeater_response_show_raw) {
-            self.repeater_response_viewer.setContent(raw) catch {};
+            self.setRepeaterViewerContent(raw);
             return;
         }
 
         if (!self.config.decompression.enabled) {
-            self.repeater_response_viewer.setContent(raw) catch {};
+            self.setRepeaterViewerContent(raw);
             self.clearRepeaterDecodedState();
             return;
         }
 
         const body_offset = @import("../decompress/mod.zig").findHttpBodyOffset(raw) orelse {
-            self.repeater_response_viewer.setContent(raw) catch {};
+            self.setRepeaterViewerContent(raw);
             self.clearRepeaterDecodedState();
             return;
         };
@@ -1257,33 +1328,33 @@ pub const App = struct {
         }
 
         if (header_count == 0) {
-            self.repeater_response_viewer.setContent(raw) catch {};
+            self.setRepeaterViewerContent(raw);
             self.clearRepeaterDecodedState();
             return;
         }
 
         const parse_res = @import("../decompress/mod.zig").parseContentEncoding(header_vals[0..header_count]) catch |err| {
-            self.repeater_response_viewer.setContent(raw) catch {};
+            self.setRepeaterViewerContent(raw);
             self.clearRepeaterDecodedState();
             self.status_message = @errorName(err);
             return;
         };
 
         if (parse_res.reverse_count == 0) {
-            self.repeater_response_viewer.setContent(raw) catch {};
+            self.setRepeaterViewerContent(raw);
             self.clearRepeaterDecodedState();
             return;
         }
 
         if (resp.truncated) {
-            self.repeater_response_viewer.setContent(raw) catch {};
+            self.setRepeaterViewerContent(raw);
             self.clearRepeaterDecodedState();
             self.status_message = "Cannot decode a truncated response";
             return;
         }
 
         if (body_wire.len > self.config.decompression.max_input_bytes) {
-            self.repeater_response_viewer.setContent(raw) catch {};
+            self.setRepeaterViewerContent(raw);
             self.clearRepeaterDecodedState();
             self.status_message = "OutputLimitExceeded";
             return;
@@ -1304,7 +1375,7 @@ pub const App = struct {
             return;
         }
 
-        self.repeater_response_viewer.setContent(raw) catch {};
+        self.setRepeaterViewerContent(raw);
         self.clearRepeaterDecodedState();
 
         if (self.decompression_service) |svc| {
@@ -1322,6 +1393,65 @@ pub const App = struct {
                 limits,
             ) catch {};
         }
+    }
+
+    fn readableResponseCopy(self: *App, raw: []const u8, truncated: bool) ![]u8 {
+        if (self.config.decompression.enabled and !truncated) {
+            if (@import("../decompress/mod.zig").findHttpBodyOffset(raw)) |body_offset| {
+                const headers_part = raw[0..body_offset];
+                const body_wire = raw[body_offset..];
+                if (body_wire.len <= self.config.decompression.max_input_bytes) {
+                    var header_vals: [4][]const u8 = undefined;
+                    var header_count: usize = 0;
+                    var line_it = std.mem.splitScalar(u8, headers_part, '\n');
+                    while (line_it.next()) |line| {
+                        const trimmed = std.mem.trim(u8, line, " \r\t");
+                        if (trimmed.len >= 17 and std.ascii.eqlIgnoreCase(trimmed[0..17], "content-encoding:")) {
+                            if (header_count < 4) {
+                                header_vals[header_count] = std.mem.trim(u8, trimmed[17..], " \t");
+                                header_count += 1;
+                            }
+                        }
+                    }
+                    if (header_count > 0) {
+                        if (@import("../decompress/mod.zig").parseContentEncoding(header_vals[0..header_count])) |parse_res| {
+                            if (parse_res.reverse_count > 0) {
+                                const limits = @import("../decompress/mod.zig").DecodeLimits{
+                                    .max_input_bytes = self.config.decompression.max_input_bytes,
+                                    .max_output_bytes = self.config.decompression.max_output_bytes,
+                                    .max_expansion_ratio = self.config.decompression.max_expansion_ratio,
+                                };
+                                const decoded = @import("../decompress/mod.zig").decodePipeline(
+                                    self.allocator,
+                                    body_wire,
+                                    parse_res.getReverseCodings(),
+                                    limits,
+                                    null,
+                                    null,
+                                ) catch null;
+                                if (decoded) |d_val| {
+                                    var d = d_val;
+                                    defer d.deinit();
+                                    const full = try self.allocator.alloc(u8, headers_part.len + d.bytes.len);
+                                    @memcpy(full[0..headers_part.len], headers_part);
+                                    @memcpy(full[headers_part.len..], d.bytes);
+                                    return full;
+                                }
+                            }
+                        } else |_| {}
+                    }
+                }
+            }
+        }
+        return self.allocator.dupe(u8, raw);
+    }
+
+    fn readableHistoryResponse(self: *App, tab: *const @import("../repeater/model.zig").RepeaterTab, display_idx: usize) ![]u8 {
+        if (display_idx == 0 or display_idx > tab.history.items.len) return error.DiffIndexOutOfRange;
+        const actual = tab.history.items.len - display_idx;
+        const rec = &tab.history.items[actual];
+        const resp = rec.response orelse return error.DiffNeedsResponses;
+        return self.readableResponseCopy(resp.raw, resp.truncated);
     }
 
     fn applyDecodedResponseToProxy(
@@ -1372,7 +1502,7 @@ pub const App = struct {
         self.repeater_is_decoded = true;
 
         if (!self.repeater_response_show_raw) {
-            self.repeater_response_viewer.setContent(full) catch {};
+            self.setRepeaterViewerContent(full);
         }
     }
 
@@ -2179,7 +2309,7 @@ pub const App = struct {
             },
             .proxy_history => {
                 if (self.active_tab != .proxy) {
-                    return .{ .err = .{ .message = "/history is available on Proxy and Repeater" } };
+                    return .{ .err = .{ .message = "/history is available on Proxy (use /replays in Repeater)" } };
                 }
                 self.proxy_list_mode = if (self.proxy_list_mode == .queue) .history else .queue;
                 self.scroll_offset = 0;
@@ -2233,12 +2363,13 @@ pub const App = struct {
                     self.beginPicker(.find, initial);
                     return .{ .ok = "" };
                 }
-                if (request.args.len == 0) return .{ .err = .{ .message = "/find [query]" } };
-                self.beginSearch(self.focusedSearchTarget()) catch {};
-                _ = self.search_state.appendSlice(request.args[0]);
-                self.updateSearchMatches() catch {};
-                self.commitSearch();
-                return .{ .ok = "Search committed" };
+                if (self.active_tab == .repeater) {
+                    self.syncRepeaterResponseView();
+                    const initial = if (request.args.len > 0) request.args[0] else "";
+                    self.beginPicker(.repeater_find, initial);
+                    return .{ .ok = "" };
+                }
+                return .{ .err = .{ .message = "/find is available on Proxy and Repeater" } };
             },
             .proxy_filter, .global_filter => {
                 if (request.id == .proxy_filter and self.active_tab == .proxy) {
@@ -2312,17 +2443,25 @@ pub const App = struct {
                 return .{ .err = .{ .message = "Repeater not initialized" } };
             },
             .repeater_history => {
-                if (self.repeater_manager) |mgr| {
-                    if (mgr.getSelectedTab()) |tab| {
-                        tab.history_open = !tab.history_open;
-                        tab.history_selection = 0;
-                        return .{ .ok = if (tab.history_open) "History opened" else "History closed" };
-                    }
+                if (self.active_tab != .repeater) {
+                    return .{ .err = .{ .message = "/replays is available in Repeater" } };
                 }
-                return .{ .err = .{ .message = "No Repeater tab selected" } };
+                if (self.repeater_manager == null) {
+                    return .{ .err = .{ .message = "Repeater not initialized" } };
+                }
+                self.syncRepeaterResponseView();
+                self.beginPicker(.replays, "");
+                return .{ .ok = "" };
             },
             .repeater_pretty => {
-                return .{ .err = .{ .message = "Not available in this build" } };
+                if (self.active_tab != .repeater) {
+                    return .{ .err = .{ .message = "/render is available in Repeater" } };
+                }
+                const mgr = self.repeater_manager orelse return .{ .err = .{ .message = "Repeater not initialized" } };
+                const tab = mgr.getSelectedTab() orelse return .{ .err = .{ .message = "No Repeater tab selected" } };
+                tab.render_mode = !tab.render_mode;
+                self.syncRepeaterResponseView();
+                return .{ .ok = if (tab.render_mode) "Render mode on" else "Render mode off" };
             },
             .repeater_diff => {
                 const ctrl_mgr = self.repeater_manager orelse return .{ .err = .{ .message = "Repeater not initialized" } };
@@ -2336,7 +2475,24 @@ pub const App = struct {
                 }
 
                 if (request.args.len == 0) {
-                    ctrl_mgr.openDiffLatest(tab) catch |err| {
+                    const indices = @import("../repeater/manager.zig").RepeaterManager.latestDiffDisplayIndices(tab) orelse return .{ .err = .{ .message = "Diff needs two successful sends" } };
+                    const text_a = self.readableHistoryResponse(tab, indices.older) catch |err| {
+                        return .{ .err = .{ .message = switch (err) {
+                            error.DiffNeedsResponses => "Diff needs two successful sends",
+                            error.DiffIndexOutOfRange => "Diff index out of range",
+                            else => @errorName(err),
+                        } } };
+                    };
+                    defer self.allocator.free(text_a);
+                    const text_b = self.readableHistoryResponse(tab, indices.newer) catch |err| {
+                        return .{ .err = .{ .message = switch (err) {
+                            error.DiffNeedsResponses => "Diff needs two successful sends",
+                            error.DiffIndexOutOfRange => "Diff index out of range",
+                            else => @errorName(err),
+                        } } };
+                    };
+                    defer self.allocator.free(text_b);
+                    ctrl_mgr.openDiffReadable(tab, indices.older, indices.newer, text_a, text_b) catch |err| {
                         return .{ .err = .{ .message = switch (err) {
                             error.DiffNeedsResponses => "Diff needs two successful sends",
                             error.DiffIndexOutOfRange => "Diff index out of range",
@@ -2355,7 +2511,23 @@ pub const App = struct {
                     const j = std.fmt.parseInt(usize, request.args[1], 10) catch {
                         return .{ .err = .{ .message = "Usage: /diff [i j]" } };
                     };
-                    ctrl_mgr.openDiff(tab, i, j) catch |err| {
+                    const text_i = self.readableHistoryResponse(tab, i) catch |err| {
+                        return .{ .err = .{ .message = switch (err) {
+                            error.DiffNeedsResponses => "Diff needs two successful sends",
+                            error.DiffIndexOutOfRange => "Diff index out of range",
+                            else => @errorName(err),
+                        } } };
+                    };
+                    defer self.allocator.free(text_i);
+                    const text_j = self.readableHistoryResponse(tab, j) catch |err| {
+                        return .{ .err = .{ .message = switch (err) {
+                            error.DiffNeedsResponses => "Diff needs two successful sends",
+                            error.DiffIndexOutOfRange => "Diff index out of range",
+                            else => @errorName(err),
+                        } } };
+                    };
+                    defer self.allocator.free(text_j);
+                    ctrl_mgr.openDiffReadable(tab, i, j, text_i, text_j) catch |err| {
                         return .{ .err = .{ .message = switch (err) {
                             error.DiffNeedsResponses => "Diff needs two successful sends",
                             error.DiffIndexOutOfRange => "Diff index out of range",
@@ -3434,8 +3606,9 @@ pub const App = struct {
 
     fn pickerPrefix(kind: picker_mod.Kind) []const u8 {
         return switch (kind) {
-            .find => "/find ",
+            .find, .repeater_find => "/find ",
             .filter => "/filter ",
+            .replays => "/replays ",
         };
     }
 
@@ -3450,6 +3623,8 @@ pub const App = struct {
     }
 
     fn beginPicker(self: *App, kind: picker_mod.Kind, initial: []const u8) void {
+        if (kind == .repeater_find) self.syncRepeaterResponseView();
+        if (kind == .replays) self.repeater_find_match = null;
         self.picker.clear();
         self.picker.active = true;
         self.picker.kind = kind;
@@ -3770,6 +3945,119 @@ pub const App = struct {
         }
     }
 
+    fn addRepeaterFindItem(
+        self: *App,
+        line: []const u8,
+        line_no: usize,
+        line_start: usize,
+        rel_pos: usize,
+        match_len: usize,
+    ) void {
+        if (self.picker.items_len >= picker_mod.max_items) return;
+        const item = self.picker.addItem() orelse return;
+        item.kind = .repeater_find_occurrence;
+        item.response_line = line_no;
+        item.match_start = line_start + rel_pos;
+        item.match_len = match_len;
+        if (match_len > 0) {
+            item.setLabelFmt("L{d} col {d}", .{ line_no, rel_pos + 1 });
+            const pre: usize = 32;
+            const post: usize = 72;
+            const slice_start = if (rel_pos > pre) rel_pos - pre else 0;
+            const slice_end = @min(line.len, rel_pos + match_len + post);
+            var clean_buf: [180]u8 = undefined;
+            const clean = sanitizeSnippet(line[slice_start..slice_end], &clean_buf);
+            item.setDetailFmt("{s}{s}{s}", .{
+                if (slice_start > 0) "..." else "",
+                clean,
+                if (slice_end < line.len) "..." else "",
+            });
+        } else {
+            item.setLabelFmt("L{d}", .{line_no});
+            var clean_buf: [160]u8 = undefined;
+            const clean = sanitizeSnippet(line[0..@min(line.len, 120)], &clean_buf);
+            item.setDetail(if (clean.len > 0) clean else "(empty line)");
+        }
+    }
+
+    fn buildRepeaterFindItems(self: *App, query: []const u8) void {
+        const text = self.repeaterDisplayText();
+        if (text.len == 0) return;
+        var line_start: usize = 0;
+        var line_no: usize = 1;
+        while (line_start < text.len and self.picker.items_len < picker_mod.max_items) {
+            const nl = std.mem.indexOfScalarPos(u8, text, line_start, '\n') orelse text.len;
+            var line_end = nl;
+            if (line_end > line_start and text[line_end - 1] == '\r') line_end -= 1;
+            const line = text[line_start..line_end];
+
+            if (query.len == 0) {
+                if (line.len > 0) self.addRepeaterFindItem(line, line_no, line_start, 0, 0);
+            } else {
+                var search_from: usize = 0;
+                while (search_from <= line.len and self.picker.items_len < picker_mod.max_items) {
+                    const pos_rel = std.ascii.indexOfIgnoreCase(line[search_from..], query) orelse break;
+                    const pos = search_from + pos_rel;
+                    self.addRepeaterFindItem(line, line_no, line_start, pos, query.len);
+                    search_from = pos + @max(query.len, 1);
+                }
+            }
+            if (nl >= text.len) break;
+            line_start = nl + 1;
+            line_no += 1;
+        }
+    }
+
+    fn buildReplaysPickerItems(self: *App, raw_query: []const u8) void {
+        const query = std.mem.trim(u8, raw_query, " \t\r\n");
+        const mgr = self.repeater_manager orelse return;
+        const tab = mgr.getSelectedTab() orelse return;
+        const total = tab.history.items.len;
+        var display_idx: usize = 0;
+        while (display_idx < total and self.picker.items_len < picker_mod.max_items) : (display_idx += 1) {
+            const actual = total - 1 - display_idx;
+            const rec = &tab.history.items[actual];
+            var req_end = rec.request_raw.len;
+            if (std.mem.indexOfAny(u8, rec.request_raw, "\r\n")) |idx| req_end = idx;
+            const req_line = rec.request_raw[0..req_end];
+            var clean_req_buf: [140]u8 = undefined;
+            const clean_req = sanitizeSnippet(req_line[0..@min(req_line.len, 110)], &clean_req_buf);
+
+            var stat_buf: [16]u8 = undefined;
+            var dur_buf: [24]u8 = undefined;
+            var bytes_buf: [16]u8 = undefined;
+            var stat_str: []const u8 = "ERR";
+            var dur_str: []const u8 = "---";
+            var bytes_str: []const u8 = "0 B";
+            if (rec.response) |*resp| {
+                if (resp.status) |st| {
+                    stat_str = std.fmt.bufPrint(&stat_buf, "{d}", .{st}) catch "---";
+                } else {
+                    stat_str = "RESP";
+                }
+                const ms = resp.duration_ns / std.time.ns_per_ms;
+                dur_str = std.fmt.bufPrint(&dur_buf, "{d}ms", .{ms}) catch "---";
+                bytes_str = view_mod.formatSize(&bytes_buf, resp.raw.len);
+            } else if (rec.error_message) |msg| {
+                var clean_err_buf: [64]u8 = undefined;
+                const clean_err = sanitizeSnippet(msg[0..@min(msg.len, 48)], &clean_err_buf);
+                bytes_str = clean_err;
+            }
+
+            var label_buf: [192]u8 = undefined;
+            var detail_buf: [240]u8 = undefined;
+            const label = std.fmt.bufPrint(&label_buf, "#{d}  {s}", .{ display_idx + 1, clean_req }) catch "replay";
+            const detail = std.fmt.bufPrint(&detail_buf, "{s} · {s} · {s}", .{ stat_str, dur_str, bytes_str }) catch "replay";
+            if (!pickerTextMatches(label, detail, query)) continue;
+
+            const item = self.picker.addItem() orelse break;
+            item.kind = .replay_history;
+            item.history_index = display_idx;
+            item.setLabel(label);
+            item.setDetail(detail);
+        }
+    }
+
     fn refreshPicker(self: *App) void {
         if (!self.picker.active) return;
         self.picker.items_len = 0;
@@ -3777,8 +4065,47 @@ pub const App = struct {
         switch (self.picker.kind) {
             .find => self.buildFindPickerItems(query),
             .filter => self.buildFilterPickerItems(query),
+            .repeater_find => self.buildRepeaterFindItems(query),
+            .replays => self.buildReplaysPickerItems(query),
         }
         self.picker.clampSelection();
+        if (self.picker.kind == .repeater_find) self.scrollRepeaterResponseToSelectedFind();
+    }
+
+    fn repeaterResponsePaneWidth(self: *const App) usize {
+        const cols: usize = self.terminal.cols;
+        if (cols < 100) return cols;
+        const left = (cols - 1) / 2;
+        return cols - left - 1;
+    }
+
+    fn scrollRepeaterResponseToOffset(self: *App, offset: usize) void {
+        const text = self.repeaterDisplayText();
+        if (text.len == 0) {
+            self.repeater_response_scroll_offset = 0;
+            return;
+        }
+        const row = @import("views/repeater_response.zig").rowForOffset(text, self.repeaterResponsePaneWidth(), true, offset);
+        self.repeater_response_scroll_offset = if (row > 2) row - 2 else 0;
+    }
+
+    fn scrollRepeaterResponseToSelectedFind(self: *App) void {
+        if (!self.picker.active or self.picker.kind != .repeater_find) return;
+        const item = self.picker.selectedItem() orelse return;
+        if (item.kind != .repeater_find_occurrence) return;
+        if (item.match_len > 0) self.scrollRepeaterResponseToOffset(item.match_start);
+    }
+
+    fn repeaterMatchForRender(self: *const App) ?RepeaterFindMatch {
+        if (self.picker.active and self.picker.kind == .repeater_find) {
+            if (self.picker.selected >= self.picker.items_len) return null;
+            const item = &self.picker.items[self.picker.selected];
+            if (item.kind == .repeater_find_occurrence and item.match_len > 0) {
+                return .{ .start = item.match_start, .len = item.match_len };
+            }
+            return null;
+        }
+        return self.repeater_find_match;
     }
 
     fn applyPickerFilter(self: *App, raw_expr: []const u8) bool {
@@ -3841,6 +4168,48 @@ pub const App = struct {
             self.panes[1].focused = (pane == .request);
             self.panes[2].focused = (pane == .response);
         }
+    }
+
+    fn acceptRepeaterFind(self: *App, item: *const picker_mod.Item) void {
+        self.repeater_find_match = if (item.match_len > 0)
+            .{ .start = item.match_start, .len = item.match_len }
+        else
+            null;
+        self.focus_ring.set(.response);
+        self.panes[0].focused = false;
+        self.panes[1].focused = false;
+        self.panes[2].focused = true;
+        self.scrollRepeaterResponseToOffset(item.match_start);
+        self.closePicker();
+        if (item.match_len > 0) {
+            self.status_message = std.fmt.bufPrint(&self.diag_msg_buf, "Match highlighted on line {d}", .{item.response_line}) catch "Match highlighted";
+        } else {
+            self.status_message = std.fmt.bufPrint(&self.diag_msg_buf, "Jumped to line {d}", .{item.response_line}) catch "Jumped";
+        }
+    }
+
+    fn commitReplaySelection(self: *App, display_index: usize) void {
+        const mgr = self.repeater_manager orelse return;
+        const tab = mgr.getSelectedTab() orelse return;
+        mgr.loadHistory(tab, display_index, false) catch |err| {
+            if (err == error.DirtyRequiresConfirmation) {
+                mgr.pending_load_history_index = display_index;
+                const prompt = "Replace unsent edits with selected replay? [y/N]";
+                self.confirmation_modal = .{
+                    .prompt = prompt,
+                    .action = .repeater_history,
+                };
+                self.status_message = prompt;
+            } else {
+                self.status_message = @errorName(err);
+            }
+            return;
+        };
+        mgr.pending_load_history_index = null;
+        self.focus_ring.set(.request);
+        self.repeater_response_scroll_offset = 0;
+        self.closePicker();
+        self.status_message = "Replay loaded";
     }
 
     fn acceptPickerSelection(self: *App) void {
@@ -3907,6 +4276,10 @@ pub const App = struct {
                     self.status_message = "Filter applied";
                     self.closePicker();
                 }
+            },
+            .repeater_find_occurrence => self.acceptRepeaterFind(&item),
+            .replay_history => {
+                if (item.history_index) |idx| self.commitReplaySelection(idx);
             },
         }
     }
@@ -4232,6 +4605,19 @@ pub const App = struct {
                         }
                         self.status_message = null;
                     },
+                    .repeater_history => {
+                        if (self.repeater_manager) |mgr| {
+                            if (mgr.getSelectedTab()) |tab| {
+                                if (mgr.pending_load_history_index) |idx| {
+                                    mgr.loadHistory(tab, idx, true) catch {};
+                                    mgr.pending_load_history_index = null;
+                                    self.focus_ring.set(.request);
+                                    self.repeater_response_scroll_offset = 0;
+                                    if (self.picker.active and self.picker.kind == .replays) self.closePicker();
+                                }
+                            }
+                        }
+                    },
                     .fuzzer_open_from_proxy => {
                         if (self.fuzzer_controller) |ctrl| {
                             ctrl.handleConfirmation(true, self.session_store) catch |err| {
@@ -4266,6 +4652,9 @@ pub const App = struct {
                 }
                 if (conf.action == .repeater_close) {
                     if (self.repeater_manager) |mgr| mgr.pending_close_index = null;
+                }
+                if (conf.action == .repeater_history) {
+                    if (self.repeater_manager) |mgr| mgr.pending_load_history_index = null;
                 }
             }
             self.confirmation_modal = null;
@@ -4564,10 +4953,12 @@ pub const App = struct {
                     },
                     .up => {
                         self.picker.moveSelection(-1);
+                        if (self.picker.kind == .repeater_find) self.scrollRepeaterResponseToSelectedFind();
                         return;
                     },
                     .down => {
                         self.picker.moveSelection(1);
+                        if (self.picker.kind == .repeater_find) self.scrollRepeaterResponseToSelectedFind();
                         return;
                     },
                     .backspace => {
@@ -4689,7 +5080,15 @@ pub const App = struct {
                     }
                     self.dock.appendChar(key.ch);
                     if (std.mem.eql(u8, self.dock.getText(), "/find ")) {
-                        self.beginPicker(.find, "");
+                        if (self.active_tab == .repeater) {
+                            self.beginPicker(.repeater_find, "");
+                        } else {
+                            self.beginPicker(.find, "");
+                        }
+                        return;
+                    }
+                    if (std.mem.eql(u8, self.dock.getText(), "/replays ") and self.active_tab == .repeater) {
+                        self.beginPicker(.replays, "");
                         return;
                     }
                     if (std.mem.eql(u8, self.dock.getText(), "/filter ")) {
@@ -4728,26 +5127,6 @@ pub const App = struct {
             }
         }
 
-        // Enter key in Normal mode loads history in Repeater
-        if (key.key == .enter and self.active_tab == .repeater) {
-            if (self.repeater_manager) |mgr| {
-                if (mgr.getSelectedTab()) |tab| {
-                    if (tab.history_open and (self.focus_ring.active() == .response or self.focus_ring.active() == .history)) {
-                        mgr.loadHistory(tab, tab.history_selection, false) catch |err| {
-                            if (err == error.DirtyRequiresConfirmation) {
-                                self.confirmation_prompt = .replace_unsent_edits;
-                                self.status_message = "Replace unsent edits? [y/N]";
-                            } else {
-                                self.status_message = @errorName(err);
-                            }
-                            return;
-                        };
-                        self.status_message = null;
-                        return;
-                    }
-                }
-            }
-        }
         if ((key.key == .enter or (key.key == .char and key.ch == ' ')) and self.active_tab == .fuzzer) {
             if (self.fuzzer_controller) |ctrl| {
                 if (ctrl.model.active_pane == .payload_config) {
@@ -5203,6 +5582,10 @@ pub const App = struct {
                         mgr.diffJumpBlock(tab, false);
                         return;
                     }
+                    if (self.focus_ring.active() == .response and !tab.history_open and tab.response != null) {
+                        self.repeater_response_scroll_offset = 0;
+                        return;
+                    }
                 }
             }
         }
@@ -5262,6 +5645,15 @@ pub const App = struct {
                 if (mgr.getSelectedTab()) |tab| {
                     if (tab.diff_pair != null) {
                         mgr.diffJumpBlock(tab, true);
+                        return;
+                    }
+                    if (self.focus_ring.active() == .response and !tab.history_open and tab.response != null) {
+                        const text = self.repeaterDisplayText();
+                        const width = @import("views/repeater_response.zig").contentWidth(self.repeaterResponsePaneWidth(), true);
+                        var rows_iter = @import("views/repeater_response.zig").RowIter.init(text, width);
+                        const total = rows_iter.count();
+                        const visible: usize = if (self.terminal.rows > 10) @as(usize, self.terminal.rows) - 8 else 4;
+                        self.repeater_response_scroll_offset = if (total > visible) total - visible else 0;
                         return;
                     }
                 }
@@ -5669,10 +6061,49 @@ pub const App = struct {
         else
             null;
 
-        const resp_override = if (self.active_tab == .repeater and self.repeater_is_decoded and !self.repeater_response_show_raw)
-            self.repeater_decoded_response
-        else
-            null;
+        const resp_override = self.repeaterDisplayOverride();
+
+        var replay_preview: ?[]const u8 = null;
+        var replay_preview_label_buf: [64]u8 = undefined;
+        var replay_preview_label: []const u8 = "";
+        if (self.picker.active and self.picker.kind == .replays) {
+            if (rep_tab) |tab| {
+                if (self.picker.selectedItem()) |item| {
+                    if (item.history_index) |display_idx| {
+                        if (display_idx < tab.history.items.len) {
+                            const rec = &tab.history.items[tab.history.items.len - 1 - display_idx];
+                            replay_preview = rec.request_raw;
+                            replay_preview_label = std.fmt.bufPrint(&replay_preview_label_buf, "Preview #{d} · Enter to load", .{display_idx + 1}) catch "Preview";
+                        }
+                    }
+                }
+            }
+        }
+
+        var rep_error: ?[]const u8 = null;
+        if (rep_tab) |tab| {
+            if (tab.state == .failed) {
+                if (self.repeater_manager) |mgr| {
+                    if (mgr.last_diagnostic) |d| {
+                        rep_error = d;
+                    }
+                }
+                if (rep_error == null and tab.history.items.len > 0) {
+                    if (tab.history.items[tab.history.items.len - 1].error_message) |m| rep_error = m;
+                }
+                if (rep_error == null) rep_error = "Request failed";
+            }
+        }
+
+        const find_match = self.repeaterMatchForRender();
+        const rep_display: ?view_mod.RepeaterDisplay = if (self.active_tab == .repeater) .{
+            .highlight_cache = &self.repeater_response_viewer.highlight_cache,
+            .match_start = if (find_match) |m| m.start else null,
+            .match_len = if (find_match) |m| m.len else 0,
+            .request_preview = replay_preview,
+            .request_preview_label = replay_preview_label,
+            .error_message = rep_error,
+        } else null;
 
         const help_display: ?@import("view.zig").HelpOverlayDisplay = if (self.help_overlay) |hov| .{
             .topic = hov.topic,
@@ -5691,7 +6122,7 @@ pub const App = struct {
 
         var overlay_lines_buf: [10]view_mod.OverlayLine = undefined;
         var overlay_line_count: usize = 0;
-        var overlay_title_buf: [128]u8 = undefined;
+        var overlay_title_buf: [160]u8 = undefined;
         var frame_overlay: ?view_mod.FrameOverlay = null;
         if (self.confirmation_modal) |conf| {
             frame_overlay = .{
@@ -5712,11 +6143,24 @@ pub const App = struct {
                 };
                 overlay_line_count += 1;
             }
-            const kind_label = if (self.picker.kind == .find) "FIND" else "FILTER";
-            const title = std.fmt.bufPrint(&overlay_title_buf, "{s}  {d} {s}  ·  ↑↓ select · Enter open · Esc cancel", .{
+            const kind_label = switch (self.picker.kind) {
+                .find, .repeater_find => "FIND",
+                .filter => "FILTER",
+                .replays => "REPLAYS",
+            };
+            const count_noun = if (self.picker.kind == .replays)
+                (if (self.picker.items_len == 1) "entry" else "entries")
+            else
+                (if (self.picker.items_len == 1) "match" else "matches");
+            const hint = if (self.picker.kind == .replays)
+                "↑↓ preview · Enter load · Esc cancel"
+            else
+                "↑↓ select · Enter open · Esc cancel";
+            const title = std.fmt.bufPrint(&overlay_title_buf, "{s}  {d} {s}  ·  {s}", .{
                 kind_label,
                 self.picker.items_len,
-                if (self.picker.items_len == 1) "match" else "matches",
+                count_noun,
+                hint,
             }) catch kind_label;
             frame_overlay = .{
                 .kind = .picker,
@@ -5766,6 +6210,7 @@ pub const App = struct {
             self.intercept_controller,
             self.proxy_list_mode == .history,
             frame_overlay,
+            rep_display,
         );
     }
 };

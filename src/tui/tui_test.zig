@@ -460,6 +460,7 @@ test "Command dock: suggestions compose in-frame and the dock is never erased" {
         null,
         false,
         null,
+        null,
     );
 
     const frame = fbs.getWritten();
@@ -2470,7 +2471,8 @@ test "Spec 403: /diff opens, toggles, navigates, renders stale, and Esc restores
     try expectExactFrameSize(frame, 120, 40);
     const plain = try stripAnsiAlloc(allocator, frame);
     defer allocator.free(plain);
-    try std.testing.expect(std.mem.indexOf(u8, plain, "2 DIFF") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, " DIFF ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "older (left) │ newer (right)") != null);
     var hdr_buf: [128]u8 = undefined;
     var sz_a: [16]u8 = undefined;
     var sz_b: [16]u8 = undefined;
@@ -2479,12 +2481,14 @@ test "Spec 403: /diff opens, toggles, navigates, renders stale, and Esc restores
         formatSize(&sz_b, resp3.len),
     });
     try std.testing.expect(std.mem.indexOf(u8, plain, expected_hdr) != null);
-    try std.testing.expect(std.mem.indexOf(u8, plain, "1 REQUEST") != null);
+    // The diff is now its own modal: neither workspace pane is rendered.
+    try std.testing.expect(std.mem.indexOf(u8, plain, "1 REQUEST") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "2 RESPONSE") == null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "- HTTP/1.1 401 Unauthorized") != null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "+ HTTP/1.1 200 OK") != null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "- X-A: two") != null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "+ X-A: three") != null);
-    try std.testing.expect(std.mem.indexOf(u8, plain, "2 RESPONSE") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Esc close") != null);
 
     // A new send flags the open diff stale without replacing its pair.
     const before_raw = tab.diff_pair.?.raw_b.ptr;
@@ -2566,9 +2570,10 @@ test "Spec 403: compact 80x24 diff frame keeps textual gutters and header" {
     const plain = try stripAnsiAlloc(allocator, frame);
     defer allocator.free(plain);
 
-    // Compact mode renders the diff as a full-width pane (no split request).
-    try std.testing.expect(std.mem.indexOf(u8, plain, "2 DIFF") != null);
+    // Compact mode renders the same full-width diff modal (no split request).
+    try std.testing.expect(std.mem.indexOf(u8, plain, " DIFF ") != null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "1 REQUEST") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "older (left) │ newer (right)") != null);
     var hdr_buf: [128]u8 = undefined;
     var sz_a: [16]u8 = undefined;
     var sz_b: [16]u8 = undefined;
@@ -3381,4 +3386,374 @@ test "Repeater invalid edited request reports diagnostic and keeps frame stable"
     const frame = try renderAppFrameAlloc(&app, allocator);
     defer allocator.free(frame);
     try expectExactFrameSize(frame, 120, 40);
+}
+
+// ---------------------------------------------------------------------------
+// Repeater feedback round 2: /find, /replays, /render, diff modal
+// ---------------------------------------------------------------------------
+
+test "Repeater /find opens response picker, highlights selected match, and ignores Proxy history" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.terminal.cols = 120;
+    app.terminal.rows = 40;
+    app.setActiveTab(.repeater);
+    const tab = app.repeater_manager.?.getSelectedTab().?;
+
+    const raw = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 70\r\n\r\n" ++
+        "<html><body><p>MARKER_ONE</p><p>MARKER_ONE again</p><p>RESPONSE_ONLY</p></body></html>";
+    tab.response = .{
+        .raw = try allocator.dupe(u8, raw),
+        .received_at_ns = 1,
+        .duration_ns = 1_000_000,
+        .truncated = false,
+        .status = 200,
+    };
+    tab.response_revision +%= 1;
+
+    // A Proxy event with a different marker must never appear in Repeater /find.
+    var ev = Event.init();
+    ev.id = 77;
+    ev.setMethod("GET");
+    ev.setHost("proxy.example");
+    ev.setPath("/PROXY_ONLY");
+    try app.upsertEvent(ev);
+
+    // Repeater /find opens the same bottom picker, scoped to the response text.
+    _ = app.executeAction(.{ .id = .proxy_find, .args = &.{"MARKER_ONE"} });
+    try std.testing.expect(app.picker.active);
+    try std.testing.expectEqual(@import("picker.zig").Kind.repeater_find, app.picker.kind);
+    try std.testing.expectEqual(@as(usize, 2), app.picker.items_len);
+    try std.testing.expectEqual(@as(usize, 5), app.picker.items[0].response_line);
+    try std.testing.expect(app.picker.items[0].match_len == "MARKER_ONE".len);
+    try std.testing.expectEqualStrings("L5 col 16", app.picker.items[0].label());
+    try std.testing.expectEqual(@as(usize, 5), app.picker.items[1].response_line);
+    try std.testing.expectEqualStrings("L5 col 33", app.picker.items[1].label());
+
+    const open_frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(open_frame);
+    try expectExactFrameSize(open_frame, 120, 40);
+    const open_plain = try stripAnsiAlloc(allocator, open_frame);
+    defer allocator.free(open_plain);
+    try std.testing.expect(std.mem.indexOf(u8, open_plain, "FIND  2 matches") != null);
+    try std.testing.expect(std.mem.indexOf(u8, open_plain, "MARKER_ONE") != null);
+    try std.testing.expect(std.mem.indexOf(u8, open_plain, "PROXY_ONLY") == null);
+
+    // A query matching only Proxy traffic yields no Repeater matches.
+    app.handleKey(.{ .key = .escape });
+    _ = app.executeAction(.{ .id = .proxy_find, .args = &.{"PROXY_ONLY"} });
+    try std.testing.expectEqual(@as(usize, 0), app.picker.items_len);
+    app.handleKey(.{ .key = .escape });
+
+    // Reopen, pick the second occurrence, and Enter highlights it in the response.
+    _ = app.executeAction(.{ .id = .proxy_find, .args = &.{"MARKER_ONE"} });
+    app.handleKey(.{ .key = .down });
+    try std.testing.expectEqual(@as(usize, 1), app.picker.selected);
+    try std.testing.expectEqual(@as(usize, 5), app.picker.items[1].response_line);
+    const expected_match_start = app.picker.items[1].match_start;
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expect(!app.picker.active);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.response, app.focus_ring.active());
+    try std.testing.expect(app.repeater_find_match != null);
+    try std.testing.expectEqual(expected_match_start, app.repeater_find_match.?.start);
+    try std.testing.expect(std.mem.indexOf(u8, app.status_message.?, "line 5") != null);
+
+    const highlighted_frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(highlighted_frame);
+    try expectExactFrameSize(highlighted_frame, 120, 40);
+    const highlighted_plain = try stripAnsiAlloc(allocator, highlighted_frame);
+    defer allocator.free(highlighted_plain);
+    try std.testing.expect(std.mem.indexOf(u8, highlighted_plain, "MARKER_ONE") != null);
+    try std.testing.expect(std.mem.indexOf(u8, highlighted_frame, @import("theme.zig").Theme.ACCENT_BG) != null);
+}
+
+fn appendReplayHistory(
+    allocator: std.mem.Allocator,
+    tab: *@import("../repeater/model.zig").RepeaterTab,
+    request: []const u8,
+    response: []const u8,
+) !void {
+    const rec = @import("../repeater/model.zig").SendRecord{
+        .request_raw = try allocator.dupe(u8, request),
+        .response = @import("../repeater/model.zig").ResponseRecord{
+            .raw = try allocator.dupe(u8, response),
+            .received_at_ns = 1,
+            .duration_ns = 25 * std.time.ns_per_ms,
+            .truncated = false,
+            .status = 200,
+        },
+        .started_at_ns = 1,
+        .error_message = null,
+    };
+    try tab.addHistory(rec);
+}
+
+test "Repeater /replays picker previews requests, uses modal warning, and loads permanently" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.terminal.cols = 120;
+    app.terminal.rows = 40;
+    app.setActiveTab(.repeater);
+    const mgr = app.repeater_manager.?;
+    const tab = mgr.getSelectedTab().?;
+
+    try appendReplayHistory(allocator, tab,
+        "GET /first HTTP/1.1\r\nHost: replay.test\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfirstbody");
+    try appendReplayHistory(allocator, tab,
+        "GET /second HTTP/1.1\r\nHost: replay.test\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nsecondbody");
+    tab.editor.dirty = true;
+
+    // /history no longer exists on Repeater; /replays opens the history picker.
+    const hist_res = app.executeAction(.{ .id = .proxy_history });
+    try std.testing.expect(hist_res == .err);
+    try std.testing.expect(std.mem.indexOf(u8, hist_res.err.message, "/replays") != null);
+
+    const open_res = app.executeAction(.{ .id = .repeater_history });
+    try std.testing.expect(open_res == .ok);
+    try std.testing.expect(app.picker.active);
+    try std.testing.expectEqual(@import("picker.zig").Kind.replays, app.picker.kind);
+    try std.testing.expectEqual(@as(usize, 2), app.picker.items_len);
+    try std.testing.expectEqual(@as(?usize, 0), app.picker.items[0].history_index);
+
+    // Highlighting entry #1 previews its request on the left immediately.
+    const frame1 = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(frame1);
+    try expectExactFrameSize(frame1, 120, 40);
+    const plain1 = try stripAnsiAlloc(allocator, frame1);
+    defer allocator.free(plain1);
+    try std.testing.expect(std.mem.indexOf(u8, plain1, "REPLAYS  2 entries") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain1, "Preview #1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain1, "    1 GET /second HTTP/1.1") != null);
+
+    // Moving selection updates the request-side preview to the older entry.
+    app.handleKey(.{ .key = .down });
+    try std.testing.expectEqual(@as(usize, 1), app.picker.selected);
+    const frame2 = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(frame2);
+    const plain2 = try stripAnsiAlloc(allocator, frame2);
+    defer allocator.free(plain2);
+    try std.testing.expect(std.mem.indexOf(u8, plain2, "Preview #2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain2, "    1 GET /first HTTP/1.1") != null);
+
+    // Enter with unsent edits opens the bordered CONFIRM popup, not a status prompt.
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expect(app.confirmation_modal != null);
+    try std.testing.expect(app.picker.active);
+    try std.testing.expect(std.mem.indexOf(u8, app.confirmation_modal.?.prompt, "Replace unsent edits") != null);
+    const confirm_frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(confirm_frame);
+    try expectExactFrameSize(confirm_frame, 120, 40);
+    const confirm_plain = try stripAnsiAlloc(allocator, confirm_frame);
+    defer allocator.free(confirm_plain);
+    try std.testing.expect(std.mem.indexOf(u8, confirm_plain, "CONFIRM") != null);
+    try std.testing.expect(std.mem.indexOf(u8, confirm_plain, "Press y to confirm") != null);
+
+    // n cancels, keeps the picker open and leaves the editor alone.
+    app.handleKey(.{ .key = .char, .ch = 'n' });
+    try std.testing.expect(app.confirmation_modal == null);
+    try std.testing.expect(app.picker.active);
+    const before_bytes = try tab.editor.document.buffer.toOwnedSlice(allocator);
+    defer allocator.free(before_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, before_bytes, "GET / HTTP/1.1") != null);
+
+    // Enter again then y commits the selected replay permanently.
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expect(app.confirmation_modal != null);
+    app.handleKey(.{ .key = .char, .ch = 'y' });
+    try std.testing.expect(!app.picker.active);
+    try std.testing.expect(app.confirmation_modal == null);
+    try std.testing.expectEqual(@import("pane.zig").PaneType.request, app.focus_ring.active());
+    const loaded = try tab.editor.document.buffer.toOwnedSlice(allocator);
+    defer allocator.free(loaded);
+    try std.testing.expect(std.mem.startsWith(u8, loaded, "GET /first HTTP/1.1"));
+    try std.testing.expect(tab.response != null);
+    try std.testing.expect(std.mem.indexOf(u8, tab.response.?.raw, "firstbody") != null);
+
+    // A clean editor commits the next replay without a confirmation popup.
+    const open2 = app.executeAction(.{ .id = .repeater_history });
+    try std.testing.expect(open2 == .ok);
+    app.handleKey(.{ .key = .enter });
+    try std.testing.expect(app.confirmation_modal == null);
+    try std.testing.expect(!app.picker.active);
+    const loaded2 = try tab.editor.document.buffer.toOwnedSlice(allocator);
+    defer allocator.free(loaded2);
+    try std.testing.expect(std.mem.startsWith(u8, loaded2, "GET /second HTTP/1.1"));
+}
+
+test "Repeater response highlights HTML/JSON, wraps long lines, and /render formats" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.terminal.cols = 120;
+    app.terminal.rows = 40;
+    app.setActiveTab(.repeater);
+    const tab = app.repeater_manager.?.getSelectedTab().?;
+
+    const long_a = "A" ** 220;
+    const html_body = "<html><body><div class=\"box\">" ++ long_a ++ "TAIL_TOKEN</div></body></html>";
+    var html_raw = std.ArrayList(u8).init(allocator);
+    defer html_raw.deinit();
+    try html_raw.writer().print("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {d}\r\n\r\n{s}", .{ html_body.len, html_body });
+    tab.response = .{
+        .raw = try allocator.dupe(u8, html_raw.items),
+        .received_at_ns = 1,
+        .duration_ns = 1_000_000,
+        .truncated = false,
+        .status = 200,
+    };
+    tab.response_revision +%= 1;
+
+    const frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(frame);
+    try expectExactFrameSize(frame, 120, 40);
+    const plain = try stripAnsiAlloc(allocator, frame);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "<html>") != null);
+    // Long single-line HTML wraps so the tail is reachable without clipping.
+    try std.testing.expect(std.mem.indexOf(u8, plain, "TAIL_TOKEN") != null);
+    // HTML tags/attributes are syntax-highlighted.
+    try std.testing.expect(std.mem.indexOf(u8, frame, @import("theme.zig").Theme.FG_SYNTAX_KEY) != null);
+
+    // Scrolling response keeps working across wrapped rows.
+    app.focus_ring.set(.response);
+    app.handleKey(.{ .key = .char, .ch = 'j' });
+    try std.testing.expectEqual(@as(usize, 1), app.repeater_response_scroll_offset);
+
+    // JSON response: highlighting plus /render formatting with human-readable lines.
+    const json_body = "{\"alpha\":1,\"beta\":\"two\"}";
+    var json_raw = std.ArrayList(u8).init(allocator);
+    defer json_raw.deinit();
+    try json_raw.writer().print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ json_body.len, json_body });
+    if (tab.response) |*r| r.deinit(allocator);
+    tab.response = .{
+        .raw = try allocator.dupe(u8, json_raw.items),
+        .received_at_ns = 1,
+        .duration_ns = 1_000_000,
+        .truncated = false,
+        .status = 200,
+    };
+    tab.response_revision +%= 1;
+    const json_frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(json_frame);
+    try std.testing.expect(std.mem.indexOf(u8, json_frame, @import("theme.zig").Theme.FG_SYNTAX_KEY) != null);
+    const json_plain = try stripAnsiAlloc(allocator, json_frame);
+    defer allocator.free(json_plain);
+    try std.testing.expect(std.mem.indexOf(u8, json_plain, "\"alpha\":1") != null);
+
+    const render_on = app.executeAction(.{ .id = .repeater_pretty });
+    try std.testing.expect(render_on == .ok);
+    try std.testing.expectEqualStrings("Render mode on", render_on.ok);
+    try std.testing.expect(tab.render_mode);
+    const pretty_frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(pretty_frame);
+    try expectExactFrameSize(pretty_frame, 120, 40);
+    const pretty_plain = try stripAnsiAlloc(allocator, pretty_frame);
+    defer allocator.free(pretty_plain);
+    try std.testing.expect(std.mem.indexOf(u8, pretty_plain, "\"alpha\": 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pretty_plain, "\"beta\": \"two\"") != null);
+
+    const render_off = app.executeAction(.{ .id = .repeater_pretty });
+    try std.testing.expect(render_off == .ok);
+    try std.testing.expectEqualStrings("Render mode off", render_off.ok);
+    try std.testing.expect(!tab.render_mode);
+}
+
+test "Repeater /diff modal decodes compressed responses and stays side by side" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.terminal.cols = 120;
+    app.terminal.rows = 40;
+    app.setActiveTab(.repeater);
+    const tab = app.repeater_manager.?.getSelectedTab().?;
+
+    const body_old = "<html><body>OLD_FLAG</body></html>";
+    const body_new = "<html><body>NEW_FLAG</body></html>";
+    const gz_old = try gzipCompressForTest(allocator, body_old);
+    defer allocator.free(gz_old);
+    const gz_new = try gzipCompressForTest(allocator, body_new);
+    defer allocator.free(gz_new);
+
+    var resp_old = std.ArrayList(u8).init(allocator);
+    defer resp_old.deinit();
+    try resp_old.writer().print("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\n\r\n", .{gz_old.len});
+    try resp_old.appendSlice(gz_old);
+    var resp_new = std.ArrayList(u8).init(allocator);
+    defer resp_new.deinit();
+    try resp_new.writer().print("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\n\r\n", .{gz_new.len});
+    try resp_new.appendSlice(gz_new);
+
+    try appendSpec403Send(allocator, tab, "GET /one HTTP/1.1\r\nHost: a\r\n\r\n", resp_old.items, 10);
+    try appendSpec403Send(allocator, tab, "GET /two HTTP/1.1\r\nHost: a\r\n\r\n", resp_new.items, 12);
+
+    const res = app.executeAction(.{ .id = .repeater_diff });
+    try std.testing.expect(res == .ok);
+    const frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(frame);
+    try expectExactFrameSize(frame, 120, 40);
+    const plain = try stripAnsiAlloc(allocator, frame);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, " DIFF ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "older (left) │ newer (right)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "OLD_FLAG") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "NEW_FLAG") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "1 REQUEST") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "2 RESPONSE") == null);
+    // Change row is side-by-side: both readable bodies appear on one row.
+    var lines = std.mem.splitScalar(u8, plain, '\n');
+    var side_by_side = false;
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "OLD_FLAG") != null and std.mem.indexOf(u8, line, "NEW_FLAG") != null) {
+            side_by_side = true;
+            break;
+        }
+    }
+    try std.testing.expect(side_by_side);
+}
+
+test "Repeater invalid send with an existing response shows the diagnostic" {
+    const allocator = std.testing.allocator;
+    var app = try App.init(allocator, 8080);
+    defer app.deinit();
+    app.terminal.cols = 120;
+    app.terminal.rows = 40;
+    app.setActiveTab(.repeater);
+    const tab = app.repeater_manager.?.getSelectedTab().?;
+
+    const old_raw = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nOLD_RESPONSE";
+    tab.response = .{
+        .raw = try allocator.dupe(u8, old_raw),
+        .received_at_ns = 1,
+        .duration_ns = 1_000_000,
+        .truncated = false,
+        .status = 200,
+    };
+    tab.response_revision +%= 1;
+    tab.state = .complete;
+
+    _ = tab.editor.document.buffer.deleteBefore(tab.editor.document.buffer.len());
+    try tab.editor.document.buffer.insert("GET`/ HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    const res = app.executeAction(.{ .id = .repeater_send });
+    try std.testing.expect(res == .err);
+    try std.testing.expectEqual(@import("../repeater/model.zig").SendState.failed, tab.state);
+    try std.testing.expect(tab.response != null);
+
+    const frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(frame);
+    try expectExactFrameSize(frame, 120, 40);
+    const plain = try stripAnsiAlloc(allocator, frame);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "FAILED") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Request not sent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "OLD_RESPONSE") == null);
+
+    const status_frame = try renderAppFrameAlloc(&app, allocator);
+    defer allocator.free(status_frame);
+    const status_plain = try stripAnsiAlloc(allocator, status_frame);
+    defer allocator.free(status_plain);
+    try std.testing.expect(std.mem.indexOf(u8, status_plain, "Request not sent") != null);
 }

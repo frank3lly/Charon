@@ -188,10 +188,15 @@ fn mainPosix() !void {
             }
         }
 
-        // D. Process TUI user input & redraw frame
-        const key = tui_app.terminal.readKey();
-        if (key.key != .none) {
+        // D. Process TUI user input & redraw frame. Drain all currently
+        // buffered input (for example a bracketed/text paste) before drawing
+        // once, so paste does not redraw character-by-character and flicker.
+        var drained: usize = 0;
+        while (drained < 4096) : (drained += 1) {
+            const key = tui_app.terminal.readKey();
+            if (key.key == .none) break;
             tui_app.handleKey(key);
+            if (tui_app.should_quit or Charon.shutdown.isShutdownRequested()) break;
         }
         if (tui_app.should_quit or Charon.shutdown.isShutdownRequested()) {
             const reason = Charon.shutdown.getReason() orelse .user_quit;

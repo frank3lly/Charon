@@ -129,6 +129,9 @@ pub const RepeaterTab = struct {
     /// -k/--insecure (verification override); `follow_redirects` maps -L.
     upstream_verify: bool = true,
     follow_redirects: bool = false,
+    /// Repeater `/render` toggle: format structured response bodies
+    /// (JSON/markup/form) and keep syntax highlighting + wrapping enabled.
+    render_mode: bool = false,
 
     pub const DiffPair = struct {
         raw_a: []u8,

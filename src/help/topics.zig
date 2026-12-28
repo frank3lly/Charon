@@ -85,7 +85,8 @@ pub const TOPICS = [_]HelpTopic{
         \\- Navigate the active list with j/k or arrow keys
         \\- Toggle queue/history with /history
         \\- History mode: F clones selected completed request to Fuzzer; r to Repeater
-        \\- /find [query] opens an occurrence picker; Enter opens the result pane
+        \\- /find [query] opens an occurrence picker; on Repeater it searches
+        \\  the active response and highlights the chosen match
         \\- /filter opens a filter-options picker on Proxy (type, select, Enter)
         \\- Switch panes with Tab or Ctrl+W followed by h/j/k/l
         \\- Send request to Repeater for editing and manual replay
@@ -177,10 +178,20 @@ pub const TOPICS = [_]HelpTopic{
         \\- Multiple tabs: Isolate independent testing workflows
         \\- Instance strip: with 2+ tabs, six slots under the 3 Repeater tab
         \\  light for existing instances (the selected slot is brighter)
-        \\- History: Toggle past replayed requests and responses per tab
-        \\- Raw/Pretty: Toggle raw byte viewing and formatted display
-        \\- Diff: Compare responses across different replayed requests
-        \\- Decompression: Automatic decoding of compressed response bodies
+        \\- Response view: syntax highlighting (HTTP, HTML, JSON, XML, form),
+        \\  soft-wrapped lines with line numbers, and readable failure errors
+        \\- /find [query]: bottom picker over the active response; Enter jumps
+        \\  to the match and highlights the matched text in the response
+        \\- /replays: bottom picker over this instance's past replays; moving
+        \\  the selection previews the request on the left, Enter loads it
+        \\  permanently (unsent edits require a CONFIRM popup)
+        \\- /render (alias /pretty): format JSON/HTML/XML/form response bodies
+        \\- /raw: toggle decoded versus wire response display
+        \\- /diff [i j]: dedicated full-width modal comparing decoded responses
+        \\  side by side; newest-first indices, no args shows latest two
+        \\- Diff controls: j/k move between edit blocks, gg/G jump, y yanks the
+        \\  newer response, and /diff or Esc closes the modal; new send = stale
+        \\- Decompression: automatic decoding of compressed response bodies
         \\
         \\# Key Actions
         \\
@@ -189,21 +200,18 @@ pub const TOPICS = [_]HelpTopic{
         \\- t1..t6 switches directly to that Repeater instance
         \\- tq closes the active instance after a confirmation popup
         \\  (default binding; remap close_repeater_tab / select_repeater_instance_N)
-        \\- /history to toggle instance execution history
-        \\- /raw to toggle wire bytes versus decoded body
-        \\- /diff [i j] compares two responses side by side (newest-first
-        \\  history indices; no args compares the latest two)
-        \\- j/k moves between edit blocks, gg/G jumps to the ends, y yanks
-        \\  the newer response, and /diff or Esc closes the view
-        \\- A new send marks an open diff as stale
+        \\- /replays browses replay history (Proxy /history stays Proxy-only)
+        \\- /raw toggles wire bytes versus decoded body
+        \\- /render formats structured bodies; /diff opens the diff modal
         \\
         \\# Related Actions
         \\
         \\    /send
         \\    /new
-        \\    /history
+        \\    /replays
+        \\    /find
         \\    /raw
-        \\    /pretty
+        \\    /render
         \\    /diff
         ,
     },
@@ -712,7 +720,7 @@ pub const TOPICS = [_]HelpTopic{
         \\
         \\# Search
         \\
-        \\- /find [q]:   Proxy occurrence picker; Enter opens request/response pane
+        \\- /find [q]:   Proxy traffic picker; on Repeater searches the response
         \\- n / N:       Jump to next / previous search match (legacy search)
         \\
         \\# Remapping

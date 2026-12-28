@@ -1,9 +1,54 @@
 const std = @import("std");
 
-const sanitized_cell = "·";
+pub const sanitized_cell = "·";
 
 fn unsafeControl(cp: u21) bool {
     return cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f);
+}
+
+pub const Unit = struct {
+    /// Bytes consumed from the source text. Always >= 1 for a valid position.
+    len: usize = 0,
+    /// Decoded codepoint when the bytes are valid UTF-8; null for invalid or
+    /// replaced control units.
+    cp: ?u21 = null,
+    /// Terminal cells occupied after sanitization. Control/invalid units are
+    /// rendered as one middle dot (width 1).
+    width: usize = 0,
+    /// True when the unit must be rendered as the sanitized middle dot.
+    sanitized: bool = false,
+};
+
+/// Decodes the next display unit at `pos`, treating invalid UTF-8 bytes and
+/// terminal control characters as one visible sanitized cell. This is the
+/// single width/sanitization primitive shared by `width`, `writeClipped`, and
+/// the wrapped response renderer.
+pub fn nextUnit(text: []const u8, pos: usize) Unit {
+    if (pos >= text.len) return .{};
+    const b = text[pos];
+    if (b < 0x80) {
+        if (b < 0x20 or b == 0x7f) {
+            return .{ .len = 1, .width = 1, .sanitized = true };
+        }
+        return .{ .len = 1, .cp = b, .width = 1 };
+    }
+    const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
+        return .{ .len = 1, .width = 1, .sanitized = true };
+    };
+    if (seq_len == 0 or pos + seq_len > text.len) {
+        return .{ .len = 1, .width = 1, .sanitized = true };
+    }
+    const slice = text[pos .. pos + seq_len];
+    if (!std.unicode.utf8ValidateSlice(slice)) {
+        return .{ .len = 1, .width = 1, .sanitized = true };
+    }
+    const cp = std.unicode.utf8Decode(slice) catch {
+        return .{ .len = 1, .width = 1, .sanitized = true };
+    };
+    if (unsafeControl(cp)) {
+        return .{ .len = seq_len, .cp = cp, .width = 1, .sanitized = true };
+    }
+    return .{ .len = seq_len, .cp = cp, .width = codepointWidth(cp) };
 }
 
 /// Returns the number of terminal cells occupied by UTF-8 text. ANSI escape
@@ -12,10 +57,12 @@ fn unsafeControl(cp: u21) bool {
 /// reported width always matches writeClipped.
 pub fn width(text: []const u8) usize {
     var result: usize = 0;
-    var view = std.unicode.Utf8View.init(text) catch return text.len;
-    var it = view.iterator();
-    while (it.nextCodepoint()) |cp| {
-        result += if (unsafeControl(cp)) 1 else codepointWidth(cp);
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const u = nextUnit(text, pos);
+        if (u.len == 0) break;
+        result += u.width;
+        pos += u.len;
     }
     return result;
 }
@@ -26,31 +73,18 @@ pub fn width(text: []const u8) usize {
 /// sequences, bells, or cursor movement into the frame.
 pub fn writeClipped(writer: anytype, text: []const u8, max_cells: usize) !usize {
     var used: usize = 0;
-    var view = std.unicode.Utf8View.init(text) catch {
-        for (text) |b| {
-            if (used >= max_cells) break;
-            if (b < 0x20 or b == 0x7f or b >= 0x80) {
-                try writer.writeAll(sanitized_cell);
-            } else {
-                try writer.writeByte(b);
-            }
-            used += 1;
-        }
-        return used;
-    };
-    var it = view.iterator();
-    while (it.nextCodepointSlice()) |slice| {
-        const cp = std.unicode.utf8Decode(slice) catch break;
-        if (unsafeControl(cp)) {
-            if (used + 1 > max_cells) break;
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const u = nextUnit(text, pos);
+        if (u.len == 0) break;
+        if (used + u.width > max_cells) break;
+        if (u.sanitized) {
             try writer.writeAll(sanitized_cell);
-            used += 1;
-            continue;
+        } else {
+            try writer.writeAll(text[pos .. pos + u.len]);
         }
-        const cell_count = codepointWidth(cp);
-        if (used + cell_count > max_cells) break;
-        try writer.writeAll(slice);
-        used += cell_count;
+        used += u.width;
+        pos += u.len;
     }
     return used;
 }
@@ -97,7 +131,7 @@ test "writeClipped sanitizes terminal controls and invalid UTF-8" {
     const hostile = "A\x1b[2J\x07B\xc2\x85C\xff\xfeD";
     const written = try writeClipped(buf.writer(), hostile, 64);
     try std.testing.expectEqual(width(hostile), written);
-    try std.testing.expectEqualStrings("A·[2J·B··C··D", buf.items);
+    try std.testing.expectEqualStrings("A·[2J·B·C··D", buf.items);
     try std.testing.expect(std.mem.indexOfScalar(u8, buf.items, 0x1b) == null);
     try std.testing.expect(std.mem.indexOfScalar(u8, buf.items, 0x07) == null);
     buf.clearRetainingCapacity();

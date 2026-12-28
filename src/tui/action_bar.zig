@@ -58,7 +58,7 @@ pub const PROXY_ACTIONS_HELD = [_]ActionItem{
 pub const REPEATER_ACTIONS = [_]ActionItem{
     .{ .command = "/send", .label = "Send", .shortcut = "[Ctrl+Enter]", .description = "Send HTTP request in active tab", .scope = .workspace },
     .{ .command = "/new", .label = "New", .shortcut = "[/new]", .description = "Create and select empty Repeater tab", .scope = .workspace },
-    .{ .command = "/history", .label = "History", .shortcut = "[/history]", .description = "Toggle history table for active tab", .scope = .workspace },
+    .{ .command = "/replays", .label = "Replays", .shortcut = "[/replays]", .description = "Browse and load replay history for active tab", .scope = .workspace },
 };
 
 pub fn getProxyActions(state: ProxyState) []const ActionItem {

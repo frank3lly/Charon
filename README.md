@@ -68,8 +68,10 @@ instructions:
   the live interception gate.
 - **Repeater** with tabbed manual replay, a six-slot instance strip under the
   Repeater tab, `t1`–`t6` instance switching, `tq` close with confirmation
-  popup, Vim editor motions, Ctrl+Enter send, response history, and side-by-side
-  Myers response diffing.
+  popup, Vim editor motions, Ctrl+Enter send, syntax-highlighted and wrapped
+  response viewing, `/find` and `/replays` fuzzy bottom pickers (history preview
+  on the request side), `/render` formatted bodies, and a dedicated side-by-side
+  decoded diff modal.
 - **Fuzzer** with Sniper, Battering Ram, Pitchfork, and Cluster Bomb attacks,
   wordlist/numeric/charset sources, response grep/extract, and chained attacks.
 - **Session import/export**: streaming HAR 1.2 import, curl command import,
